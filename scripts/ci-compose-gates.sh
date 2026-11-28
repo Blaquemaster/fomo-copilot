@@ -416,7 +416,7 @@ process.exit(0);
 JS
 )"
 parked=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select string_agg(detail, ',' order by run_id) from workflow_step where run_id like 'strategy:%' and step = 'decision'")
-test "$parked" = "scale_out_off_primary,outside_window,stops_false,take_profit_false"
+test "$parked" = "stage_unavailable,stage_unavailable,stage_ready,scale_out_off_primary,outside_window,stops_false,take_profit_false,stage_unavailable"
 screen=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select kind || ':' || body from phasec_alert where mint = 'screen-ci'")
 test "$screen" = "watch:holders missing"
 paused=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from phasec_candidate where mint in ('pause-opportunity','pause-control') and during_pause and recorded_only")

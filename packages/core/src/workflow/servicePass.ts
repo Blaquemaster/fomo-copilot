@@ -710,7 +710,15 @@ export async function recordParkedStrategies(pool: pg.Pool, now: Date): Promise<
     horizonMs: EXPERIMENT_PROTOCOL.horizonMs,
     screenFailed: false,
   });
+  const trench = stageAdmission("trench", false);
+  const near = stageAdmission("near_graduation", false);
+  const post = stageAdmission("post_graduation", true);
+  const excluded = stageAdmission("excluded", true);
   const rows = [
+    ["strategy:trench", trench.readiness, trench.open ? "stage_ready" : "stage_unavailable"],
+    ["strategy:near-graduation", near.readiness, near.open ? "stage_ready" : "stage_unavailable"],
+    ["strategy:post-graduation", post.readiness, post.open ? "stage_ready" : "stage_unavailable"],
+    ["strategy:excluded", excluded.readiness, excluded.open ? "stage_ready" : "stage_unavailable"],
     ["strategy:scale-out", "unavailable", "scale_out_off_primary"],
     ["strategy:stop", "unavailable", stop.exit ? "stop" : "stops_false"],
     [
