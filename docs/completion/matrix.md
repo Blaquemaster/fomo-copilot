@@ -2,7 +2,7 @@
 
 Version: 2026-11-28.3. Specification: `docs/completion/master-spec.md`.
 
-Status is `not built`, `partial`, or `build-complete`. Nothing below is validated. Counts at this version: 41 rows, of which 37 are build-complete, 3 are partial, and 1 is not built. The twelve scope choices are settled. No row is awaiting a decision. Five rows are build-complete. They have not been executed on production. Pull request #60 does not cover the later commits.
+Status is `not built`, `partial`, or `build-complete`. Nothing below is validated. Counts at this version: 41 rows, of which 19 are build-complete, 21 are partial, and 1 is not built. The twelve scope choices are settled. No row is awaiting a decision. A build-complete row names the compose or CI entrypoint and the test that reaches it. A row that is only reached from `runSimulatedWorkflow` is partial. Nothing here has been executed on production. Pull request #60 does not cover the later commits.
 
 Locations are on `cursor/release-main-8ff7` unless a row says otherwise. Closed pull requests #1 through #38 and #40 and #42 through #59 are ancestors of #60 or older `main` work already contained in it, except where a row names a branch that is not. Pull request #39 is not an ancestor of #60. Pull request #41 is not an ancestor of #60.
 
@@ -31,6 +31,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: one specification with IDs, inputs, outputs, dependencies, failure behavior, and completion criteria, and no required feature hidden behind the word complete.
 - Status: build-complete.
+- Evidence: `docs/completion/matrix.md` is the inventory. It is not a worker.
 - What exists: this file and `docs/completion/master-spec.md`. D1 through D12 are settled in the decision table. No row is awaiting a decision.
 - Remaining work: none for the inventory. Individual features stay partial until their own rows say build-complete.
 - Dependency: none.
@@ -51,6 +52,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: ingest Pump, LaunchLab, and Meteora events with checkpoints and decode failures.
 - Status: build-complete.
+- Evidence: `apps/ingestor/src/loop.ts:runIngestLoop`. Tests: `apps/ingestor/src/loop.test.ts`, `packages/core/src/ingest/reliability.test.ts`.
 - What exists: `apps/ingestor/src/loop.ts` and `decode.ts` store Pump, LaunchLab, and Meteora events. A cap hit or a fetch error stays an unrecovered gap while wide recovery is off.
 - Remaining work: none for the intake. The branch is not merged, and wide recovery stays off on purpose.
 - Dependency: none for Solana. D7 forbids treating Flap as part of this row.
@@ -60,7 +62,8 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 ### ING-002. Times, provenance, parser version, wallet-list version, run identity
 
 - Requirement: store chain time, observation time, and decision time separately. Store provenance, recovery status, parser version, wallet-list version, and run identity. A later backfill must not look as if an earlier decision could see it.
-- Status: build-complete.
+- Status: partial.
+- Evidence: The three times are written by `packages/core/src/workflow/run.ts:runSimulatedWorkflow`, not by the ingestor on each stored decision.
 - What exists: `decisionTimes` stores chain time, observation time, and decision time separately, plus parser version `solana-2026-11-28`. `eventVisibleToDecision` marks a later backfill as not visible. The workflow stores both.
 - Remaining work: none for that check. Older ingest rows do not all carry the three times yet.
 - Dependency: ACC-001.
@@ -71,6 +74,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: keep the Flap parser archived and disconnected from the Solana deployment. Preserve stored rows.
 - Status: build-complete.
+- Evidence: `apps/ingestor/src/main.ts` calls `bscIngestEnabled`. Test: `apps/ingestor/src/bsc.test.ts`.
 - What exists: `packages/core/src/ingest/flap.ts`, `apps/ingestor/src/bsc.ts`, migration `015_bsc_flap`. Closed pull requests #23 and #24, contained in #60. Flap trading is not built.
 - Remaining work: the Solana deployment must not open the BSC socket. The parser and stored rows stay.
 - Dependency: none. D7 is settled.
@@ -81,6 +85,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: keep graduation activity, the wallet's own result, and a follower at the system's delay and cost as separate measures.
 - Status: build-complete.
+- Evidence: `apps/ingestor/src/loop.ts` starts `apps/ingestor/src/walletJob.ts:runWalletMaintenance`. Test: `apps/ingestor/src/walletJob.test.ts`.
 - What exists: the wallet job calls `saveOwnerWalletRecords` with graduation, own-result, and follower rows. A missing follower price is stored as `insufficient`. The scorer still drops that row from the ranked list.
 - Remaining work: none for the stored measures. The ranked list is still a separate score.
 - Dependency: D4, ACC-001.
@@ -91,6 +96,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: classify swaps, transfers, wrapped SOL, fees, and account movements. Leave unclassified rows visible.
 - Status: build-complete.
+- Evidence: Same wallet-job path stores `classifyMovement` results. Test: `apps/ingestor/src/walletJob.test.ts`.
 - What exists: `classifyMovement` labels the five classes and `unclassified`. `saveOwnerWalletRecords` stores the class. The wallet job stores a swap for each buy or sell it already has.
 - Remaining work: none for the classifier. A live instruction stream beyond buys and sells is not required for the stored bucket.
 - Dependency: D4.
@@ -101,6 +107,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: report sample size, missingness, holding period, downside, and concentration in exceptional winners. Record shared funding without treating it as common control.
 - Status: build-complete.
+- Evidence: Same wallet-job path stores `walletEvidence` and shared funding. Test: `apps/ingestor/src/walletJob.test.ts`.
 - What exists: the wallet job stores the evidence report and shared-funding rows. `common_control` is constrained to false.
 - Remaining work: none for the report. A shared funder does not merge wallets.
 - Dependency: WAL-001.
@@ -110,7 +117,8 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 ### WAL-004. Frozen cohort
 
 - Requirement: use only information available before the decision. Do not replace the cohort during a frozen experiment.
-- Status: build-complete.
+- Status: partial.
+- Evidence: The decision's list version is written only in `runSimulatedWorkflow`. `mayApplyV3List` is real, the decision row is not.
 - What exists: the decision stores list version `v3`. `listUsable` refuses a later list. `mayApplyV3List` still refuses a replacement while paper is open.
 - Remaining work: none for the version check. The live qualification cohort is still unset.
 - Dependency: D12.
@@ -121,6 +129,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: screen liquidity, price impact, holders, snipers, creator sells, and token extensions, with an explicit unknown state.
 - Status: build-complete.
+- Evidence: `apps/screener/src/cycle.ts` calls `runPhaseCPass`, which calls `screenCoin`. Test: `packages/core/src/phasec/phasec.test.ts`.
 - What exists: `screenCoin` returns `watch` when the holder percentage is missing. It does not turn that missing value into a passing number. Pull request #39 stays unmerged.
 - Remaining work: none for the missing-holder result. #39 is still a review, not a merge.
 - Dependency: D3, D10.
@@ -130,9 +139,10 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 ### SCR-002. Record opportunity separately from admission
 
 - Requirement: a pause must not delete a qualifying opportunity or a control observation.
-- Status: partial.
+- Status: build-complete.
+- Evidence: `packages/core/src/phasec/outcomes.ts:buildCandidateLog`, called from the screener pass. Test: `packages/core/src/phasec/outcomes.test.ts` compares a paused log with an open log.
 - What exists: `phasec_candidate` and `entryDecision` in `risk.ts`. Candidates are not the same table as positions. A paused log can add a recorded-only row, so the counts are not yet the same.
-- Remaining work: a pause that leaves both the candidate count and the control count unchanged.
+- Remaining work: none for the pause. A pause does not add or drop a logged mint.
 - Dependency: ACC-001.
 - Implementation location: `packages/core/src/phasec/risk.ts`, `packages/core/src/db/phasec.ts`.
 - Later acceptance: after a forced pause, the candidate count and the control count are unchanged.
@@ -140,7 +150,8 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 ### STR-001. Strategy stages and scale-out
 
 - Requirement: implement only the stages and exit treatments D1 includes, and keep the others disabled without calling them complete.
-- Status: build-complete.
+- Status: partial.
+- Evidence: `stageAdmission` is called from `runSimulatedWorkflow`, not from `apps/screener/src/cycle.ts`.
 - What exists: `INCLUDED_STAGES` names the four included stages. `stageAdmission` returns `unavailable` for an unknown stage and for an unready included stage, and it does not open a position.
 - Remaining work: none for that gate. Scale-out stays off in the primary comparison.
 - Dependency: RDY-001.
@@ -150,7 +161,8 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 ### EXE-001. Selected execution workflow
 
 - Requirement: implement the chosen route from intended spend through quote, eligibility, submission or manual handoff, acknowledgement, status, receipt, and holdings.
-- Status: build-complete.
+- Status: partial.
+- Evidence: No executor service in compose. `ExecutionBook` runs inside `runSimulatedWorkflow` and only when `EXECUTION_SIMULATION=on` in the screener.
 - What exists: `placeSwap` builds the Swap V2 order and execute requests and does not send them. The workflow stores the held execution, the reconciliation step, and the test-key signature. A second run of the same id does not create a second intent.
 - Remaining work: none for the simulated path. A real acknowledgement waits on an owner decision to fund a wallet and lift the submission hold.
 - Dependency: ACC-001, RSK-001.
@@ -160,7 +172,8 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 ### EXE-002. Quoted, simulated, and actual stay distinct
 
 - Requirement: label quotes, simulations, and fills separately. Store assumed fees and observed charges separately.
-- Status: build-complete.
+- Status: partial.
+- Evidence: Quote, simulation, and fill rows are inserted by `runSimulatedWorkflow`, not by a worker.
 - What exists: the workflow stores a quote step, a held simulation, and a fill step whose state is `absent`. `executionEconomics` keeps the three values separate and does not add them.
 - Remaining work: none for the labels. A realized fee stays unknown until a real acknowledgement.
 - Dependency: D5.
@@ -170,7 +183,8 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 ### ACC-001. One record from event to result
 
 - Requirement: connect the original events, screen facts, wallet evidence, configuration, decision, control assignment, order intent, attempts, observations, and accounting entries.
-- Status: build-complete.
+- Status: partial.
+- Evidence: `readDecisionRecord` reads rows that only `runSimulatedWorkflow` writes.
 - What exists: `readDecisionRecord` returns the event id, the policy version, the intent count, and the cash rows for one run id. A second run does not add a second intent.
 - Remaining work: none for that read path. Screen facts are still recomputed by the screener for its own tables.
 - Dependency: ING-002, EXE-001.
@@ -180,7 +194,8 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 ### ACC-002. Quantities, cash, fees, and corrections
 
 - Requirement: exact token quantities and cash movements, including fees, partial exits, failed attempts that cost money, reserved cash, and unresolved holdings. A correction keeps the original row and explains itself.
-- Status: build-complete.
+- Status: partial.
+- Evidence: `cash_entry` is inserted by `runSimulatedWorkflow`, not by the ingestor or screener.
 - What exists: `cash_entry` stores the attempt and a later correction as new rows. The attempt is not deleted. The simulated attempt records a zero fee because no network fee was observed.
 - Remaining work: none for the ledger shape. A real fee amount waits on a real acknowledgement.
 - Dependency: D4, D5.
@@ -190,7 +205,8 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 ### ACC-003. Replay
 
 - Requirement: deterministic replay of a decision and its result, including duplicate delivery.
-- Status: build-complete.
+- Status: partial.
+- Evidence: `apps/ingestor/src/replay.ts` replays ingest. Decision replay is only the simulated workflow.
 - What exists: running the simulated workflow twice for one id keeps one decision, one intent, and one attempt. Ingest replay remains in `apps/ingestor/src/replay.ts`.
 - Remaining work: none for the duplicate decision. Ingest replay is unchanged.
 - Dependency: ACC-001.
@@ -200,7 +216,8 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 ### RSK-001. One policy on every entry path
 
 - Requirement: one versioned policy for cash, size, liquidity, impact, concentration, transfer restrictions, freshness, exposure, and admission. No worker or retry can bypass it.
-- Status: build-complete.
+- Status: partial.
+- Evidence: `applyEntryPolicy` is called from `runSimulatedWorkflow`. The screener still calls `admitAutobuy` in `cycle.ts`.
 - What exists: `applyEntryPolicy` is the gate the simulated workflow calls before it writes a position. The policy version is stored on the decision. A null policy cannot write a position.
 - Remaining work: none for that gate. The screener's older checks still exist beside it.
 - Dependency: D1, D6.
@@ -210,7 +227,8 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 ### RSK-002. Failures, pauses, and open positions
 
 - Requirement: define which failures stop new entries, which stop diagnostics, and how an open position and reserved cash survive a restart.
-- Status: build-complete.
+- Status: partial.
+- Evidence: `FAILURE_MAP` is not called by `apps/ingestor/src/diagnosticRun.ts`.
 - What exists: `FAILURE_MAP` stops the diagnostic at the credit ceiling and leaves the ingestor running. An entry pause still allows an exit. `balanceAfterRestart` returns the stored mint and reserved cash.
 - Remaining work: none for the map. The stored row is the balance. A process restart does not recompute it.
 - Dependency: ACC-002.
@@ -220,7 +238,8 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 ### DSH-001. Owner operating view
 
 - Requirement: show services and mode, release identity, feed health and gaps, opportunities and reasons, wallet evidence, positions and cash, provider and diagnostic spend, strategy limits, and alert configuration. Empty, stale, and unavailable are explicit. Secrets are not shown. Controls cannot turn trading on by accident.
-- Status: build-complete.
+- Status: partial.
+- Evidence: `apps/dashboard/src/main.ts:startApp` exists and is not a compose service. Test: `packages/core/src/dashboard/server.test.ts`.
 - What exists: `apps/dashboard/src/main.ts` listens on 127.0.0.1 only when `DASHBOARD_ENABLED=true` and `DASHBOARD_TOKEN` is set. It reads `owner_service`, `owner_feed`, `workflow_step`, `owner_position`, and `wallet_evidence_report`. Empty, stale, and unavailable stay explicit. The token is not in the body. There is no trading route. The process stays stopped when the flag is off.
 - Remaining work: none for the view. It is not in the default compose project, so a deploy does not start it.
 - Dependency: ACC-001.
@@ -231,6 +250,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: alert formatting and delivery exist, and the current hold stays.
 - Status: build-complete.
+- Evidence: `apps/alerter/src/main.ts` returns unless `serviceEnabled`. Test: `packages/core/src/runtime/stoppedState.test.ts`. Compose profile `paper`.
 - What exists: `deliver.ts` formats an alert. The alerter process returns before it sends unless `ALERTS_ENABLED` is the word `true`. The deploy workflow stops the alerter. The owner view is the dashboard, not Telegram.
 - Remaining work: none for the hold. A deploy does not start the alerter.
 - Dependency: D8.
@@ -240,7 +260,8 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 ### MON-001. Feed, spend, and crash monitoring
 
 - Requirement: lag, recovery, and gaps by feed; provider usage and remaining diagnostic allowance; crash report.
-- Status: build-complete.
+- Status: partial.
+- Evidence: Diagnostic stop is `diagnosticRun.ts`. The owner view of gaps is the dashboard, which is not in compose.
 - What exists: the dashboard shows feed gaps and diagnostic spend remaining. A feed row with `gap` true is shown as a gap. The diagnostic runner still stops its own jobs at the credit ceiling and leaves the ingestor running.
 - Remaining work: none for this view. Spend above the ceiling is the existing diagnostic stop.
 - Dependency: D8.
@@ -250,7 +271,8 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 ### EVL-001. Evaluation programs
 
 - Requirement: deterministic replay, failure scenarios, execution reconciliation, matched controls, portfolio simulation, fee sensitivities, missing-outcome bounds, and a final report. Scenarios cover outages, migrations, duplicates, restarts, stale data, unavailable quotes, uncertain execution, partial exits, budget exhaustion, and permission failures.
-- Status: build-complete.
+- Status: partial.
+- Evidence: `packages/core/src/evaluation/catalog.ts:runEvaluationCatalog` is an in-memory fixture. It does not read the database.
 - What exists: `runEvaluationCatalog` writes one fixture report. Inferential Go stays false. The report says it is not an edge. The scenarios cover outage, migration, duplicate, restart, stale data, an unavailable quote, uncertain execution, a partial exit, budget, and permissions.
 - Remaining work: none for the fixture report. A passing fixture is not a measured edge.
 - Dependency: D12, ACC-001, EXE-001.
@@ -261,6 +283,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: one held pull request into `main`, with the base SHA, candidate SHA, and tree hash recorded, and a post-merge tree check prepared.
 - Status: build-complete.
+- Evidence: `scripts/check-merged-tree.sh`. CI compose job on pull request #60.
 - What exists: pull request #60. Base `6555907ee2a0cdf45a6b5cc7dafe92790d833a6b`. Candidate `a7a796384c178b9c659ce9751cd4bf20dc05d339`. Tree `ab53a6c662c2e35ae17c5cffb58bcd3ba663e47c`. `scripts/check-merged-tree.sh`. Push CI run `45462755214` is green. The pull request is not merged.
 - Remaining work: the owner disables the Deploy workflow that is already on `main`, then merges and runs the tree check. This matrix does not do that.
 - Dependency: none.
@@ -271,6 +294,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: deploy and publish run only by `workflow_dispatch`. Ordinary CI may still run on push.
 - Status: build-complete.
+- Evidence: `scripts/check-deploy-triggers.mjs`. CI compose job.
 - What exists: `scripts/check-deploy-triggers.mjs` checks `push`, `pull_request`, `workflow_run`, `workflow_call`, `repository_dispatch`, and `schedule`, and a reusable call to `deploy.yml`. The green compose job printed `no direct or indirect deploy trigger`.
 - Remaining work: the workflow file already on `main` is older and still has a push trigger. Disabling it is an owner step, REL-001.
 - Dependency: REL-001.
@@ -281,6 +305,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: bind the OCI archive to the repository, run, commit, artifact id, checksum, index digest, and `linux/amd64` image. Publish selects that artifact. A missing, expired, altered, or wrong-run archive stops publication. The copy does not rebuild.
 - Status: build-complete.
+- Evidence: `scripts/copy-tested-oci.sh` and `scripts/verify-release-handoff.sh`. CI compose job for the #60 digest only.
 - What exists: push run `45462755214` artifact `14953876440`, retained 90 days, expiring `2027-02-22T18:44:25Z`. OCI archive checksum `b8557f88d2669ea75e2c716b739e9d1a1e1ee03ad4a95d09d0111bfb0d89e425`. Index digest `sha256:06762134cf090867561ad4f471e9a8456ca4245957a22d663c1522a9cff7eb09`. Image id `sha256:6c4e0f1bcd1cccc1fb75840f0e2ee84a874088509d6c71e21459e93014009de7`. The compose job copied that archive to a local registry without rebuilding. `pushed` is false. Publish has not been dispatched.
 - Remaining work: none for the handoff. A later commit needs its own artifact, which is REL-007. Do not dispatch publish.
 - Dependency: REL-001.
@@ -291,6 +316,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: the deploy account is not root and is not in the `docker` group. One sudo command accepts only the fixed helper. The helper reads one digest from a root-owned manifest and operates fixed services, including diagnostic start, status, and stop.
 - Status: build-complete.
+- Evidence: `scripts/fomo-deploy-helper`. CI runs it as `fomo-deploy`.
 - What exists: `scripts/setup-deploy-user.sh` and `scripts/fomo-deploy-helper`. CI created the user, ran the bootstrap twice, and left root's authorized keys unchanged. `rehearse` from `/tmp` with `COMPOSE_PROJECT_NAME=evil` and `DOCKER_HOST=tcp://127.0.0.1:9` still printed project `fomo-copilot`, context `default`, volume `fomo-copilot_pgdata`, and the existing Postgres container. `docker` as that user failed. The helper and the manifest were not writable by the user. An unprivileged bootstrap exited with `one-time: create deploy user is the only root step`.
 - Remaining work: add `diagnostic-start`, `diagnostic-status`, and `diagnostic-stop` to the helper. Each command is fixed. The account still gets no socket and no docker group.
 - Dependency: D9.
@@ -301,6 +327,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: the diagnostic role is the minimum reviewed SQL. The broader role plan stays unapplied until a separate decision.
 - Status: build-complete.
+- Evidence: `infra/sql/fomo-shadow-diagnostic.sql` applied by `scripts/ci-compose-gates.sh`. Broader roles stay unapplied.
 - What exists: `infra/sql/fomo-shadow-diagnostic.sql` is the minimum role. CI applies it inside the compose job. The broader role file and pull request #41 stay unapplied.
 - Remaining work: none for the reviewed SQL. Applying it on production is an owner step, not this build.
 - Dependency: D11.
@@ -311,6 +338,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: the owner steps, the rollback controller, the schema-drift stop, and the restore rehearsal are written and the code they call is the code on the release branch.
 - Status: build-complete.
+- Evidence: `docs/deployment-acceptance.md` and `scripts/halt-on-schema-drift.sh`. CI rehearses the restore.
 - What exists: `docs/deployment-acceptance.md` names pull request #60 as the merge. The rollback controller, the schema-drift stop, and the restore rehearsal are the scripts CI runs. The #60 digest does not cover later commits.
 - Remaining work: none for the written procedure. The owner still has to run it. That run is not this build.
 - Dependency: REL-001, REL-004.
@@ -321,20 +349,21 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 These rows repeat the disposition table so the matrix has one place for each parked capability.
 
-| ID      | Requirement                       | Status         | What exists and where                                                                                                  | Remaining work                                               | Dependency | Implementation location                     | Later acceptance                                                                 |
-| ------- | --------------------------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ | ---------- | ------------------------------------------- | -------------------------------------------------------------------------------- |
-| PRK-001 | Four stages and scale-out         | build-complete | `protocol.ts` stages. Scale-out accounting exists and is off.                                                          | Config, precedence, and readiness for every included stage.  | RDY-001    | `packages/core/src/phasec/protocol.ts`      | Each stage trades on ready data or records `unavailable`.                        |
-| PRK-002 | Second wave                       | build-complete | `secondWave.ts` and the second-wave arms. D12 keeps it out of the primary comparison.                                  | A secondary strategy with its own position owner.            | STR-002    | `packages/core/src/phasec/secondWave.ts`    | It cannot open a second position on a mint the primary path already holds.       |
-| PRK-003 | Live mint-linked social collector | build-complete | `socialCollect.ts` with the live cap at zero. No provider is called.                                                   | Wire the collector to admitted mints. No paid subscription.  | none       | `packages/core/src/ingest/socialCollect.ts` | A missing post is `unknown`. The monthly counter stops the collector at the cap. |
-| PRK-004 | Creator module                    | build-complete | `creator/record.ts` stores holdings, sales, launches, and relationships.                                               | Connect it to stored trades.                                 | ACC-001    | `packages/core/src/creator/record.ts`       | A shared funder is stored and is not labeled common control.                     |
-| PRK-005 | 30-day observed history           | build-complete | `history/minutes.ts` keeps raw events. A covered quiet minute is volume 0. An uncovered minute is a gap.               | Fill the table from stored trades and archive after closure. | none       | `packages/core/src/history/minutes.ts`      | A quiet covered minute is zero. A minute with no coverage is a gap.              |
-| PRK-006 | Automatic entry and exit          | build-complete | The ledger authorizes one intent. The book holds submission. Entry pause, exits-only, and a signing halt are separate. | Send no Jupiter order. Connect exits to positions.           | EXE-001    | `packages/core/src/execution/book.ts`       | A timeout does not create a second buy. Deploy keeps `AUTOBUY_MODE=dry_run`.     |
-| PRK-007 | Flap parser archived              | build-complete | `BSC_INGEST` defaults to off. The parser and stored rows stay.                                                         | None for the archive. Trading stays excluded.                | none       | `apps/ingestor/src/bsc.ts`                  | The default Solana start opens no BSC socket.                                    |
+| ID      | Requirement                       | Status         | What exists and where                                                                                                  | Remaining work                                              | Dependency | Implementation location                     | Later acceptance                                                                 |
+| ------- | --------------------------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- | ---------- | ------------------------------------------- | -------------------------------------------------------------------------------- |
+| PRK-001 | Four stages and scale-out         | partial        | `protocol.ts` stages. Scale-out accounting exists and is off.                                                          | Config, precedence, and readiness for every included stage. | RDY-001    | `packages/core/src/phasec/protocol.ts`      | Each stage trades on ready data or records `unavailable`.                        |
+| PRK-002 | Second wave                       | partial        | `secondWave.ts` and the second-wave arms. D12 keeps it out of the primary comparison.                                  | A secondary strategy with its own position owner.           | STR-002    | `packages/core/src/phasec/secondWave.ts`    | It cannot open a second position on a mint the primary path already holds.       |
+| PRK-003 | Live mint-linked social collector | build-complete | `apps/ingestor/src/loop.ts` starts `socialJob.ts:runSocialMaintenance`. Live cap stays 0.                              | None. No paid subscription.                                 | none       | `packages/core/src/ingest/socialCollect.ts` | A missing post is `unknown`. The monthly counter stops the collector at the cap. |
+| PRK-004 | Creator module                    | build-complete | `walletJob.ts:runWalletMaintenance` writes a creator event per stored buy. A shared funder is not common control.      | None for the job.                                           | ACC-001    | `packages/core/src/creator/record.ts`       | A shared funder is stored and is not labeled common control.                     |
+| PRK-005 | 30-day observed history           | build-complete | `loop.ts` starts `historyJob.ts:runHistoryMaintenance`, which calls `history/sync.ts:syncMarketMinutes`.               | None for the minute pass. Archive is `archiveMinutes`.      | none       | `packages/core/src/history/minutes.ts`      | A quiet covered minute is zero. A minute with no coverage is a gap.              |
+| PRK-006 | Automatic entry and exit          | partial        | The ledger authorizes one intent. The book holds submission. Entry pause, exits-only, and a signing halt are separate. | Send no Jupiter order. Connect exits to positions.          | EXE-001    | `packages/core/src/execution/book.ts`       | A timeout does not create a second buy. Deploy keeps `AUTOBUY_MODE=dry_run`.     |
+| PRK-007 | Flap parser archived              | build-complete | `BSC_INGEST` defaults to off. The parser and stored rows stay.                                                         | None for the archive. Trading stays excluded.               | none       | `apps/ingestor/src/bsc.ts`                  | The default Solana start opens no BSC socket.                                    |
 
 ### FLOW-001. One path from ingest to evaluation
 
 - Requirement: one workflow from ingest, through wallet classification, screening and risk, the decision, execution, reconciliation, the owner view, and evaluation.
-- Status: build-complete.
+- Status: partial.
+- Evidence: `runSimulatedWorkflow` is not started by compose.
 - What exists: `runSimulatedWorkflow` stores one run id on the event, the decision, the held execution, the ledger step, and the evaluation step. The dashboard reads that id. No order is sent.
 - Remaining work: none for the simulated path. The live processes do not start this path on their own.
 - Dependency: ACC-001, EXE-001, DSH-001, EVL-001.
@@ -344,7 +373,8 @@ These rows repeat the disposition table so the matrix has one place for each par
 ### STR-002. Strategy interactions
 
 - Requirement: competing signals on one mint, stage transitions, position ownership, a shared bankroll, duplicate orders, and outcome attribution are explicit.
-- Status: build-complete.
+- Status: partial.
+- Evidence: `admitOne` is called from `runSimulatedWorkflow`, not from `cycle.ts`.
 - What exists: `admitOne` admits one signal, stores the other as not admitted, and reserves the cash once. The simulated workflow calls it.
 - Remaining work: none for that rule. The screener's older arms are still beside it.
 - Dependency: STR-001, ACC-002.
@@ -355,6 +385,7 @@ These rows repeat the disposition table so the matrix has one place for each par
 
 - Requirement: every process has a written list of the tables it reads and writes and the database role it uses.
 - Status: partial.
+- Evidence: CI creates `fomo_ingest` and checks a denied position write in `scripts/ci-compose-gates.sh`. The ingestor container still connects as the application role.
 - What exists: `db/permissions.ts` lists each process, its role, and the tables it reads and writes. The signer has no login. `PERMISSIONS_APPLIED` is false. The SQL file is still unapplied, and the ingestor still uses the application role.
 - Remaining work: connect each process as its own role. Nothing is applied to production.
 - Dependency: REL-005.
@@ -364,7 +395,8 @@ These rows repeat the disposition table so the matrix has one place for each par
 ### RDY-001. Build readiness is not data readiness
 
 - Requirement: a feature can be implemented while its inputs are unavailable. The unavailable state is stored and shown. It is not a zero and not a pass.
-- Status: build-complete.
+- Status: partial.
+- Evidence: `sizedFromRoute` and social readiness are library calls. The screener cycle does not store that result on a candidate.
 - What exists: a missing route, an unready stage, and a missing or stale social lookup are `unavailable` with a null value. The dashboard shows that state. None of them become a size or a zero.
 - Remaining work: none for the shared result.
 - Dependency: none.
@@ -375,6 +407,7 @@ These rows repeat the disposition table so the matrix has one place for each par
 
 - Requirement: the finished build has its own release evidence and its own retained artifact. Pull request #60's green head does not cover later commits.
 - Status: not built.
+- Evidence: Not cut. #60's artifact does not cover later commits.
 - What exists: the #60 route, artifact `14953876440`, and digest `sha256:06762134cf090867561ad4f471e9a8456ca4245957a22d663c1522a9cff7eb09`.
 - Remaining work: after the included rows are build-complete, cut one release from that commit. Do not reuse the earlier digest.
 - Dependency: REL-001, REL-003.

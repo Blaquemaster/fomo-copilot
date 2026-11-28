@@ -133,6 +133,7 @@ describe("early-buyer history retry", () => {
     const saveOwnerWalletRecords = vi.fn(
       async (_input: { measures: { kind: string }[] }) => undefined,
     );
+    const saveCreatorEvents = vi.fn(async () => undefined);
     await runWalletMaintenance({
       env,
       logger: {
@@ -161,6 +162,7 @@ describe("early-buyer history retry", () => {
           },
         ],
         saveOwnerWalletRecords,
+        saveCreatorEvents,
         saveHistoryMarks: async () => undefined,
         saveScoreShadow: async () => undefined,
         activeTrackedWallets: async () => [],
@@ -180,5 +182,6 @@ describe("early-buyer history retry", () => {
       "graduation",
       "own_result",
     ]);
+    expect(saveCreatorEvents).toHaveBeenCalledOnce();
   });
 });

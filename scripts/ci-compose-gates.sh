@@ -215,6 +215,49 @@ revoke insert, update, delete, truncate on table
   from fomo_shadow_ci;
 SQL
 
+echo "product roles on the CI database only"
+compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d fomo <<'SQL'
+drop role if exists fomo_ingest;
+drop role if exists fomo_screen;
+drop role if exists fomo_exec;
+drop role if exists fomo_report;
+create role fomo_ingest login nosuperuser nocreatedb nocreaterole noinherit password 'password1';
+create role fomo_screen login nosuperuser nocreatedb nocreaterole noinherit password 'password1';
+create role fomo_exec login nosuperuser nocreatedb nocreaterole noinherit password 'password1';
+create role fomo_report login nosuperuser nocreatedb nocreaterole noinherit password 'password1';
+grant connect on database fomo to fomo_ingest, fomo_screen, fomo_exec, fomo_report;
+grant usage on schema public to fomo_ingest, fomo_screen, fomo_exec, fomo_report;
+grant select, insert on table raw_events to fomo_ingest;
+grant usage, select on sequence raw_events_id_seq to fomo_ingest;
+revoke update, delete, truncate on table raw_events from fomo_ingest;
+grant select on table raw_events to fomo_screen, fomo_report;
+grant insert on table autobuy_intent to fomo_exec;
+grant usage, select on sequence autobuy_intent_id_seq to fomo_exec;
+revoke insert, update, delete, truncate on table raw_events from fomo_exec, fomo_report, fomo_screen;
+SQL
+compose --profile paper run --rm --no-deps --entrypoint node \
+  -e DATABASE_URL=postgres://fomo_ingest:password1@postgres:5432/fomo \
+  screener --input-type=module -e "$(cat <<'JS'
+import { createPool } from "@fomo/core";
+const pool = createPool(process.env.DATABASE_URL);
+const who = await pool.query("select current_user");
+if (who.rows[0].current_user !== "fomo_ingest") throw new Error("ingestor role mismatch");
+await pool.query(
+  "insert into raw_events (signature, event_index, slot, program_id, event_kind, payload, byte_length, received_at) values ('ci-role-ingest', 0, 1, 'prog', 'pump_create', '{}', 2, now())",
+);
+let denied = false;
+try {
+  await pool.query(
+    "insert into phasec_position (mint, stage, arm, status, alert_at, entry_after) values ('ci-role-deny', 'post_graduation', 'wallets_x_screen', 'pending', now(), now())",
+  );
+} catch (error) {
+  denied = /permission denied/i.test(String(error));
+}
+if (!denied) throw new Error("fomo_ingest wrote a position");
+await pool.end();
+JS
+)"
+
 echo "shadow container identity cannot write a position"
 compose --profile shadow run --rm --no-deps --entrypoint node shadow \
   --input-type=module -e "$(cat <<'JS'

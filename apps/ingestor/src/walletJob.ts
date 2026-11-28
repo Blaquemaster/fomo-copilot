@@ -151,6 +151,17 @@ async function runWalletPass(input: {
       ...walletPersistencePayload(marked),
     });
   }
+  if (typeof input.repo.saveCreatorEvents === "function") {
+    for (const row of marked) {
+      if (row.side !== "buy" || !row.wallet || !row.mint) continue;
+      await input.repo.saveCreatorEvents({
+        creator: row.wallet,
+        mint: row.mint,
+        detail: "commonControl=false",
+        recordedAt: new Date(),
+      });
+    }
+  }
   await input.repo.saveHistoryMarks(
     marked.flatMap((row) => {
       if (

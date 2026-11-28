@@ -76,7 +76,21 @@ describe("candidate log", () => {
     const pausedWallet = rows.find((row) => row.mint === "backed");
     expect(pausedWallet?.reason).toBe("during_pause");
     expect(pausedWallet?.recordedOnly).toBe(true);
-    expect(rows.some((row) => row.group === "random_unscreened")).toBe(true);
+    expect(rows.some((row) => row.group === "random_unscreened")).toBe(false);
+    const open = buildCandidateLog({
+      now,
+      rules,
+      paused: false,
+      entries: [],
+      prices: new Map([["clean", 0.01]]),
+      coins: [
+        coin("clean"),
+        coin("bad", { mintAuthorityActive: true }),
+        coin("wait", { entryQuoteImpactPct: null }),
+        coin("backed", { trackedBuyers: 2 }),
+      ],
+    });
+    expect(rows.map((row) => row.mint).sort()).toEqual(open.map((row) => row.mint).sort());
     expect(rows.every((row) => row.outcomeDueAt.getTime() - now.getTime() === 60 * 60 * 1000)).toBe(
       true,
     );

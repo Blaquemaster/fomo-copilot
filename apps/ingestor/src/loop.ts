@@ -91,6 +91,8 @@ import {
   scanInstructionHistory,
   type RpcMeter,
 } from "./helius.js";
+import { runHistoryMaintenance } from "./historyJob.js";
+import { runSocialMaintenance } from "./socialJob.js";
 import { runWalletMaintenance } from "./walletJob.js";
 import { createWalletSubscriptions } from "./walletSubs.js";
 
@@ -195,6 +197,16 @@ export async function runIngestLoop(input: {
     }).catch((error: unknown) => {
       input.logger.error({ err: error }, "wallet maintenance stopped");
     });
+    void runHistoryMaintenance({ repo: input.repo, signal: input.signal }).catch(
+      (error: unknown) => {
+        input.logger.error({ err: error }, "history maintenance stopped");
+      },
+    );
+    void runSocialMaintenance({ repo: input.repo, signal: input.signal }).catch(
+      (error: unknown) => {
+        input.logger.error({ err: error }, "social maintenance stopped");
+      },
+    );
   }
   const heapMs = input.deps?.heapSampleMs ?? 5 * 60 * 1000;
   const heapTimer =
