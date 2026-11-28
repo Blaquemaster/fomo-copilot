@@ -17,6 +17,7 @@ GRANT CONNECT ON DATABASE <POSTGRES_DB> TO fomo_ingest, fomo_screen, fomo_exec, 
 GRANT USAGE ON SCHEMA public TO fomo_ingest, fomo_screen, fomo_exec, fomo_report;
 
 GRANT SELECT, INSERT ON TABLE raw_events TO fomo_ingest;
+GRANT SELECT ON TABLE owner_position, phasec_position TO fomo_ingest;
 GRANT SELECT, INSERT, UPDATE ON TABLE ingest_status, ingest_checkpoint, ingest_backfill TO fomo_ingest;
 REVOKE UPDATE, DELETE, TRUNCATE ON TABLE raw_events FROM fomo_ingest;
 
