@@ -172,8 +172,11 @@ export function buildCandidateLog(input: {
       recordedOnly: true,
     });
   }
-  const walletCount = rows.filter((row) => row.group === "wallet").length;
+  const walletCount = rows.filter(
+    (row) => row.group === "wallet" && row.duringPause !== true,
+  ).length;
   const walletMints = new Set(rows.filter((row) => row.group === "wallet").map((row) => row.mint));
+  const logged = new Set(rows.map((row) => row.mint));
   if (input.experiment === true) {
     applyExperimentControls(rows, {
       ...input,
@@ -184,7 +187,12 @@ export function buildCandidateLog(input: {
   }
   const pool = input.coins.filter((coin) => {
     const stage = stageForCoin(coin, input.now);
-    return stage === "trench" && !walletMints.has(coin.mint) && !isFlapMint(coin.mint);
+    return (
+      stage === "trench" &&
+      !walletMints.has(coin.mint) &&
+      !logged.has(coin.mint) &&
+      !isFlapMint(coin.mint)
+    );
   });
   const draw = [...pool]
     .sort((left, right) => rankKey(left.mint, input.now) - rankKey(right.mint, input.now))

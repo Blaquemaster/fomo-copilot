@@ -815,6 +815,13 @@ create table if not exists wallet_shared_funding (
   check (common_control = false)
 );
 alter table completion_decision add column if not exists policy_version text;
+create table if not exists raw_market_evidence (
+  id bigserial primary key,
+  mint text not null,
+  observed_at timestamptz not null,
+  volume double precision not null,
+  kind text not null
+);
 create table if not exists cash_entry (
   id bigserial primary key,
   run_id text not null,
@@ -1109,6 +1116,10 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       ["034_execution_records"],
     );
     await client.query(
+      "insert into schema_migrations (id) values ($1) on conflict (id) do nothing",
+      ["035_market_evidence"],
+    );
+    await client.query(
       `update ingest_recall_audit a
        set skipped = true,
            error_reason = 'before_coverage'
@@ -1210,6 +1221,29 @@ export class IngestRepository {
     } finally {
       client.release();
     }
+  }
+
+  async syncMarketMinutes(now: Date): Promise<{ universe: number }> {
+    const { syncMarketMinutes } = await import("../history/sync.js");
+    return syncMarketMinutes(this.pool, now);
+  }
+
+  async syncSocialObservations(now: Date): Promise<{ mints: number; chargedReads: number }> {
+    const { syncSocialObservations } = await import("../ingest/socialSync.js");
+    return syncSocialObservations(this.pool, now);
+  }
+
+  async saveCreatorEvents(input: {
+    creator: string;
+    mint: string;
+    detail: string;
+    recordedAt: Date;
+  }): Promise<void> {
+    await this.pool.query(
+      `insert into creator_event (creator, kind, mint, detail, recorded_at)
+       values ($1,'launch',$2,$3,$4)`,
+      [input.creator, input.mint, input.detail, input.recordedAt],
+    );
   }
 
   async insertRaw(
