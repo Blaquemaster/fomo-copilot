@@ -14,6 +14,10 @@ import { syncMarketMinutes } from "../history/sync.js";
 import { syncSocialObservations } from "../ingest/socialSync.js";
 import { walletPersistencePayload } from "../ingest/walletIntelligence.js";
 import { admitOne } from "../phasec/admission.js";
+import { planExit } from "../phasec/exit.js";
+import { EXPERIMENT_PROTOCOL } from "../phasec/experimentProtocol.js";
+import { screenCoin } from "../phasec/screen.js";
+import { secondWaveSignal } from "../phasec/secondWave.js";
 import { applyEntryPolicy, POLICY_VERSION, positionWriteAllowed } from "../phasec/policy.js";
 import { EXECUTION_ASSUMPTIONS, evaluationRunner, primaryReport } from "../evaluation/primary.js";
 import {
@@ -639,6 +643,35 @@ export async function runWalletOnce(pool: pg.Pool, now: Date): Promise<ServiceRe
       [measure.wallet, measure.mint, measure.kind, measure.status, measure.value, now],
     );
   }
+  for (const movement of payload.movements) {
+    await pool.query(
+      `insert into wallet_movement (instruction_name, class, recorded_at) values ($1,$2,$3)`,
+      [movement.instructionName, movement.class, now],
+    );
+  }
+  for (const report of payload.evidence) {
+    await pool.query(
+      `insert into wallet_evidence_report
+         (wallet, sample_size, missing, holding_period_ms, downside, concentration, recorded_at)
+       values ($1,$2,$3,$4,$5,$6,$7)
+       on conflict (wallet) do update set
+         sample_size = excluded.sample_size,
+         missing = excluded.missing,
+         holding_period_ms = excluded.holding_period_ms,
+         downside = excluded.downside,
+         concentration = excluded.concentration,
+         recorded_at = excluded.recorded_at`,
+      [
+        report.wallet,
+        report.sampleSize,
+        report.missing,
+        report.holdingPeriodMs,
+        report.downside,
+        report.concentration,
+        now,
+      ],
+    );
+  }
   return {
     service: "wallet",
     state: "written",
@@ -647,6 +680,88 @@ export async function runWalletOnce(pool: pg.Pool, now: Date): Promise<ServiceRe
     submit: false,
     latencyMs: null,
   };
+}
+
+/** Parked exits stay recorded and off. Missing second-wave facts stay unavailable. */
+export async function recordParkedStrategies(pool: pg.Pool, now: Date): Promise<void> {
+  const wave = secondWaveSignal(
+    {
+      mint: "wave-ci",
+      graduatedAt: null,
+      volume1hUsd: null,
+      volume4hUsd: null,
+      volume7dUsd: null,
+      priceUsd: null,
+      postGradRangeHigh: null,
+      holderGrowthPct: null,
+      liquidityUsd: null,
+      liquidityGrowthPct: null,
+      trackedBuys: 0,
+    },
+    now,
+  );
+  const stop = planExit({
+    openedAt: now,
+    now,
+    entryQuote: 1,
+    latestQuote: 0.5,
+    stopPct: EXPERIMENT_PROTOCOL.stops ? 25 : Number.POSITIVE_INFINITY,
+    horizonMs: EXPERIMENT_PROTOCOL.horizonMs,
+    screenFailed: false,
+  });
+  const rows = [
+    ["strategy:scale-out", "unavailable", "scale_out_off_primary"],
+    ["strategy:stop", "unavailable", stop.exit ? "stop" : "stops_false"],
+    [
+      "strategy:take-profit",
+      "unavailable",
+      EXPERIMENT_PROTOCOL.takeProfit ? "take_profit" : "take_profit_false",
+    ],
+    ["strategy:second-wave", wave === "breakout" ? "ready" : "unavailable", wave],
+  ] as const;
+  for (const [runId, state, detail] of rows) {
+    await pool.query(
+      `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+       values ($1,'decision',$2,$3,$4,$5)
+       on conflict (run_id, step) do update set state = excluded.state, detail = excluded.detail, recorded_at = excluded.recorded_at`,
+      [runId, runId, state, detail, now],
+    );
+  }
+}
+
+/** A missing holder count is watch, not a passing number. */
+export async function recordUnknownScreen(pool: pg.Pool, now: Date): Promise<string> {
+  const screen = screenCoin(
+    {
+      mintAuthorityActive: false,
+      freezeAuthorityActive: false,
+      transferFeeBps: 0,
+      exitQuoteImpactPct: 1,
+      top10HoldersPct: null,
+      sniperBundlePct: 0,
+      liquidityUsd: 1000,
+      uniqueMakers1h: 10,
+      creatorSells: 0,
+      quoteError: false,
+      tokenExtension: "classic",
+    },
+    {
+      failMintAuthority: true,
+      failFreezeAuthority: true,
+      transferFeeBpsAbove: 100,
+      exitImpactPctAbove: 25,
+      top10Warn: 30,
+      sniperWarn: 20,
+      minLiquidityUsd: 100,
+      minMakers1h: 1,
+    },
+  );
+  await pool.query(
+    `insert into phasec_alert (mint, stage, arm, kind, created_at, body)
+     values ('screen-ci','post_graduation','wallets_x_screen',$1,$2,$3)`,
+    [screen.verdict, now, screen.warnings.join("; ")],
+  );
+  return screen.verdict;
 }
 
 export async function runEvaluationOnce(pool: pg.Pool): Promise<{

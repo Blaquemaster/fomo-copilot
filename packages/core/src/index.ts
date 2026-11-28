@@ -292,6 +292,8 @@ export { rpcLookupResolver, type LookupTableResolver } from "./execution/envelop
 export { buildDryRunSwap, reviewSwapMessage, type SwapTerms } from "./execution/swapReview.js";
 export { collectCreatorRecords, creatorSnapshots } from "./creator/collect.js";
 export {
+  recordParkedStrategies,
+  recordUnknownScreen,
   recoverDurable,
   runCreatorOnce,
   runEvaluationOnce,

@@ -360,7 +360,8 @@ values ('mint-held', 'curve-held', 'creator-a', 1, now(), 'sig-held'),
        ('mint-sold', 'curve-sold', 'creator-a', 1, now(), 'sig-sold')
 on conflict (mint) do nothing;
 insert into pump_trade (signature, event_index, slot, mint, side, trader, is_creator, reason)
-values ('sig-sell', 0, 2, 'mint-sold', 'sell', 'creator-a', true, 'creator')
+values ('sig-sell', 0, 2, 'mint-sold', 'sell', 'creator-a', true, 'creator'),
+       ('sig-buy-ci', 0, 2, 'mint-held', 'buy', 'wallet-ci', false, 'wallet')
 on conflict (signature, event_index) do nothing;
 insert into wallet_shared_funding (funder, wallet, common_control)
 values ('funder-1', 'creator-a', false)
@@ -387,6 +388,39 @@ wait_log fomo-ci-social '"service":"social"'
 wait_log fomo-ci-creator 'relationships:1'
 wait_log fomo-ci-wallet '"service":"wallet"'
 wait_log fomo-ci-evaluate '"notAnEdge":true'
+kinds=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select string_agg(kind, ',' order by kind) from wallet_measure where wallet = 'wallet-ci'")
+test "$kinds" = "follower,graduation,own_result"
+movement=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select class from wallet_movement where instruction_name = 'buy' order by id desc limit 1")
+test "$movement" = "swap"
+missing=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select missing from wallet_evidence_report where wallet = 'wallet-ci'")
+test "$missing" = "1"
+compose --profile paper run --rm --no-deps --entrypoint node \
+  -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
+  screener --input-type=module -e "$(cat <<'JS'
+import { createPool, recordParkedStrategies } from "@fomo/core";
+const pool = createPool(process.env.DATABASE_URL);
+await recordParkedStrategies(pool, new Date());
+await pool.end();
+process.exit(0);
+JS
+)"
+compose --profile paper run --rm --no-deps --entrypoint node \
+  -e DATABASE_URL=postgres://fomo_screen:password1@postgres:5432/fomo \
+  screener --input-type=module -e "$(cat <<'JS'
+import { createPool, recordUnknownScreen } from "@fomo/core";
+const pool = createPool(process.env.DATABASE_URL);
+const verdict = await recordUnknownScreen(pool, new Date());
+if (verdict !== "watch") throw new Error(verdict);
+await pool.end();
+process.exit(0);
+JS
+)"
+parked=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select string_agg(detail, ',' order by run_id) from workflow_step where run_id like 'strategy:%' and step = 'decision'")
+test "$parked" = "scale_out_off_primary,outside_window,stops_false,take_profit_false"
+screen=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select kind || ':' || body from phasec_alert where mint = 'screen-ci'")
+test "$screen" = "watch:holders missing"
+compose exec -T postgres psql -U fomo -d fomo -c "insert into owner_feed (name, gap, observed_at) values ('pump', true, now()) on conflict (name) do update set gap = true, observed_at = now()" >/dev/null
+compose exec -T postgres psql -U fomo -d fomo -c "insert into diagnostic_spend (scope, helius_credits, jupiter_quotes, public_rpc_calls, spent_usd_micros) values ('monitor-ci', 1000, 0, 0, 0) on conflict (scope) do update set helius_credits = 1000" >/dev/null
 unsold=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select status from creator_holding where creator = 'creator-a' and mint = 'mint-held'")
 sold=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select status from creator_holding where creator = 'creator-a' and mint = 'mint-sold'")
 test "$unsold" = "observed_unsold"
@@ -416,7 +450,12 @@ if (!login.ok) throw new Error("dashboard login failed");
 const cookie = login.headers.get("set-cookie") ?? "";
 const view = await fetch("http://127.0.0.1:8787/api/view", { headers: { cookie } });
 const body = await view.text();
-if (!view.ok || !body.includes('"tradingControl":"absent"')) {
+if (
+  !view.ok ||
+  !body.includes('"tradingControl":"absent"') ||
+  !body.includes('"gap":true') ||
+  !body.includes('"diagnosticRemaining":49000')
+) {
   throw new Error(body);
 }
 const missing = await fetch("http://127.0.0.1:8787/api/view");
