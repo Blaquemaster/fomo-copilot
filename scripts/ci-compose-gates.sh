@@ -71,7 +71,8 @@ compose --profile paper run --rm --no-deps --entrypoint node screener \
   --input-type=module -e 'import { createPool, migrate } from "@fomo/core"; const pool = createPool(process.env.DATABASE_URL); await migrate(pool); await pool.end();'
 docker tag "$image_id" fomo-ci-screener:latest
 echo "owner migrate command"
-compose --profile migrate run --rm --no-deps --no-build migrate | grep -q "migrate complete"
+migrate_log=$(compose --profile migrate run --rm --no-deps migrate)
+printf '%s\n' "$migrate_log" | grep -q "migrate complete"
 if compose config --services | grep -qx migrate; then
   echo "migrate service started without its profile" >&2
   exit 1
