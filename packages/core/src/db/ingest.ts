@@ -898,6 +898,38 @@ create table if not exists cash_entry (
   note text not null,
   recorded_at timestamptz not null
 );
+alter table cash_entry add column if not exists intent_id text;
+alter table cash_entry add column if not exists chain_event_id text;
+alter table cash_entry add column if not exists quantity_kind text;
+create unique index if not exists cash_entry_intent_attempt_idx
+  on cash_entry (intent_id, kind) where kind = 'attempt' and intent_id is not null;
+create unique index if not exists cash_entry_chain_leg_idx
+  on cash_entry (chain_event_id, kind) where chain_event_id is not null;
+create table if not exists replay_observation (
+  id text primary key,
+  observed_at timestamptz not null,
+  kind text not null,
+  quoted double precision,
+  simulated double precision,
+  confirmed double precision
+);
+create table if not exists execution_receipt (
+  chain_event_id text primary key,
+  intent_id text not null,
+  outcome text not null,
+  confirmed_out double precision,
+  fee double precision not null,
+  recorded_at timestamptz not null
+);
+create table if not exists execution_checkpoint (
+  intent_id text not null,
+  stage text not null,
+  worker_id text not null,
+  chain_event_id text,
+  outcome text,
+  recorded_at timestamptz not null,
+  primary key (intent_id, stage)
+);
 create table if not exists workflow_step (
   run_id text not null,
   step text not null,

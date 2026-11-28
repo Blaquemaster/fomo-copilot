@@ -13,6 +13,11 @@ await startApp({
     const repo = new IngestRepository(pool);
     try {
       if (!env.INGESTOR_SKIP_MIGRATE) await migrate(pool);
+      const who = await pool.query<{ current_user: string }>("select current_user");
+      logger.info(
+        { role: who.rows[0]?.current_user ?? "unknown", migrate: !env.INGESTOR_SKIP_MIGRATE },
+        "ingestor role",
+      );
       if (process.argv.includes("--spot-check")) {
         process.stdout.write(`${await repo.spotCheckText(20)}\n`);
         return;

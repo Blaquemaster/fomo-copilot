@@ -286,20 +286,28 @@ export {
   hashMessage,
   reviewDecodedMessage,
 } from "./execution/message.js";
+export { claimWork, recoverExecution } from "./execution/recovery.js";
 export { TEST_SIGNER_WALLET } from "./execution/testWallet.js";
 export { rpcLookupResolver, type LookupTableResolver } from "./execution/envelope.js";
 export { buildDryRunSwap, reviewSwapMessage, type SwapTerms } from "./execution/swapReview.js";
 export { collectCreatorRecords, creatorSnapshots } from "./creator/collect.js";
 export {
+  recoverDurable,
   runCreatorOnce,
   runEvaluationOnce,
   runExecutorOnce,
   runHistoryOnce,
+  runLogicalReplay,
   runReconcileOnce,
   runSocialOnce,
   runWalletOnce,
   type ExecutorClients,
 } from "./workflow/servicePass.js";
+export {
+  REPLAY_SCORED_DAYS,
+  REPLAY_WARMUP_DAYS,
+  replaySchedule,
+} from "./evaluation/logicalReplay.js";
 export { readOwnerSnapshot } from "./dashboard/records.js";
 export { dashboardShouldListen, startDashboardServer } from "./dashboard/server.js";
 export { dashboardView } from "./dashboard/view.js";

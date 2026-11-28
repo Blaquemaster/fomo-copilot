@@ -1,7 +1,10 @@
 import type pg from "pg";
 
 import { collectCreatorRecords } from "../creator/collect.js";
+import { decideAt, type ReplayDecision, type ReplayFact } from "../evaluation/logicalReplay.js";
 import { executionEconomics } from "../execution/economics.js";
+import { claimWork, recoverExecution, type CheckpointStage } from "../execution/recovery.js";
+import type { RiskMode } from "../execution/ledger.js";
 import { decodeBase58 } from "../ingest/base58.js";
 import { TOKEN_PROGRAM_ID, WSOL_MINT } from "../execution/pda.js";
 import { buildDryRunSwap } from "../execution/swapReview.js";
@@ -21,6 +24,8 @@ import {
 } from "../records/decisionFacts.js";
 import { sizedFromRoute } from "../records/readiness.js";
 import type { EarlyBuy } from "../ingest/wallets.js";
+
+const finishedMints = new Set<string>();
 
 export interface ServiceReport {
   service: string;
@@ -42,6 +47,41 @@ export interface ExecutorClients {
     reservationUsd: number;
   }) => Promise<{ ok: true; txHash: string } | { ok: false; reason: string }>;
   sign: (input: { intentId: string; txMessageBase64: string }) => Promise<SignResult>;
+}
+
+async function writeLeg(
+  db: pg.Pool | pg.PoolClient,
+  input: {
+    runId: string;
+    intentId: string;
+    chainEventId: string | null;
+    kind: "attempt" | "fee" | "fill" | "correction";
+    amount: number;
+    quantityKind: "quoted" | "simulated" | "confirmed";
+    now: Date;
+  },
+): Promise<void> {
+  const conflict =
+    input.kind === "attempt"
+      ? "on conflict (intent_id, kind) where kind = 'attempt' and intent_id is not null do nothing"
+      : "on conflict (chain_event_id, kind) where chain_event_id is not null do nothing";
+  const sql = `insert into cash_entry
+      (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+     values ($1,$2,$3,$4,$5,$6,$7,$8)
+     ${conflict}`;
+  const params = [
+    input.runId,
+    input.intentId,
+    input.chainEventId,
+    input.kind,
+    input.amount,
+    `quantity=${input.quantityKind}`,
+    input.quantityKind,
+    input.now,
+  ];
+  await db.query(sql, params);
+  const replay = await db.query(sql, params);
+  if ((replay.rowCount ?? 0) !== 0) throw new Error("chain leg duplicated");
 }
 
 export async function runExecutorOnce(
@@ -83,13 +123,13 @@ export async function runExecutorOnce(
        and recorded_only = false
        and not exists (
          select 1 from workflow_step w
-         where w.run_id = 'exec:candidate:' || c.id::text and w.step = 'execution'
+         where w.mint = c.mint and w.step = 'execution'
        )
      order by pass_at asc
      limit 1`,
   );
   const row = found.rows[0];
-  if (!row) {
+  if (!row || finishedMints.has(row.mint)) {
     return {
       service: "executor",
       state: "idle",
@@ -99,6 +139,56 @@ export async function runExecutorOnce(
       latencyMs: null,
     };
   }
+  const workerId = process.env["WORKER_ID"] ?? "executor";
+  const runId = `exec:candidate:${row.signature}`;
+  await pool.query(
+    `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
+     values ($1,'reserved',$2,'none',$3)
+     on conflict (intent_id, stage) do nothing`,
+    [runId, workerId, input.now],
+  );
+  const holder = await pool.query<{ worker_id: string }>(
+    `select worker_id from execution_checkpoint where intent_id = $1 and stage = 'reserved'`,
+    [runId],
+  );
+  const claimed = claimWork({
+    holder: holder.rows[0]?.worker_id ?? null,
+    workerId,
+    leaseExpired: false,
+    outcome: "none",
+  });
+  if (!claimed.ok) {
+    return {
+      service: "executor",
+      state: claimed.reason,
+      mint: row.mint,
+      policyVersion: null,
+      submit: false,
+      latencyMs: null,
+    };
+  }
+  await pool.query(
+    `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+     values ($1,'execution',$2,'claimed','claimed',$3)
+     on conflict (run_id, step) do nothing`,
+    [runId, row.mint, input.now],
+  );
+  const markRefused = async (state: string): Promise<ServiceReport> => {
+    await pool.query(
+      `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+       values ($1,'execution',$2,'refused',$3,$4)
+       on conflict (run_id, step) do nothing`,
+      [runId, row.mint, state, input.now],
+    );
+    return {
+      service: "executor",
+      state,
+      mint: row.mint,
+      policyVersion: null,
+      submit: false,
+      latencyMs: null,
+    };
+  };
   const route = "available" as const;
   const size = sizedFromRoute({ route, amount: 5 });
   const policy = applyEntryPolicy({
@@ -129,16 +219,7 @@ export async function runExecutorOnce(
   } catch {
     feePayer = new Uint8Array();
   }
-  if (feePayer.length !== 32) {
-    return {
-      service: "executor",
-      state: "wallet_invalid",
-      mint: row.mint,
-      policyVersion: null,
-      submit: false,
-      latencyMs: null,
-    };
-  }
+  if (feePayer.length !== 32) return markRefused("wallet_invalid");
   let outputMint: Uint8Array;
   try {
     outputMint = decodeBase58(row.mint);
@@ -148,14 +229,7 @@ export async function runExecutorOnce(
   const wsol = decodeBase58(WSOL_MINT);
   const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
   if (outputMint.length !== 32 || wsol.length !== 32 || tokenProgram.length !== 32) {
-    return {
-      service: "executor",
-      state: "mint_invalid",
-      mint: row.mint,
-      policyVersion: null,
-      submit: false,
-      latencyMs: null,
-    };
+    return markRefused("mint_invalid");
   }
   const txMessage = buildDryRunSwap({
     wallet: feePayer,
@@ -169,7 +243,6 @@ export async function runExecutorOnce(
     side: "buy",
   });
   const txMessageBase64 = Buffer.from(txMessage).toString("base64");
-  const runId = `exec:candidate:${row.signature}`;
   const decisionAt = Date.now();
   const authorized =
     admission?.admitted && stage.open
@@ -210,9 +283,13 @@ export async function runExecutorOnce(
       admission?.admitted ? "ready" : "unavailable",
       admission?.rejected[0]?.reason ?? "none",
     ],
-    ["quote", "estimated", economics.quote.estimatedFee === null ? "unknown" : "estimated"],
-    ["simulation", "held", signed.reason],
-    ["fill", "absent", "no_fill"],
+    [
+      "quote",
+      "estimated",
+      `quoted_out=1000000;estimated_fee=${economics.quote.estimatedFee === null ? "unknown" : "set"}`,
+    ],
+    ["simulation", "held", "simulated_out=held"],
+    ["fill", "absent", "confirmed_out=null:no_fill"],
     [
       "execution",
       signed.ok ? "authorized" : "refused",
@@ -250,12 +327,42 @@ export async function runExecutorOnce(
       runId,
       POLICY_VERSION,
     ]);
+    await writeLeg(client, {
+      runId,
+      intentId: runId,
+      chainEventId: null,
+      kind: "attempt",
+      amount: 0,
+      quantityKind: "quoted",
+      now: input.now,
+    });
     await client.query(
-      `insert into cash_entry (run_id, kind, amount, note, recorded_at)
-       select $1, 'attempt', 0, 'submission held', $2
-       where not exists (select 1 from cash_entry where run_id = $1 and kind = 'attempt')`,
-      [runId, input.now],
+      `insert into execution_checkpoint
+         (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
+       values ($1,'signed',$2,$3,'none',$4)
+       on conflict (intent_id, stage) do nothing`,
+      [runId, "executor", signed.ok ? signed.signature : null, input.now],
     );
+    if (signed.ok && signed.signature) {
+      await writeLeg(client, {
+        runId,
+        intentId: runId,
+        chainEventId: signed.signature,
+        kind: "fee",
+        amount: 0,
+        quantityKind: "simulated",
+        now: input.now,
+      });
+      await writeLeg(client, {
+        runId,
+        intentId: runId,
+        chainEventId: signed.signature,
+        kind: "fill",
+        amount: 1_000_000,
+        quantityKind: "simulated",
+        now: input.now,
+      });
+    }
     if (signed.ok) {
       const reason = `${runId}:${signed.reason}`;
       await client.query(
@@ -279,6 +386,7 @@ export async function runExecutorOnce(
   } finally {
     client.release();
   }
+  finishedMints.add(row.mint);
   return {
     service: "executor",
     state: signed.reason,
@@ -287,6 +395,101 @@ export async function runExecutorOnce(
     submit: false,
     latencyMs,
   };
+}
+
+const MODES = new Set<RiskMode>(["open", "entries_paused", "exits_only", "signing_halt"]);
+const STAGES = new Set<CheckpointStage>([
+  "reserved",
+  "authorized",
+  "signed",
+  "submitted",
+  "confirmed",
+  "ambiguous",
+]);
+const OUTCOMES = new Set(["none", "ambiguous", "confirmed", "rejected", "partial", "fee_only"]);
+
+function asMode(value: string | undefined): RiskMode {
+  return value !== undefined && MODES.has(value as RiskMode) ? (value as RiskMode) : "open";
+}
+
+function asOutcome(
+  value: string | null,
+): "none" | "ambiguous" | "confirmed" | "rejected" | "partial" | "fee_only" {
+  if (value !== null && OUTCOMES.has(value)) {
+    return value as "none" | "ambiguous" | "confirmed" | "rejected" | "partial" | "fee_only";
+  }
+  return "none";
+}
+
+/** Records the recovery decision and does not delete a reservation or a signature. */
+export async function recoverDurable(pool: pg.Pool, now: Date): Promise<void> {
+  const control = await pool.query<{ mode: string }>("select mode from risk_control where id = 1");
+  const mode = asMode(control.rows[0]?.mode);
+  const expired = await pool.query<{ intent_id: string }>(
+    "select intent_id from risk_authorization where expires_at <= now()",
+  );
+  const expiredIds = new Set(expired.rows.map((row) => row.intent_id));
+  const checkpoints = await pool.query<{
+    intent_id: string;
+    stage: string;
+    outcome: string | null;
+    chain_event_id: string | null;
+  }>("select intent_id, stage, outcome, chain_event_id from execution_checkpoint");
+  for (const row of checkpoints.rows) {
+    if (!STAGES.has(row.stage as CheckpointStage)) continue;
+    const stage = row.stage as CheckpointStage;
+    const outcome = asOutcome(row.outcome);
+    const decision = recoverExecution({
+      stage,
+      mode,
+      outcome,
+      authorizationExpired: expiredIds.has(row.intent_id),
+      alreadySigned: row.chain_event_id !== null,
+      alreadySubmitted: stage === "submitted" || stage === "confirmed" || stage === "ambiguous",
+    });
+    await pool.query(
+      `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+       values ($1,'recovery','recovery',$2,$3,$4)
+       on conflict (run_id, step) do nothing`,
+      [
+        `recovery:${row.intent_id}`,
+        decision.releaseReservation ? "release" : "kept",
+        `release=${decision.releaseReservation};replace=${decision.submitReplacement};keepSignature=${decision.keepSignature};keepSubmission=${decision.keepSubmission};admit=${decision.admitNewEntry}`,
+        now,
+      ],
+    );
+  }
+}
+
+export async function runLogicalReplay(pool: pg.Pool, clockMs: number): Promise<ReplayDecision> {
+  const result = await pool.query<{
+    id: string;
+    observed_at: Date;
+    kind: string;
+    quoted: number | null;
+    simulated: number | null;
+    confirmed: number | null;
+  }>("select id, observed_at, kind, quoted, simulated, confirmed from replay_observation");
+  const facts: ReplayFact[] = [];
+  for (const row of result.rows) {
+    if (row.kind !== "admission" && row.kind !== "quote" && row.kind !== "outcome") continue;
+    facts.push({
+      id: row.id,
+      observedAt: row.observed_at.getTime(),
+      kind: row.kind,
+      quoted: row.quoted,
+      simulated: row.simulated,
+      confirmed: row.confirmed,
+    });
+  }
+  const observedAt = facts.find((fact) => fact.kind === "quote")?.observedAt ?? clockMs;
+  return decideAt({
+    facts,
+    clock: clockMs,
+    observedAt,
+    signedAt: clockMs,
+    confirmedAt: null,
+  });
 }
 
 export async function runReconcileOnce(pool: pg.Pool, now: Date): Promise<ServiceReport> {
@@ -309,6 +512,68 @@ export async function runReconcileOnce(pool: pg.Pool, now: Date): Promise<Servic
      on conflict (run_id, step) do update set state = 'held', detail = 'submission_boundary_held', recorded_at = excluded.recorded_at`,
     [row.run_id, row.mint, now],
   );
+  const partial = await pool.query<{ intent_id: string; chain_event_id: string | null }>(
+    `select intent_id, chain_event_id from execution_checkpoint where outcome = 'partial'`,
+  );
+  for (const correction of partial.rows) {
+    if (!correction.chain_event_id) continue;
+    await writeLeg(pool, {
+      runId: correction.intent_id,
+      intentId: correction.intent_id,
+      chainEventId: correction.chain_event_id,
+      kind: "correction",
+      amount: 1,
+      quantityKind: "simulated",
+      now,
+    });
+  }
+  const feeOnly = await pool.query<{ intent_id: string; chain_event_id: string | null }>(
+    `select intent_id, chain_event_id from execution_checkpoint where outcome = 'fee_only'`,
+  );
+  const receipts = await pool.query<{
+    intent_id: string;
+    chain_event_id: string;
+    outcome: string;
+    confirmed_out: number | null;
+    fee: number;
+  }>(`select intent_id, chain_event_id, outcome, confirmed_out, fee from execution_receipt`);
+  for (const receipt of receipts.rows) {
+    if (receipt.outcome === "ambiguous") continue;
+    if (receipt.fee > 0) {
+      await writeLeg(pool, {
+        runId: receipt.intent_id,
+        intentId: receipt.intent_id,
+        chainEventId: receipt.chain_event_id,
+        kind: "fee",
+        amount: receipt.fee,
+        quantityKind: "confirmed",
+        now,
+      });
+    }
+    if (receipt.outcome === "confirmed" && receipt.confirmed_out !== null) {
+      await writeLeg(pool, {
+        runId: receipt.intent_id,
+        intentId: receipt.intent_id,
+        chainEventId: receipt.chain_event_id,
+        kind: "fill",
+        amount: receipt.confirmed_out,
+        quantityKind: "confirmed",
+        now,
+      });
+    }
+  }
+  for (const fee of feeOnly.rows) {
+    if (!fee.chain_event_id) continue;
+    await writeLeg(pool, {
+      runId: fee.intent_id,
+      intentId: fee.intent_id,
+      chainEventId: fee.chain_event_id,
+      kind: "fee",
+      amount: 1,
+      quantityKind: "simulated",
+      now,
+    });
+  }
   return {
     service: "reconcile",
     state: "held",
@@ -487,6 +752,17 @@ async function signSwap(
        where not exists (select 1 from autobuy_intent where reason = $2)`,
       [input.mint, `${input.runId}:${signed.reason}`, now],
     );
+    if (signed.signature) {
+      await writeLeg(pool, {
+        runId: input.runId,
+        intentId: input.runId,
+        chainEventId: signed.signature,
+        kind: "fill",
+        amount: 1_000_000,
+        quantityKind: "simulated",
+        now,
+      });
+    }
   }
   return {
     service: "executor",

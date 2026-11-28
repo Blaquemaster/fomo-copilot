@@ -119,6 +119,36 @@ describe("execution book", () => {
     ).toBe("signing_paused");
   });
 
+  it("keeps the reservation when the only sell is unsupported", () => {
+    const orders = book();
+    orders.signal({
+      mint: "held",
+      stage: "trench",
+      side: "buy",
+      owner: "primary",
+      amount: 4,
+      coverage,
+      instructions: [instruction("held", 4)],
+      allowedAccounts: ["held"],
+      at: 1,
+    });
+    const exit = orders.signal({
+      mint: "held",
+      stage: "trench",
+      side: "sell",
+      owner: "primary",
+      amount: 4,
+      coverage: { stage: "trench", buy: "available", sell: "unavailable" },
+      instructions: [instruction("held", 4)],
+      allowedAccounts: ["held"],
+      at: 2,
+    });
+    expect(exit.state).toBe("exit_pending");
+    expect(exit.reason).toBe("blocked_exit");
+    expect(exit.reserved).toBe(4);
+    expect(orders.orders[0]?.reserved).toBe(4);
+  });
+
   it("records an unavailable route instead of sizing it", () => {
     const result = book().signal({
       mint: "curve",

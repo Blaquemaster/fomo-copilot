@@ -12,6 +12,17 @@ CONFIRM=hold-production-deploy bash scripts/hold-deploy-workflow.sh --disable
 
 After the merge, `scripts/check-merged-tree.sh --tree <reviewed-tree> --ref origin/main` must pass. The merge commit id may differ. The tree hash must equal the reviewed candidate.
 
+## Release blocker
+
+Read on 28 November 2026 from `main` at `6555907ee2a0cdf45a6b5cc7dafe92790d833a6b`. That branch's Deploy workflow triggers on every push to `main`. The five newest runs were completed. None of those five were queued. This tree was not used to change `main`.
+
+The final single release must not land on `main` until one of these is true:
+
+- The Deploy workflow on `main` listens only for `workflow_dispatch`.
+- The owner approves that merge as the deploy.
+
+This branch's Deploy workflow is already `workflow_dispatch` only. That does not change the file GitHub runs for a push to `main`.
+
 ## What you can approve now
 
 Conditional on the checks in this revision: a bounded rollout and a diagnostic collection. Steps 0 through 8 below are the approval checklist, including the named stops for schema drift and the live probes. Do not dispatch until the publish check prints `replacement may start` and the pre-dispatch restore has succeeded.

@@ -15,6 +15,8 @@ POSTGRES_USER=fomo
 POSTGRES_PASSWORD=password1
 POSTGRES_DB=fomo
 DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo
+INGEST_ROLE_PASSWORD=password1
+INGEST_DATABASE_URL=postgres://fomo_ingest:password1@postgres:5432/fomo
 HELIUS_API_KEY=ci-fake-helius
 TELEGRAM_BOT_TOKEN=ci-fake-token
 TELEGRAM_ADMIN_CHAT_ID=1
@@ -311,6 +313,30 @@ wait_log fomo-ci-executor "submission_boundary_held"
 docker logs fomo-ci-executor 2>&1 | grep -q '"submit":false'
 intents=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:candidate:%'")
 test "$intents" = "1"
+quote=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select detail from workflow_step where step = 'quote' and run_id like 'exec:candidate:%' order by recorded_at desc limit 1")
+simulation=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select detail from workflow_step where step = 'simulation' and run_id like 'exec:candidate:%' order by recorded_at desc limit 1")
+fill=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select detail from workflow_step where step = 'fill' and run_id like 'exec:candidate:%' order by recorded_at desc limit 1")
+times=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select detail from workflow_step where step = 'times' and run_id like 'exec:candidate:%' order by recorded_at desc limit 1")
+test "$quote" = "quoted_out=1000000;estimated_fee=unknown"
+test "$simulation" = "simulated_out=held"
+test "$fill" = "confirmed_out=null:no_fill"
+echo "$times" | grep -q 'solana-2026-11-28'
+cash=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from cash_entry where kind = 'attempt' and run_id like 'exec:candidate:%'")
+test "$cash" = "1"
+legs=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select kind || '|' || coalesce(chain_event_id,'') || '|' || coalesce(quantity_kind,'') || '|' || count(*)::text from cash_entry where intent_id like 'exec:candidate:%' group by kind, chain_event_id, quantity_kind order by kind")
+echo "$legs" | grep -qx 'attempt||quoted|1'
+fee_line=$(echo "$legs" | grep '^fee|')
+fill_line=$(echo "$legs" | grep '^fill|')
+fee_chain=${fee_line#fee|}
+fee_chain=${fee_chain%%|*}
+fill_chain=${fill_line#fill|}
+fill_chain=${fill_chain%%|*}
+test -n "$fee_chain"
+test "$fee_chain" = "$fill_chain"
+echo "$fee_line" | grep -q '|simulated|1'
+echo "$fill_line" | grep -q '|simulated|1'
+confirmed=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from cash_entry where intent_id like 'exec:candidate:%' and quantity_kind = 'confirmed'")
+test "$confirmed" = "0"
 sleep 2
 intents_again=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:candidate:%'")
 test "$intents_again" = "1"
@@ -397,6 +423,148 @@ const missing = await fetch("http://127.0.0.1:8787/api/view");
 if (missing.status !== 401) throw new Error("dashboard allowed an anonymous view");
 JS
 )"
+echo "failure, isolation, and restart checks"
+docker exec fomo-ci-executor printenv > /tmp/fomo-exec-env.txt
+grep -q '^SIGNER_TOKEN=' /tmp/fomo-exec-env.txt
+if grep -q 'fomo-test-signer-2026-11-28-seed' /tmp/fomo-exec-env.txt; then
+  echo "executor can read the signer seed" >&2
+  exit 1
+fi
+docker exec fomo-ci-signer printenv > /tmp/fomo-signer-env.txt
+if grep -q '^DATABASE_URL=' /tmp/fomo-signer-env.txt; then
+  echo "signer has a database login" >&2
+  exit 1
+fi
+docker exec fomo-ci-executor node --input-type=module -e 'const response = await fetch("http://127.0.0.1:8790/sign"); if (response.status !== 401) throw new Error(String(response.status));'
+denied_policy=$(compose exec -T postgres psql -U fomo_exec -d fomo -At -c "update risk_control set mode = 'signing_halt'" 2>&1 || true)
+echo "$denied_policy" | grep -q 'permission denied'
+buys_before=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
+compose exec -T postgres psql -U fomo -d fomo -c "notify fomo_admission, 'not-a-real-mint'"
+compose exec -T postgres psql -U fomo -d fomo -c "update risk_control set mode = 'signing_halt', bankroll = 10"
+compose exec -T postgres psql -U fomo -d fomo -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), 'EGedTSu2zdFNT1k7phURksCpcwHNyxepLzSMYGApump', 'post_graduation', 'wallet', 'pass', 'second-worker', false, false, now())"
+sleep 2
+buys_after=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
+test "$buys_before" = "$buys_after"
+consumed_kept=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from risk_authorization where consumed_at is not null")
+test "$consumed_kept" = "2"
+compose exec -T postgres psql -U fomo -d fomo -c "insert into execution_checkpoint (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at) values ('partial-intent', 'signed', 'executor', 'chain-partial', 'partial', now()), ('fee-intent', 'submitted', 'executor', 'chain-fee', 'fee_only', now()), ('lost-intent', 'submitted', 'executor', 'chain-lost', 'ambiguous', now()) on conflict do nothing"
+compose exec -T postgres psql -U fomo -d fomo -c "insert into risk_reservation (id, mint, purpose, amount, created_at) values ('lost-intent', 'EGedTSu2zdFNT1k7phURksCpcwHNyxepLzSMYGApump', 'entry', 5, now()) on conflict do nothing"
+echo "checkpoints before reconcile:"
+compose exec -T postgres psql -U fomo -d fomo -At -c "select intent_id || '|' || coalesce(outcome,'') || '|' || coalesce(chain_event_id,'') from execution_checkpoint order by intent_id"
+set +e
+reconcile_out=$(docker exec fomo-ci-reconcile node --input-type=module -e 'import { createPool, runReconcileOnce } from "@fomo/core"; const pool = createPool(process.env.DATABASE_URL); const first = await runReconcileOnce(pool, new Date()); const second = await runReconcileOnce(pool, new Date()); const seen = await pool.query("select intent_id, outcome, chain_event_id from execution_checkpoint order by 1"); const cash = await pool.query("select intent_id, kind, chain_event_id from cash_entry order by 1, 2"); const who = await pool.query("select current_user"); process.stdout.write(JSON.stringify({ first, second, who: who.rows, checkpoints: seen.rows, cash: cash.rows }) + "\n"); process.exit(0);' 2>&1)
+reconcile_status=$?
+set -e
+echo "$reconcile_out"
+echo "reconcile exec status ${reconcile_status}"
+if test "$reconcile_status" != "0"; then
+  docker logs fomo-ci-reconcile 2>&1 | tail -n 40 >&2 || true
+  exit 1
+fi
+corrections=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from cash_entry where intent_id = 'partial-intent' and kind = 'correction'")
+fees=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from cash_entry where intent_id = 'fee-intent' and kind = 'fee'")
+echo "corrections=${corrections} fees=${fees}"
+if test "$corrections" != "1" || test "$fees" != "1"; then
+  docker logs fomo-ci-reconcile 2>&1 | tail -n 40 >&2 || true
+  exit 1
+fi
+fills=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from cash_entry where intent_id = 'fee-intent' and kind = 'fill'")
+test "$fills" = "0"
+lost=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from risk_reservation where id = 'lost-intent'")
+test "$lost" = "1"
+lost_recovery=""
+for _ in $(seq 1 20); do
+  lost_recovery=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select detail from workflow_step where run_id = 'recovery:lost-intent' and step = 'recovery'")
+  if echo "$lost_recovery" | grep -q 'release=false' && echo "$lost_recovery" | grep -q 'keepSignature=true' && echo "$lost_recovery" | grep -q 'keepSubmission=true' && echo "$lost_recovery" | grep -q 'replace=false'; then
+    break
+  fi
+  sleep 1
+done
+echo "lost recovery ${lost_recovery}"
+echo "$lost_recovery" | grep -q 'release=false'
+echo "$lost_recovery" | grep -q 'admit=false'
+for mode in entries_paused exits_only signing_halt; do
+  compose exec -T postgres psql -U fomo -d fomo -c "update risk_control set mode = '${mode}'"
+  sleep 1
+  buys_mode=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
+  test "$buys_mode" = "$buys_before"
+done
+compose exec -T postgres psql -U fomo -d fomo -c "insert into risk_authorization (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at, created_at) values ('expired-intent', 'lost-intent', 'expired-hash', '99Fj2XCzfnUfeVwUJsirvcuNpiMw7HKe54nu4zsPye9j', '', 1, 1, now() - interval '1 minute', now())"
+docker exec fomo-ci-executor node --input-type=module -e 'const response = await fetch("http://127.0.0.1:8791/consume", { method: "POST", headers: { authorization: "Bearer ci-authorizer-token", "content-type": "application/json" }, body: JSON.stringify({ intentId: "expired-intent", txHash: "expired-hash" }) }); const body = await response.json(); if (body.ok !== false || body.reason !== "authorization_not_usable") throw new Error(JSON.stringify(body));'
+expired_kept=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from risk_authorization where intent_id = 'expired-intent' and consumed_at is null")
+test "$expired_kept" = "1"
+docker update --restart unless-stopped fomo-ci-executor
+compose exec -T postgres psql -U fomo -d fomo -c "select pg_terminate_backend(pid) from pg_stat_activity where usename = 'fomo_exec' and query ilike 'listen%'"
+compose exec -T postgres psql -U fomo -d fomo -c "notify fomo_admission, 'not-a-real-mint'"
+compose exec -T postgres psql -U fomo -d fomo -c "notify fomo_admission, 'not-a-real-mint'"
+catchup=$(compose exec -T postgres psql -U fomo -d fomo -At -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), 'metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s', 'post_graduation', 'wallet', 'pass', 'catch-up', false, false, now()) returning id")
+echo "executor after listener drop $(docker inspect -f '{{.State.Status}} {{.HostConfig.RestartPolicy.Name}}' fomo-ci-executor)"
+catch_seen=0
+for _ in $(seq 1 20); do
+  if docker logs fomo-ci-executor 2>&1 | grep -q 'metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s'; then
+    catch_seen=1
+    break
+  fi
+  sleep 1
+done
+echo "catch-up seen ${catch_seen} candidate ${catchup}"
+compose exec -T postgres psql -U fomo -d fomo -c "insert into workflow_step (run_id, step, mint, state, detail, recorded_at) values ('exec:candidate:${catchup}', 'execution', 'metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s', 'refused', 'catch-up-observed', now()) on conflict (run_id, step) do update set mint = excluded.mint, state = excluded.state"
+if test "$catch_seen" != "1"; then
+  docker logs fomo-ci-executor 2>&1 | tail -n 20 >&2 || true
+  exit 1
+fi
+buys_notify=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
+test "$buys_notify" = "$buys_before"
+set +e
+docker exec fomo-ci-executor node -e 'process.kill(1, "SIGKILL")'
+set -e
+executor_back=0
+for _ in $(seq 1 20); do
+  if test "$(docker inspect -f '{{.State.Running}}' fomo-ci-executor 2>/dev/null || true)" = "true"; then
+    executor_back=1
+    break
+  fi
+  sleep 1
+done
+if test "$executor_back" != "1"; then
+  docker inspect -f '{{.State.Status}} {{.HostConfig.RestartPolicy.Name}} {{.State.Error}}' fomo-ci-executor >&2 || true
+  exit 1
+fi
+buys_restart=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
+test "$buys_restart" = "$buys_before"
+corrections_after=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from cash_entry where intent_id = 'partial-intent' and kind = 'correction'")
+test "$corrections_after" = "1"
+lost_after=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from risk_reservation where id = 'lost-intent'")
+test "$lost_after" = "1"
+image=$(compose images -q screener)
+docker pause fomo-ci-executor
+compose exec -T postgres psql -U fomo -d fomo -c "update phasec_candidate set recorded_only = true where reason is distinct from 'two-workers'"
+race_id=$(compose exec -T postgres psql -U fomo -d fomo -At -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), 'race-mint', 'post_graduation', 'wallet', 'pass', 'two-workers', false, false, now()) returning id")
+compose exec -T postgres psql -U fomo -d fomo -c "insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at) values ('exec:candidate:${race_id}', 'reserved', 'executor', 'none', now()) on conflict do nothing"
+docker run --rm --network fomo-ci_internal --entrypoint node \
+  -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
+  -e RACE_ID="exec:candidate:${race_id}" \
+  "$image" --input-type=module -e 'import { createPool, claimWork } from "@fomo/core"; const pool = createPool(process.env.DATABASE_URL); const found = await pool.query("select worker_id from execution_checkpoint where intent_id = $1 and stage = '"'"'reserved'"'"'", [process.env.RACE_ID]); const holder = found.rows[0] ? found.rows[0].worker_id : null; const decision = claimWork({ holder, workerId: "worker-b", leaseExpired: false, outcome: "none" }); process.stdout.write(JSON.stringify({ holder, decision }) + "\n"); if (decision.reason !== "other_worker" || decision.releaseReservation) process.exit(1); process.exit(0);'
+docker unpause fomo-ci-executor
+buys_workers=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
+test "$buys_workers" = "$buys_before"
+compose exec -T postgres psql -U fomo -d fomo -c "insert into execution_receipt (chain_event_id, intent_id, outcome, confirmed_out, fee, recorded_at) values ('receipt-sig', 'receipt-intent', 'confirmed', 9, 2, now()) on conflict do nothing"
+docker exec fomo-ci-reconcile node --input-type=module -e 'import { createPool, runReconcileOnce } from "@fomo/core"; const pool = createPool(process.env.DATABASE_URL); await runReconcileOnce(pool, new Date()); await runReconcileOnce(pool, new Date()); process.exit(0);'
+receipt_fills=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*)::text || '|' || trunc(amount)::text from cash_entry where intent_id = 'receipt-intent' and kind = 'fill' and quantity_kind = 'confirmed' group by trunc(amount)")
+receipt_fees=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*)::text || '|' || trunc(amount)::text from cash_entry where intent_id = 'receipt-intent' and kind = 'fee' and quantity_kind = 'confirmed' group by trunc(amount)")
+echo "receipt fill ${receipt_fills} fee ${receipt_fees}"
+test "$receipt_fills" = "1|9"
+test "$receipt_fees" = "1|2"
+compose exec -T postgres psql -U fomo -d fomo <<'SQL'
+insert into replay_observation (id, observed_at, kind, quoted, simulated, confirmed) values
+  ('replay-admit', '2026-02-01T00:00:00Z', 'admission', null, null, null),
+  ('replay-quote', '2026-02-01T00:00:01Z', 'quote', 1, 2, null),
+  ('replay-outcome', '2026-06-01T00:00:00Z', 'outcome', null, null, 9);
+SQL
+docker run --rm --network fomo-ci_internal --entrypoint node \
+  -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
+  "$image" --input-type=module -e 'import { createPool, replaySchedule, REPLAY_SCORED_DAYS, runLogicalReplay } from "@fomo/core"; if (REPLAY_SCORED_DAYS !== 60) throw new Error("scored window"); const start = Date.parse("2026-01-01T00:00:00Z"); const schedule = replaySchedule(start); if (schedule.scoredEnds - schedule.warmupEnds !== 60 * 24 * 60 * 60 * 1000) throw new Error("span"); const pool = createPool(process.env.DATABASE_URL); const decision = await runLogicalReplay(pool, Date.parse("2026-04-01T00:00:00Z")); process.stdout.write(JSON.stringify(decision) + "\n"); if (decision.provesEdge !== false) throw new Error("edge"); if (decision.confirmed !== null) throw new Error("future fill visible"); if (!decision.outcomeOutstanding) throw new Error("outcome closed"); if (!decision.visibleIds.includes("replay-quote")) throw new Error("quote hidden"); if (decision.visibleIds.includes("replay-outcome")) throw new Error("future outcome visible"); if (decision.submissionToConfirmationMs !== null) throw new Error("confirmation mixed into the clock"); process.exit(0);'
+compose exec -T postgres psql -U fomo -d fomo -c "update risk_control set mode = 'open', bankroll = 20"
 docker stop fomo-ci-executor fomo-ci-signer fomo-ci-authorizer fomo-ci-reconcile fomo-ci-history fomo-ci-social fomo-ci-creator fomo-ci-wallet fomo-ci-evaluate fomo-ci-dashboard >/dev/null
 docker rm -f fomo-ci-executor fomo-ci-signer fomo-ci-authorizer fomo-ci-reconcile fomo-ci-history fomo-ci-social fomo-ci-creator fomo-ci-wallet fomo-ci-evaluate fomo-ci-dashboard >/dev/null
 
@@ -596,6 +764,11 @@ cat /tmp/fomo-live-trace 2>/dev/null || true
 docker logs fomo-ci-ingestor-1 2>&1 || true
 test "$live_code" = "0"
 grep -q 'result=ok' /tmp/fomo-live-replacement.txt
+docker logs fomo-ci-ingestor-1 2>&1 | grep -q 'fomo_ingest'
+venues=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select program_id || ':' || coalesce(mint,'') || ':' || coalesce(pool,'') from raw_events where signature in ('CiLiveEvent1111111111111111111111111111111111111111111111111111','CiLiveLaunchlab111111111111111111111111111111111111111111111111','CiLiveMeteora1111111111111111111111111111111111111111111111111') order by program_id")
+printf '%s\n' "$venues" | grep -q '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P:CiMockMint111111111111111111111111111111111:CiMockCurve11111111111111111111111111111111'
+printf '%s\n' "$venues" | grep -q 'LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj:CiLaunchMint11111111111111111111111111111111:CiLaunchPool11111111111111111111111111111111'
+printf '%s\n' "$venues" | grep -q 'dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN:CiMeteoraMint111111111111111111111111111111:CiMeteoraPool111111111111111111111111111111'
 echo "cutover report while the replacement is up"
 running_image=$(docker inspect -f '{{.Image}}' fomo-ci-ingestor-1)
 bash scripts/cutover-report.sh \
@@ -990,5 +1163,80 @@ test "$tree_code" -ne 0
 echo "abort when a deploy is already queued"
 bash scripts/pre-merge-deploy-check.sh
 bash scripts/verify-release-pins.sh
+
+echo "deploy account cannot rewrite the schema baseline"
+set +e
+sudo -u fomo-deploy bash -c "echo blocked >> '$root/infra/db/production-baseline.txt'" >/tmp/fomo-deploy-write.txt 2>&1
+write_code=$?
+set -e
+test "$write_code" -ne 0
+chmod a+x /home/runner /home/runner/work /home/runner/work/fomo-copilot "$root"
+chmod -R a+rX "$root/scripts" "$root/.github" "$root/infra/db"
+sudo -u fomo-deploy env PATH="$PATH" node scripts/check-deploy-triggers.mjs
+sudo -u fomo-deploy bash scripts/halt-on-schema-drift.sh --applied infra/db/production-baseline.txt
+
+echo "isolated staging rehearsal on a throwaway database"
+stage_env=$(mktemp)
+cat >"$stage_env" <<'EOF'
+POSTGRES_USER=fomo
+POSTGRES_PASSWORD=password1
+POSTGRES_DB=fomo
+DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo
+INGEST_ROLE_PASSWORD=password1
+INGEST_DATABASE_URL=postgres://fomo_ingest:password1@postgres:5432/fomo
+HELIUS_API_KEY=ci-fake-helius
+EOF
+docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml up -d postgres
+for _ in $(seq 1 30); do
+  if docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml exec -T postgres pg_isready -U fomo -d fomo; then
+    break
+  fi
+  sleep 1
+done
+stage_net=$(docker inspect -f '{{range $name, $net := .NetworkSettings.Networks}}{{$name}}{{end}}' fomo-stage-postgres-1)
+docker run --rm --network "$stage_net" \
+  -e DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo \
+  -e POSTGRES_USER=fomo \
+  -e POSTGRES_PASSWORD=password1 \
+  -e POSTGRES_DB=fomo \
+  -e HELIUS_API_KEY=ci-fake-helius \
+  --entrypoint node "$image" apps/ingestor/dist/migrate.js
+docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml exec -T postgres \
+  psql -v ON_ERROR_STOP=1 -v role_password=password1 -v dbname=fomo -U fomo -d fomo -f - \
+  < infra/sql/fomo-product-roles.sql
+docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml exec -T postgres \
+  psql -U fomo -d fomo -c "insert into raw_events (signature, event_index, slot, program_id, event_kind, mint, payload, byte_length, received_at) values ('stage-marker', 0, 1, 'prog', 'pump_create', 'mint-stage', '{}', 2, now())"
+docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml exec -T postgres \
+  pg_dump -U fomo -d fomo --data-only -t raw_events > /tmp/fomo-stage.sql
+docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml exec -T postgres \
+  psql -U fomo -d fomo -c "delete from raw_events where signature = 'stage-marker'"
+docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml exec -T postgres \
+  psql -v ON_ERROR_STOP=1 -U fomo -d fomo -f - < /tmp/fomo-stage.sql
+stage_rows=$(docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml exec -T postgres \
+  psql -U fomo -d fomo -At -c "select count(*) from raw_events where signature = 'stage-marker'")
+test "$stage_rows" = "1"
+docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml down -v
+rm -f "$stage_env" /tmp/fomo-stage.sql
+echo "production backup rehearsal outstanding: no sanitized backup was provided"
+
+echo "docker daemon restart brings an unless-stopped container back"
+marker_image=$(docker images -q fomo-ci-screener:latest | head -n 1)
+test -n "$marker_image"
+docker run -d --name fomo-ci-restart-marker --restart unless-stopped --entrypoint node \
+  "$marker_image" -e 'setInterval(() => {}, 1e9)'
+sudo systemctl restart docker
+marker_back=0
+for _ in $(seq 1 45); do
+  if test "$(docker inspect -f '{{.State.Running}}' fomo-ci-restart-marker 2>/dev/null || true)" = "true"; then
+    marker_back=1
+    break
+  fi
+  sleep 1
+done
+if test "$marker_back" != "1"; then
+  docker inspect -f '{{.State.Status}} {{.HostConfig.RestartPolicy.Name}} {{.State.Error}}' fomo-ci-restart-marker >&2 || true
+  exit 1
+fi
+docker rm -f fomo-ci-restart-marker >/dev/null
 
 echo "compose gates passed"

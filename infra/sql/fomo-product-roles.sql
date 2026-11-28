@@ -67,7 +67,8 @@ GRANT SELECT, INSERT, UPDATE ON TABLE candidates TO fomo_ingest;
 GRANT USAGE, SELECT ON SEQUENCE candidates_id_seq TO fomo_ingest;
 
 GRANT SELECT, INSERT, UPDATE ON TABLE pump_coin, pump_trade, pump_coin_stats TO fomo_ingest;
-GRANT SELECT ON TABLE phasec_candidate, phasec_position, owner_position TO fomo_ingest;
+GRANT SELECT ON TABLE phasec_candidate, phasec_position, phasec_protocol, owner_position TO fomo_ingest;
+GRANT SELECT, INSERT, UPDATE ON TABLE phasec_score_shadow TO fomo_ingest;
 
 GRANT SELECT, INSERT, UPDATE ON TABLE
   minute_aggregate, social_observation, raw_market_evidence, owner_service
@@ -119,11 +120,15 @@ REVOKE UPDATE, DELETE, TRUNCATE ON TABLE
   autobuy_intent, phasec_execution, phasec_quote_attempt, phasec_quote_failure, raw_events
   FROM fomo_exec;
 GRANT SELECT, INSERT, UPDATE ON TABLE
-  workflow_step, completion_decision, cash_entry, owner_position, owner_service
+  workflow_step, completion_decision, cash_entry, owner_position, owner_service,
+  execution_checkpoint
   TO fomo_exec;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE
   risk_authorization, risk_reservation, risk_control
   FROM fomo_exec;
+GRANT SELECT ON TABLE
+  risk_control, risk_reservation, risk_authorization, replay_observation, execution_receipt
+  TO fomo_exec;
 
 -- fomo_auth issues one authorization and does not delete it.
 GRANT SELECT ON TABLE risk_control TO fomo_auth;

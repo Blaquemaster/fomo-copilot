@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
-import type { LookupTableResolver } from "./envelope.js";
+import { parseEnvelope, resolveAccountKeys, type LookupTableResolver } from "./envelope.js";
 import { reviewSwapMessage } from "./swapReview.js";
 
 interface Fixture {
@@ -30,6 +30,11 @@ function load(name: string): { bytes: Uint8Array; resolver: LookupTableResolver;
   };
 }
 
+const PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
+const PUMP_ROUTER = "6Vo3245eszAb5wuqEMw8mGdbfRUdKbHhDHP5LcaGuTAB";
+const PUMP_AMM = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
+const JUPITER = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4";
+
 describe("captured Jupiter swaps", () => {
   it.each(["pump-buy-v0", "pump-sell-v0", "postgrad-buy-v0", "postgrad-sell-v0"])(
     "decodes %s and binds the wallet-owned destination",
@@ -43,6 +48,23 @@ describe("captured Jupiter swaps", () => {
       expect(reviewed.terms.minOut).toBeGreaterThan(0);
       expect(reviewed.terms.destination.length).toBeGreaterThan(30);
       expect(reviewed.terms.programs).toContain("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4");
+      const parsed = parseEnvelope(fixture.bytes);
+      expect(parsed.ok).toBe(true);
+      if (!parsed.ok) return;
+      const keys = await resolveAccountKeys(parsed.envelope, fixture.resolver, fixture.slot);
+      expect(keys.ok).toBe(true);
+      if (!keys.ok) return;
+      const outer = parsed.envelope.instructions.map(
+        (instruction) => keys.keys[instruction.programIndex],
+      );
+      expect(keys.keys).not.toContain(PUMP_ROUTER);
+      expect(outer).not.toContain(PUMP_ROUTER);
+      expect(outer).toContain(JUPITER);
+      if (name.startsWith("pump-")) {
+        expect(reviewed.terms.amms).toContain(PUMP);
+        expect(outer).not.toContain(PUMP);
+      }
+      if (name.startsWith("postgrad-")) expect(reviewed.terms.amms).toContain(PUMP_AMM);
       const sell = name.includes("sell");
       if (sell)
         expect(reviewed.terms.outputMint).toBe("So11111111111111111111111111111111111111112");
