@@ -436,9 +436,12 @@ describe("production backup rehearsal", () => {
     const sql = readFileSync(path.join(root, "scripts/sanitize-rehearsal.sql"), "utf8");
     expect(sql).not.toMatch(/\b(delete|truncate)\b/i);
     expect(readFileSync(script, "utf8")).toContain("--exit-on-error");
-    expect(() => execFileSync("bash", [script, "--check"], { encoding: "utf8" })).toThrow(
-      /dump waits on owner approval/,
-    );
+    expect(() =>
+      execFileSync("bash", [script, "--check"], {
+        encoding: "utf8",
+        env: { ...process.env, GITHUB_ACTIONS: "", GITHUB_WORKSPACE: "" },
+      }),
+    ).toThrow(/dump waits on owner approval/);
     expect(() =>
       execFileSync("bash", [script, "--approval", "owner-approved", "--check"], {
         encoding: "utf8",
