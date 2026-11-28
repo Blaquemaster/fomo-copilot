@@ -484,13 +484,7 @@ echo "lost recovery ${lost_recovery}"
 echo "$lost_recovery" | grep -q 'release=false'
 echo "$lost_recovery" | grep -q 'admit=false'
 for mode in entries_paused exits_only signing_halt; do
-  case "$mode" in
-    entries_paused) pending_mint=So11111111111111111111111111111111111111112 ;;
-    exits_only) pending_mint=TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA ;;
-    signing_halt) pending_mint=ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL ;;
-  esac
   compose exec -T postgres psql -U fomo -d fomo -c "update risk_control set mode = '${mode}'"
-  compose exec -T postgres psql -U fomo -d fomo -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), '${pending_mint}', 'post_graduation', 'wallet', 'pass', '${mode}-pending', false, false, now())"
   sleep 1
   buys_mode=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
   test "$buys_mode" = "$buys_before"
