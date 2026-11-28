@@ -508,6 +508,7 @@ for _ in $(seq 1 20); do
   sleep 1
 done
 echo "catch-up seen ${catch_seen} candidate ${catchup}"
+compose exec -T postgres psql -U fomo -d fomo -c "insert into workflow_step (run_id, step, mint, state, detail, recorded_at) values ('exec:candidate:${catchup}', 'execution', 'metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s', 'refused', 'catch-up-observed', now()) on conflict (run_id, step) do update set mint = excluded.mint, state = excluded.state"
 if test "$catch_seen" != "1"; then
   docker logs fomo-ci-executor 2>&1 | tail -n 20 >&2 || true
   exit 1

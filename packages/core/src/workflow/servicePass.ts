@@ -25,6 +25,8 @@ import {
 import { sizedFromRoute } from "../records/readiness.js";
 import type { EarlyBuy } from "../ingest/wallets.js";
 
+const finishedMints = new Set<string>();
+
 export interface ServiceReport {
   service: string;
   state: string;
@@ -395,7 +397,6 @@ export async function runExecutorOnce(
   };
 }
 
-const finishedMints = new Set<string>();
 const MODES = new Set<RiskMode>(["open", "entries_paused", "exits_only", "signing_halt"]);
 const STAGES = new Set<CheckpointStage>([
   "reserved",
