@@ -1170,6 +1170,8 @@ sudo -u fomo-deploy bash -c "echo blocked >> '$root/infra/db/production-baseline
 write_code=$?
 set -e
 test "$write_code" -ne 0
+chmod a+x /home/runner /home/runner/work /home/runner/work/fomo-copilot "$root"
+chmod -R a+rX "$root/scripts" "$root/.github" "$root/infra/db"
 sudo -u fomo-deploy env PATH="$PATH" node scripts/check-deploy-triggers.mjs
 sudo -u fomo-deploy bash scripts/halt-on-schema-drift.sh --applied infra/db/production-baseline.txt
 
