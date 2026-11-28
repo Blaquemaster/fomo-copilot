@@ -42,6 +42,7 @@ jobs:
           TELEGRAM_ADMIN_CHAT_ID: ${{ secrets.TELEGRAM_ADMIN_CHAT_ID }}
           HELIUS_API_KEY: ${{ secrets.HELIUS_API_KEY }}
           POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          INGEST_ROLE_PASSWORD: ${{ secrets.INGEST_ROLE_PASSWORD }}
         run: |
           set -euo pipefail
           missing=()
@@ -92,6 +93,7 @@ jobs:
           TELEGRAM_ADMIN_CHAT_ID: ${{ secrets.TELEGRAM_ADMIN_CHAT_ID }}
           HELIUS_API_KEY: ${{ secrets.HELIUS_API_KEY }}
           POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          INGEST_ROLE_PASSWORD: ${{ secrets.INGEST_ROLE_PASSWORD }}
           HELIUS_PLAN: ${{ vars.HELIUS_PLAN }}
           HELIUS_WS_MODE: ${{ vars.HELIUS_WS_MODE }}
           HELIUS_MONTHLY_CREDITS: ${{ vars.HELIUS_MONTHLY_CREDITS }}
@@ -348,6 +350,13 @@ jobs:
               urllib.parse.quote(password, safe=""),
               database,
           )
+          role_password = os.environ.get("INGEST_ROLE_PASSWORD", "").strip()
+          if len(role_password) < 8:
+              raise SystemExit("INGEST_ROLE_PASSWORD must be at least 8 characters")
+          ingest_url = "postgres://fomo_ingest:%s@postgres:5432/%s" % (
+              urllib.parse.quote(role_password, safe=""),
+              database,
+          )
           text = "\n".join([
               line("NODE_ENV", "production"),
               line("LOG_LEVEL", "info"),
@@ -355,6 +364,9 @@ jobs:
               line("POSTGRES_PASSWORD", password),
               line("POSTGRES_DB", database),
               line("DATABASE_URL", url),
+              line("INGEST_ROLE_PASSWORD", role_password),
+              line("INGEST_DATABASE_URL", ingest_url),
+              line("INGESTOR_SKIP_MIGRATE", "true"),
               line("TELEGRAM_BOT_TOKEN", token),
               line("TELEGRAM_ADMIN_CHAT_ID", chat),
               line("HELIUS_API_KEY", helius),

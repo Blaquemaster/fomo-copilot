@@ -1,6 +1,6 @@
 # Completion matrix
 
-Version: 2026-11-28.6. Specification: `docs/completion/master-spec.md`.
+Version: 2026-11-28.7. Specification: `docs/completion/master-spec.md`.
 
 Status is `not built`, `partial`, or `build-complete`. Nothing below is validated. Counts at this version: 41 rows, of which 40 are build-complete, 0 are partial, and 1 is not built. The twelve scope choices are settled. No row is awaiting a decision. A build-complete row names the compose or CI entrypoint and the test that reaches it. A one-shot pass, a signer that trusts caller-supplied instructions, and a row that is only reached from `runSimulatedWorkflow` are not build-complete. Nothing here has been executed on production. Pull request #60 does not cover the later commits.
 
@@ -53,7 +53,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: ingest Pump, LaunchLab, and Meteora events with checkpoints and decode failures.
 - Status: build-complete.
-- Evidence: `apps/ingestor/src/loop.ts:runIngestLoop`. Tests: `apps/ingestor/src/loop.test.ts`, `packages/core/src/ingest/reliability.test.ts`.
+- Evidence: CI starts the compose ingestor and checks one stored Pump create, one LaunchLab initialize, and one Meteora initialize, including mint and pool. Unit tests cover the decoder. The live X cap stays 0.
 - What exists: `apps/ingestor/src/loop.ts` and `decode.ts` store Pump, LaunchLab, and Meteora events. A cap hit or a fetch error stays an unrecovered gap while wide recovery is off.
 - Remaining work: none for the intake. The branch is not merged, and wide recovery stays off on purpose.
 - Dependency: none for Solana. D7 forbids treating Flap as part of this row.
@@ -163,7 +163,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: implement the chosen route from intended spend through quote, eligibility, submission or manual handoff, acknowledgement, status, receipt, and holdings.
 - Status: build-complete.
-- Evidence: Compose services `executor`, `authorizer`, and `signer` under profile `completion`. The signer resolves address-lookup tables, decodes Jupiter `route` and `route_v2`, and checks the wallet-owned destination. Captured buy and sell fixtures cover a Pump bonding curve and a post-graduation pool. CI runs a decoded buy and the following decoded sell. `submit` stays false.
+- Evidence: Compose services `executor`, `authorizer`, and `signer` under profile `completion`. CI runs a synthetic buy and the following sell with `submit` false. `submitToLocalDouble` posts only to loopback and covers confirmed, rejected, expired, and a lost response. A public Jupiter URL is refused before any request. Captured fixtures remain unit tests. The HTTP contract is `swap-v2-2026-11-28`.
 - What exists: `reviewSwapMessage` binds the message hash, input amount, minimum output, slippage, and the programs on the message. An unresolved lookup table, a changed table, or a third-party transfer is rejected. The executor listens for `fomo_admission` on an admitted `phasec_candidate` row and for `fomo_intent`, and falls back to a short wait. It does not take new work from `raw_events`. Decision-to-sign latency is stored on the execution step and shown by the dashboard.
 - Remaining work: A real acknowledgement waits on an owner decision to fund a wallet and lift the submission hold. An opaque Jupiter instruction is not signed.
 - Dependency: ACC-001, RSK-001.
@@ -185,7 +185,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: connect the original events, screen facts, wallet evidence, configuration, decision, control assignment, order intent, attempts, observations, and accounting entries.
 - Status: build-complete.
-- Evidence: The running executor writes one run id across the event, decision, intent, and cash rows. CI checks that id stays one intent.
+- Evidence: CI checks the buy intent stays one and that `cash_entry` has one attempt. Quoted, simulated, and confirmed quantities are separate. Confirmed stays null on this dry run.
 - What exists: `readDecisionRecord` returns the event id, the policy version, the intent count, and the cash rows for one run id. A second run does not add a second intent.
 - Remaining work: none for that read path. Screen facts are still recomputed by the screener for its own tables.
 - Dependency: ING-002, EXE-001.
@@ -207,7 +207,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: deterministic replay of a decision and its result, including duplicate delivery.
 - Status: build-complete.
-- Evidence: CI leaves the executor loop running and checks `autobuy_intent` for that signature stays at one row.
+- Evidence: CI checks the candidate buy intent stays one. `appendLeg` keeps intent identity and chain-event identity apart, allows a fee and a fill on one chain event, and refuses a second fill for that event. A signature alone is not the accounting key.
 - What exists: the executor loop skips an event that already has an execution step. Ingest replay remains in `apps/ingestor/src/replay.ts`.
 - Remaining work: none for the duplicate decision. Ingest replay is unchanged.
 - Dependency: ACC-001.
@@ -386,9 +386,9 @@ These rows repeat the disposition table so the matrix has one place for each par
 
 - Requirement: every process has a written list of the tables it reads and writes and the database role it uses.
 - Status: build-complete.
-- Evidence: CI applies `infra/sql/fomo-product-roles.sql` and does not keep a second grant list. As `fomo_ingest` it inserts `raw_events`, and a raw update, a position insert, and `CREATE TABLE` are denied. Compose service `migrate` is profile `migrate`, `restart: "no"`, and runs `apps/ingestor/dist/migrate.js` as the owner. `INGESTOR_SKIP_MIGRATE` defaults off, so the ingestor service still migrates. `deploy.yml` does not set the flag and still writes `DATABASE_URL` for `fomo`. The paired override is only in `docs/ingestor-role-rollout.md`.
-- What exists: `db/permissions.ts` lists each process, its role, and the tables it reads and writes. The signer has no login. `PERMISSIONS_APPLIED` is false. The product SQL is not applied to the droplet. The compose `ingestor` service still uses the application URL.
-- Remaining work: none for the role file or the migrate split. Applying `fomo_ingest` to the running ingestor is the rollout in that document, and it has not been run.
+- Evidence: The compose ingestor sets `INGESTOR_SKIP_MIGRATE=true` and `POSTGRES_USER=fomo_ingest` with no application-user fallback. CI starts that process and checks the log says `fomo_ingest`. The owner `migrate` service still runs `migrate.js`. A raw update, a position insert, and `CREATE TABLE` are denied. `PERMISSIONS_APPLIED` is false. The droplet has not been changed. `main`'s Deploy workflow still has a push trigger; this branch does not.
+- What exists: `db/permissions.ts` lists each process, its role, and the tables it reads and writes. The signer has no login. Postgres stays the owner role `fomo`. The product SQL is not applied on the droplet.
+- Remaining work: none for the configuration. Running it on the droplet needs `INGEST_ROLE_PASSWORD` and the rollout in `docs/ingestor-role-rollout.md`. That has not been run.
 - Dependency: REL-005.
 - Implementation location: `packages/core/src/db/permissions.ts`, `infra/sql/fomo-product-roles.sql`.
 - Later acceptance: each process connects as its own role, and a write outside its list fails.

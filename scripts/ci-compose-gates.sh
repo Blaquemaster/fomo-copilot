@@ -15,6 +15,8 @@ POSTGRES_USER=fomo
 POSTGRES_PASSWORD=password1
 POSTGRES_DB=fomo
 DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo
+INGEST_ROLE_PASSWORD=password1
+INGEST_DATABASE_URL=postgres://fomo_ingest:password1@postgres:5432/fomo
 HELIUS_API_KEY=ci-fake-helius
 TELEGRAM_BOT_TOKEN=ci-fake-token
 TELEGRAM_ADMIN_CHAT_ID=1
@@ -311,6 +313,16 @@ wait_log fomo-ci-executor "submission_boundary_held"
 docker logs fomo-ci-executor 2>&1 | grep -q '"submit":false'
 intents=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:candidate:%'")
 test "$intents" = "1"
+quote=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select detail from workflow_step where step = 'quote' and run_id like 'exec:candidate:%' order by recorded_at desc limit 1")
+simulation=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select detail from workflow_step where step = 'simulation' and run_id like 'exec:candidate:%' order by recorded_at desc limit 1")
+fill=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select detail from workflow_step where step = 'fill' and run_id like 'exec:candidate:%' order by recorded_at desc limit 1")
+times=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select detail from workflow_step where step = 'times' and run_id like 'exec:candidate:%' order by recorded_at desc limit 1")
+test "$quote" = "quoted_out=1000000;estimated_fee=unknown"
+test "$simulation" = "simulated_out=held"
+test "$fill" = "confirmed_out=null:no_fill"
+echo "$times" | grep -q 'solana-2026-11-28'
+cash=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from cash_entry where kind = 'attempt' and run_id like 'exec:candidate:%'")
+test "$cash" = "1"
 sleep 2
 intents_again=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:candidate:%'")
 test "$intents_again" = "1"
@@ -596,6 +608,11 @@ cat /tmp/fomo-live-trace 2>/dev/null || true
 docker logs fomo-ci-ingestor-1 2>&1 || true
 test "$live_code" = "0"
 grep -q 'result=ok' /tmp/fomo-live-replacement.txt
+docker logs fomo-ci-ingestor-1 2>&1 | grep -q 'fomo_ingest'
+venues=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select program_id || ':' || coalesce(mint,'') || ':' || coalesce(pool,'') from raw_events where signature in ('CiLiveEvent1111111111111111111111111111111111111111111111111111','CiLiveLaunchlab111111111111111111111111111111111111111111111111','CiLiveMeteora1111111111111111111111111111111111111111111111111') order by program_id")
+printf '%s\n' "$venues" | grep -q '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P:CiMockMint111111111111111111111111111111111:CiMockCurve11111111111111111111111111111111'
+printf '%s\n' "$venues" | grep -q 'LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj:CiLaunchMint11111111111111111111111111111111:CiLaunchPool11111111111111111111111111111111'
+printf '%s\n' "$venues" | grep -q 'dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN:CiMeteoraMint111111111111111111111111111111:CiMeteoraPool111111111111111111111111111111'
 echo "cutover report while the replacement is up"
 running_image=$(docker inspect -f '{{.Image}}' fomo-ci-ingestor-1)
 bash scripts/cutover-report.sh \

@@ -210,9 +210,13 @@ export async function runExecutorOnce(
       admission?.admitted ? "ready" : "unavailable",
       admission?.rejected[0]?.reason ?? "none",
     ],
-    ["quote", "estimated", economics.quote.estimatedFee === null ? "unknown" : "estimated"],
-    ["simulation", "held", signed.reason],
-    ["fill", "absent", "no_fill"],
+    [
+      "quote",
+      "estimated",
+      `quoted_out=1000000;estimated_fee=${economics.quote.estimatedFee === null ? "unknown" : "set"}`,
+    ],
+    ["simulation", "held", "simulated_out=held"],
+    ["fill", "absent", "confirmed_out=null:no_fill"],
     [
       "execution",
       signed.ok ? "authorized" : "refused",

@@ -47,7 +47,8 @@ describe("repository guards", () => {
     const ingestor = compose.split(/^ {2}ingestor:/m)[1]?.split(/^ {2}[a-z]/m)[0] ?? "";
     expect(ingestor).not.toContain("passMain.js");
     expect(ingestor).not.toContain("profiles:");
-    expect(ingestor).not.toContain("INGESTOR_SKIP_MIGRATE");
+    expect(ingestor).toContain('INGESTOR_SKIP_MIGRATE: "true"');
+    expect(ingestor).toContain("POSTGRES_USER: fomo_ingest");
     const migrate = compose.split(/^ {2}migrate:/m)[1]?.split(/^ {2}[a-z]/m)[0] ?? "";
     expect(migrate).toContain('profiles: ["migrate"]');
     expect(migrate).toContain('restart: "no"');
@@ -60,8 +61,9 @@ describe("repository guards", () => {
     expect(gates).toContain("infra/sql/fomo-product-roles.sql");
     expect(gates).not.toContain("create role fomo_ingest");
     const deploy = readFileSync(path.join(root, ".github/workflows/deploy.yml"), "utf8");
-    expect(deploy).not.toContain("INGESTOR_SKIP_MIGRATE");
-    expect(deploy).not.toContain("fomo_ingest");
+    expect(deploy).toContain('line("INGESTOR_SKIP_MIGRATE", "true")');
+    expect(deploy).toContain("fomo_ingest");
+    expect(deploy).toContain('user = "fomo"');
     for (const name of [
       "executor",
       "authorizer",

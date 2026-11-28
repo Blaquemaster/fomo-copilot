@@ -50,6 +50,11 @@ services:
     env_file:
       - path: ../.env
         required: false
+    environment:
+      INGESTOR_SKIP_MIGRATE: "true"
+      POSTGRES_USER: fomo_ingest
+      POSTGRES_PASSWORD: ${INGEST_ROLE_PASSWORD:?set INGEST_ROLE_PASSWORD}
+      DATABASE_URL: ${INGEST_DATABASE_URL:?set INGEST_DATABASE_URL}
     depends_on:
       postgres:
         condition: service_healthy
