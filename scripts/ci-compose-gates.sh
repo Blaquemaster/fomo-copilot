@@ -536,6 +536,9 @@ test "$corrections_after" = "1"
 lost_after=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from risk_reservation where id = 'lost-intent'")
 test "$lost_after" = "1"
 image=$(compose images -q screener)
+docker pause fomo-ci-executor
+race_id=$(compose exec -T postgres psql -U fomo -d fomo -At -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), 'race-mint', 'post_graduation', 'wallet', 'pass', 'two-workers', false, false, now()) returning id")
+compose exec -T postgres psql -U fomo -d fomo -c "insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at) values ('exec:candidate:${race_id}', 'reserved', 'executor', 'none', now()) on conflict do nothing"
 docker run -d --name fomo-ci-executor-b --network container:fomo-ci-executor --entrypoint node \
   -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
   -e SIGNER_URL=http://127.0.0.1:8790 \
@@ -546,17 +549,20 @@ docker run -d --name fomo-ci-executor-b --network container:fomo-ci-executor --e
   -e AUTOBUY_MODE=dry_run \
   -e WORKER_ID=worker-b \
   "$image" apps/ingestor/dist/serviceLoop.js executor
-compose exec -T postgres psql -U fomo -d fomo -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), 'race-mint', 'post_graduation', 'wallet', 'pass', 'two-workers', false, false, now())"
 race_lost=0
 for _ in $(seq 1 15); do
-  if docker logs fomo-ci-executor 2>&1 | grep -q 'other_worker' || docker logs fomo-ci-executor-b 2>&1 | grep -q 'other_worker'; then
+  if docker logs fomo-ci-executor-b 2>&1 | grep -q 'other_worker'; then
     race_lost=1
     break
   fi
   sleep 1
 done
+docker unpause fomo-ci-executor
 echo "second worker lost ${race_lost}"
-test "$race_lost" = "1"
+if test "$race_lost" != "1"; then
+  docker logs fomo-ci-executor-b 2>&1 | tail -n 30 >&2 || true
+  exit 1
+fi
 buys_workers=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
 test "$buys_workers" = "$buys_before"
 docker rm -f fomo-ci-executor-b >/dev/null
