@@ -175,21 +175,39 @@ server.on("upgrade", (request, socket) => {
             "CiLiveEvent1111111111111111111111111111111111111111111111111111",
             "CiLiveLaunchlab111111111111111111111111111111111111111111111111",
           )
-          .replaceAll("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P", "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj")
+          .replaceAll(
+            "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+            "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj",
+          )
           .replaceAll("create", "initialize")
-          .replaceAll("CiMockMint111111111111111111111111111111111", "CiLaunchMint11111111111111111111111111111111")
+          .replaceAll(
+            "CiMockMint111111111111111111111111111111111",
+            "CiLaunchMint11111111111111111111111111111111",
+          )
           .replaceAll("bonding_curve", "pool_state")
-          .replaceAll("CiMockCurve11111111111111111111111111111111", "CiLaunchPool11111111111111111111111111111111");
+          .replaceAll(
+            "CiMockCurve11111111111111111111111111111111",
+            "CiLaunchPool11111111111111111111111111111111",
+          );
         const meteora = liveFrame
           .replaceAll(
             "CiLiveEvent1111111111111111111111111111111111111111111111111111",
             "CiLiveMeteora1111111111111111111111111111111111111111111111111",
           )
-          .replaceAll("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P", "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN")
+          .replaceAll(
+            "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+            "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN",
+          )
           .replaceAll("create", "initializeVirtualPool")
-          .replaceAll("CiMockMint111111111111111111111111111111111", "CiMeteoraMint111111111111111111111111111111")
+          .replaceAll(
+            "CiMockMint111111111111111111111111111111111",
+            "CiMeteoraMint111111111111111111111111111111",
+          )
           .replaceAll("bonding_curve", "pool")
-          .replaceAll("CiMockCurve11111111111111111111111111111111", "CiMeteoraPool111111111111111111111111111111");
+          .replaceAll(
+            "CiMockCurve11111111111111111111111111111111",
+            "CiMeteoraPool111111111111111111111111111111",
+          );
         setTimeout(() => sendText(socket, liveFrame), 300);
         setTimeout(() => sendText(socket, launchlab), 600);
         setTimeout(() => sendText(socket, meteora), 900);

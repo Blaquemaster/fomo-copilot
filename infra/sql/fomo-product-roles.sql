@@ -67,7 +67,8 @@ GRANT SELECT, INSERT, UPDATE ON TABLE candidates TO fomo_ingest;
 GRANT USAGE, SELECT ON SEQUENCE candidates_id_seq TO fomo_ingest;
 
 GRANT SELECT, INSERT, UPDATE ON TABLE pump_coin, pump_trade, pump_coin_stats TO fomo_ingest;
-GRANT SELECT ON TABLE phasec_candidate, phasec_position, owner_position TO fomo_ingest;
+GRANT SELECT ON TABLE phasec_candidate, phasec_position, phasec_protocol, owner_position TO fomo_ingest;
+GRANT SELECT, INSERT, UPDATE ON TABLE phasec_score_shadow TO fomo_ingest;
 
 GRANT SELECT, INSERT, UPDATE ON TABLE
   minute_aggregate, social_observation, raw_market_evidence, owner_service

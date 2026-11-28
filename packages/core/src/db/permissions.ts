@@ -14,7 +14,13 @@ export const PERMISSION_MAP = [
   {
     process: "ingestor",
     role: "fomo_ingest",
-    reads: ["raw_events", "owner_position", "phasec_position", "phasec_candidate"],
+    reads: [
+      "raw_events",
+      "owner_position",
+      "phasec_position",
+      "phasec_candidate",
+      "phasec_protocol",
+    ],
     writes: [
       "raw_events",
       "ingest_status",
@@ -35,6 +41,7 @@ export const PERMISSION_MAP = [
       "wallet_early_buy",
       "wallet_measure",
       "wallet_movement",
+      "phasec_score_shadow",
     ],
   },
   {
