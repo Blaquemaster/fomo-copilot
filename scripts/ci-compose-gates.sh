@@ -1220,7 +1220,8 @@ rm -f "$stage_env" /tmp/fomo-stage.sql
 echo "production backup rehearsal outstanding: no sanitized backup was provided"
 
 echo "docker daemon restart brings an unless-stopped container back"
-marker_image=$(compose images -q screener)
+marker_image=$(docker images -q fomo-ci-screener:latest | head -n 1)
+test -n "$marker_image"
 docker run -d --name fomo-ci-restart-marker --restart unless-stopped --entrypoint node \
   "$marker_image" -e 'setInterval(() => {}, 1e9)'
 sudo systemctl restart docker
