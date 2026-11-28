@@ -2,7 +2,7 @@
 
 Version: 2026-11-28.8. Specification: `docs/completion/master-spec.md`.
 
-Status is `not built`, `partial`, or `build-complete`. Nothing below is validated on production. Counts at this version: 41 rows, of which 41 are build-complete, 0 are partial, and 0 are not built. The twelve scope choices are settled. No row is awaiting a decision. A build-complete row names the compose or CI entrypoint and the test that reaches it. A one-shot pass, a signer that trusts caller-supplied instructions, and a row that is only reached from `runSimulatedWorkflow` are not build-complete. Nothing here has been executed on production. Pull request #60 does not cover the later commits.
+Status is `not built`, `partial`, or `build-complete`. Nothing below is validated on production. Counts at this version: 41 rows, of which 40 are build-complete, 1 is partial, and 0 are not built. The twelve scope choices are settled. No row is awaiting a decision. A build-complete row names the compose or CI entrypoint and the test that reaches it. A one-shot pass, a signer that trusts caller-supplied instructions, and a row that is only reached from `runSimulatedWorkflow` are not build-complete. Nothing here has been executed on production. Pull request #60 does not cover the later commits.
 
 Locations are on `cursor/release-main-8ff7` unless a row says otherwise. Closed pull requests #1 through #38 and #40 and #42 through #59 are ancestors of #60 or older `main` work already contained in it, except where a row names a branch that is not. Pull request #39 is not an ancestor of #60. Pull request #41 is not an ancestor of #60.
 
@@ -407,10 +407,10 @@ These rows repeat the disposition table so the matrix has one place for each par
 ### REL-007. One later release
 
 - Requirement: the finished build has its own release evidence and its own retained artifact. Pull request #60's green head does not cover later commits.
-- Status: build-complete.
-- Evidence: `docs/completion/rel-007.json`. Push run `46180921443` on `faa4057d27f8ccd2d95e7881afa6aec0faab5793`. Artifact `15277362499`. Digest `sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb`. Archive checksum `35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f`. Platform `linux/amd64`. `pushed` is false.
-- What exists: the retained OCI archive from that run. Its command is `node apps/ingestor/dist/main.js`. It has not been published or deployed. The digest file's `schemaThrough` field still says `031_run_identity`. `migrate()` on that commit applies through `035_market_evidence`.
-- Remaining work: none for the retained artifact. Publishing and deployment stay separate owner decisions.
+- Status: partial.
+- Evidence: artifact retained; release acceptance incomplete. `docs/completion/rel-007-v2.json` corrects `schemaThrough` to `035_market_evidence` for the same digest. `docs/completion/rel-007-v1.json` keeps the superseded record. Push run `46180921443`. Artifact `15277362499`. Digest `sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb`. Archive checksum `35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f`.
+- What exists: the retained OCI archive. Its packaged migrator applies through `035_market_evidence`. The image was not rebuilt. It has not been published or deployed.
+- Remaining work: release acceptance stays incomplete until the packaged service inventory is accepted. Publishing and deployment stay separate owner decisions.
 - Dependency: REL-001, REL-003.
 - Implementation location: `.github/workflows/ci.yml`, `scripts/record-release-digest.sh`, `scripts/smoke-release-artifact.sh`.
 - Later acceptance: a promotion uses this digest. The earlier digest `sha256:06762134cf090867561ad4f471e9a8456ca4245957a22d663c1522a9cff7eb09` is refused.

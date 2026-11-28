@@ -4,7 +4,7 @@ Operator: Arvin, from his computer, on 28 November 2026. He connects with his ex
 
 Database role: `fomo_export`, created by the administrator with `infra/sql/fomo-export-role.sql` and removed with `infra/sql/fomo-export-role-remove.sql`. It is not a superuser and it cannot write. There is no existing role with read access to every application table, so this temporary role is the export role. `fomo-deploy-helper backup` is not this export: that command dumps the whole database as the owner.
 
-Storage: a file on Arvin's computer, outside this repository, mode `0600`. The raw archive is not committed, uploaded as a CI artifact, or pasted into chat. No new paid storage is used.
+Storage: an encrypted `.enc` archive on Arvin's computer, outside this repository. `scripts/encrypt-export.sh` uses AES-256-CBC with a passphrase that stays in `FOMO_EXPORT_PASSPHRASE`. The plaintext is removed. The archive is not committed, uploaded as a CI artifact, or pasted into chat. No new paid storage is used.
 
 Retention: delete the raw archive and the unsanitized database once sanitization is verified, and within 72 hours of the export. Delete the sanitized rehearsal dataset within 7 days unless Arvin extends it. `scripts/cleanup-export.sh --verified` performs that deletion and refuses the database name `fomo`.
 
@@ -37,7 +37,9 @@ The predicate is `scripts/export-raw-events.sql`, function `export_raw_event_ids
 
 ## Sanitization
 
-`scripts/sanitize-rehearsal.sql` runs after `pg_restore --exit-on-error` and before any application starts. It substitutes connection userinfo, bot tokens, private keys, session strings, and `"chat_id"` destinations. It sets `risk_control.mode` to `signing_halt`. It replaces `tracked_wallet.address` with a `cohort-` prefix and does not keep the original address. Public trade payloads stay. The script records each substitution in `rehearsal_sanitization`. It does not remove historical rows.
+`scripts/sanitize-rehearsal.sql` runs after `pg_restore --exit-on-error` and before any application starts. It substitutes connection userinfo, bot tokens, private keys, session strings, and `"chat_id"` destinations. It sets `risk_control.mode` to `signing_halt`. `rehearsal_cohort_alias` replaces the same cohort address with the same `cohort-` value on `tracked_wallet`, `wallet_fill`, `wallet_early_buy`, `wallet_measure`, `wallet_evidence_report`, and `wallet_shared_funding`, so those joins stay intact. Public trade payloads and signatures stay. Each substitution is recorded in `rehearsal_sanitization`. Historical rows are not removed.
+
+Cleanup uses `FOMO_STAGING_URL` as `fomo_staging` and drops only the named disposable instance. `scripts/remove-export-role.sh` is the separate role-removal step. It only removes `fomo_export`.
 
 ## Throwaway result
 

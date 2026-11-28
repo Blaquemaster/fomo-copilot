@@ -10,7 +10,7 @@
     "scripts/preflight.sh": "62c568620a836b1994be156c4cd4a6537d8cdb0eaa2f266630c87f9552885b99",
     "scripts/restore-and-upgrade.sh": "d1c668ce19df12f3767bdc39a319ad74eab0f9c91d86e4e9ec53a7124459c3bd",
     "scripts/rehearse-production-backup.sh": "8124b5700edb550db9bbff31f5618a746a77deca900cc2ef858030b411ccf72f",
-    "scripts/sanitize-rehearsal.sql": "cef12ba2ec1ee4cbf1cf67f8df978f07090b37110488744c754c7ce98bb7f449",
+    "scripts/sanitize-rehearsal.sql": "986caad2b6dc374e9ec3b18c08cc7119a5d188ce71cd480f4d5041f7ac5c24b8",
     "scripts/pre-merge-deploy-check.sh": "4256d713fbdc6cff593ed15088e9c2159bbae4529115a01ba133399cc67fba7b",
     "scripts/halt-on-schema-drift.sh": "a4496a016214f3f44382cb48a1b4ab4dbf0beae2f92d47a0f800d8d1fdbc76c9",
     "scripts/verify-published-image.sh": "0fd2174b1a7674da48733a025923a3fd75bbef221c2c2bbd833060364ace1ae9",

@@ -141,23 +141,57 @@ begin
 end
 $sanitize$;
 
+-- The same address always becomes the same alias, so cohort joins stay intact.
+-- Public trade payloads and transaction signatures are not rewritten.
+create or replace function rehearsal_cohort_alias(address text)
+returns text
+language sql
+immutable
+as $$
+  select case
+    when address is null or address like 'cohort-%' then address
+    else 'cohort-' || substr(md5(address), 1, 16)
+  end
+$$;
+
 do $cohort$
 declare
   changed integer;
+  rel text[];
+  targets text[][] := array[
+    array['tracked_wallet', 'address'],
+    array['wallet_fill', 'wallet'],
+    array['wallet_early_buy', 'wallet'],
+    array['wallet_early_buy', 'funder'],
+    array['wallet_measure', 'wallet'],
+    array['wallet_evidence_report', 'wallet'],
+    array['wallet_shared_funding', 'wallet'],
+    array['wallet_shared_funding', 'funder']
+  ];
 begin
-  if to_regclass('public.tracked_wallet') is not null then
-    update tracked_wallet
-      set address = 'cohort-' || substr(md5(address), 1, 16)
-      where address not like 'cohort-%';
+  foreach rel slice 1 in array targets loop
+    if to_regclass(format('%I.%I', 'public', rel[1])) is null then
+      continue;
+    end if;
+    if not exists (
+      select 1 from information_schema.columns
+      where table_schema = 'public' and table_name = rel[1] and column_name = rel[2]
+    ) then
+      continue;
+    end if;
+    execute format(
+      'update %I set %I = rehearsal_cohort_alias(%I) where %I is not null and %I not like %L',
+      rel[1], rel[2], rel[2], rel[2], rel[2], 'cohort-%'
+    );
     get diagnostics changed = row_count;
     insert into rehearsal_sanitization (relation, column_name, rows_changed, note, recorded_at)
     values (
-      'tracked_wallet',
-      'address',
+      rel[1],
+      rel[2],
       changed,
-      'substituted cohort addresses; public trade payloads were left unchanged',
+      'consistent cohort alias; public trade payloads were left unchanged',
       now()
     );
-  end if;
+  end loop;
 end
 $cohort$;

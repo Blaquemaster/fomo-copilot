@@ -464,12 +464,22 @@ describe("production backup rehearsal", () => {
     expect(() =>
       execFileSync(
         "bash",
-        [path.join(root, "scripts/cleanup-export.sh"), "--verified", "--database", "fomo"],
+        [path.join(root, "scripts/cleanup-export.sh"), "--verified", "--instance", "fomo"],
         {
           encoding: "utf8",
+          env: {
+            ...process.env,
+            FOMO_STAGING_URL: "postgres://fomo_staging:staging-only@127.0.0.1:5432/fomo",
+          },
         },
       ),
     ).toThrow(/refuses database fomo/);
+    expect(
+      execFileSync("node", ["scripts/migration-registry.mjs", "--last"], {
+        cwd: root,
+        encoding: "utf8",
+      }).trim(),
+    ).toBe("035_market_evidence");
     expect(() =>
       execFileSync("bash", [path.join(root, "scripts/smoke-release-artifact.sh")], {
         encoding: "utf8",

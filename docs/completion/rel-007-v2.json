@@ -1,0 +1,21 @@
+{
+  "id": "REL-007",
+  "metadataVersion": 2,
+  "status": "artifact retained; release acceptance incomplete",
+  "supersedes": "docs/completion/rel-007-v1.json",
+  "sourceCommit": "faa4057d27f8ccd2d95e7881afa6aec0faab5793",
+  "treeHash": "0631fa6a938fc89ec15b646209e2007887f293b3",
+  "runId": "46180921443",
+  "artifactId": "15277362499",
+  "platform": "linux/amd64",
+  "registryDigest": "sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb",
+  "localImageId": "sha256:906588477716b278d76fbfe3034312d6ea16c3cdc89ce1adb05e842d7c331abb",
+  "ociArchiveSha256": "35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f",
+  "schemaThrough": "035_market_evidence",
+  "schemaFieldInDigest": "031_run_identity",
+  "imageContentsChanged": false,
+  "migrationCount": 35,
+  "pushed": false,
+  "published": false,
+  "deployed": false
+}

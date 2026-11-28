@@ -36,7 +36,9 @@ if ! git rev-parse --verify --quiet origin/main >/dev/null; then
 fi
 base_sha=$(git rev-parse --verify --quiet origin/main || true)
 checksum=$(sha256sum "$oci" | awk '{print $1}')
-printf '%s\n' "{\"commit\":\"$commit\",\"ingestorImage\":\"$ref\",\"registryDigest\":\"$registry\",\"localImageId\":\"$local_id\",\"ociArchive\":\"release-oci.tar\",\"schemaThrough\":\"031_run_identity\",\"fallback\":\"forward-fix-only\",\"pushed\":false}" >"$out"
+schema_through=$(node scripts/migration-registry.mjs --last | tr -d '[:space:]')
+test -n "$schema_through"
+printf '%s\n' "{\"commit\":\"$commit\",\"ingestorImage\":\"$ref\",\"registryDigest\":\"$registry\",\"localImageId\":\"$local_id\",\"ociArchive\":\"release-oci.tar\",\"schemaThrough\":\"$schema_through\",\"fallback\":\"forward-fix-only\",\"pushed\":false}" >"$out"
 node --input-type=module - "$root/release-handoff.json" "$commit" "$tree" "${base_sha:-}" "$registry" "$local_id" "$checksum" <<'JS'
 import { writeFileSync } from "node:fs";
 

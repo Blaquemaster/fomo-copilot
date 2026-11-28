@@ -42,8 +42,12 @@ if [[ -z "${FOMO_EXPORT_URL:-}" ]]; then
   echo "sequence stopped: export connection was not provided" >&2
   exit 1
 fi
-if [[ "$dest" != /* || "$dest" == "$root"* || "$dest" == /opt/fomo-copilot/* ]]; then
-  echo "sequence stopped: dump must stay outside the repository" >&2
+if [[ "$dest" != /* || "$dest" == "$root"* || "$dest" == /opt/fomo-copilot/* || "$dest" != *.enc ]]; then
+  echo "sequence stopped: destination must be an encrypted archive outside the repository" >&2
+  exit 1
+fi
+if [[ -z "${FOMO_EXPORT_PASSPHRASE:-}" ]]; then
+  echo "sequence stopped: export passphrase was not provided" >&2
   exit 1
 fi
 
@@ -53,12 +57,16 @@ if [[ "$who" != "fomo_export" ]]; then
   echo "sequence stopped: export must use the fomo_export role" >&2
   exit 1
 fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 pg_dump --format=custom --no-owner --no-privileges --dbname="$FOMO_EXPORT_URL" \
-  --file="$dest" \
+  --file="$work/schema.dump" \
   --table=schema_migrations \
   --exclude-table=raw_events
 psql "$FOMO_EXPORT_URL" -v ON_ERROR_STOP=1 -f "$root/scripts/export-raw-events.sql"
 psql "$FOMO_EXPORT_URL" -v ON_ERROR_STOP=1 -c \
   "copy (select * from raw_events where id in (select export_raw_event_ids(now()))) to stdout" \
-  >"${dest}.raw-events.copy"
-echo "scoped export written outside the repository"
+  >"$work/raw-events.copy"
+tar -C "$work" -cf "$work/export.tar" schema.dump raw-events.copy
+bash "$root/scripts/encrypt-export.sh" "$work/export.tar" "$dest"
+echo "encrypted export archive written"
