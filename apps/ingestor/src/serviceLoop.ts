@@ -48,9 +48,21 @@ process.once("SIGTERM", () => abort.abort());
 
 let backoff = 1_000;
 let lastBeat = 0;
+let notify: (() => void) | null = null;
+let pendingWake = false;
+const listener = kind === "executor" ? await pool.connect() : null;
+if (listener) {
+  await listener.query("listen fomo_admission");
+  await listener.query("listen fomo_intent");
+  listener.on("notification", () => {
+    pendingWake = true;
+    notify?.();
+  });
+}
 try {
   while (!abort.signal.aborted) {
     try {
+      if (kind === "executor") await waitForWake(abort.signal, interval);
       const report =
         kind === "executor"
           ? await runExecutorOnce(pool, { now: new Date(), clients })
@@ -78,7 +90,7 @@ try {
         lastBeat = Date.now();
       }
       backoff = 1_000;
-      const wait = kind === "executor" && state !== "idle" ? 0 : interval;
+      const wait = kind === "executor" ? 0 : interval;
       await sleep(wait, abort.signal);
     } catch (error) {
       const message = error instanceof Error ? error.message : "service failed";
@@ -88,7 +100,36 @@ try {
     }
   }
 } finally {
+  listener?.release();
   await pool.end();
+}
+
+function waitForWake(signal: AbortSignal, timeoutMs: number): Promise<void> {
+  if (signal.aborted || pendingWake) {
+    pendingWake = false;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      notify = null;
+      resolve();
+    }, timeoutMs);
+    notify = () => {
+      clearTimeout(timer);
+      pendingWake = false;
+      notify = null;
+      resolve();
+    };
+    signal.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        notify = null;
+        resolve();
+      },
+      { once: true },
+    );
+  });
 }
 
 function executorClients(): ExecutorClients | null {

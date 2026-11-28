@@ -3,7 +3,8 @@ import { sign, timingSafeEqual, type KeyObject } from "node:crypto";
 
 import { maySubmitToNetwork } from "./contract.js";
 import type { DurableAuthorization } from "./authorizer.js";
-import { decodeTransactionMessage, hashMessage, reviewDecodedMessage } from "./message.js";
+import type { LookupTableResolver } from "./envelope.js";
+import { reviewSwapMessage } from "./swapReview.js";
 
 export interface SignResult {
   ok: boolean;
@@ -21,6 +22,8 @@ export async function signAuthorizedMessage(input: {
   ) => Promise<{ ok: true; authorization: DurableAuthorization } | { ok: false; reason: string }>;
   privateKey: KeyObject;
   signerWallet: string;
+  resolver: LookupTableResolver;
+  slot?: number;
 }): Promise<SignResult> {
   let txMessage: Buffer;
   try {
@@ -28,28 +31,24 @@ export async function signAuthorizedMessage(input: {
   } catch {
     return refused("body");
   }
-  const decoded = decodeTransactionMessage(txMessage);
-  if (!decoded.ok) return refused(decoded.reason);
-  if (decoded.message.feePayer !== input.signerWallet) return refused("wallet_mismatch");
-  const txHash = hashMessage(txMessage);
-  const consumed = await input.consume(input.intentId, txHash);
+  const reviewed = await reviewSwapMessage(txMessage, input.resolver, input.slot ?? 0);
+  if (!reviewed.ok) return refused(reviewed.reason);
+  if (reviewed.terms.wallet !== input.signerWallet) return refused("wallet_mismatch");
+  const consumed = await input.consume(input.intentId, reviewed.terms.txHash);
   if (!consumed.ok) return refused(consumed.reason);
   const authorization = consumed.authorization;
-  if (authorization.txHash !== txHash) return refused("hash_mismatch");
   if (
+    authorization.txHash !== reviewed.terms.txHash ||
     authorization.wallet !== input.signerWallet ||
-    decoded.message.feePayer !== input.signerWallet
+    authorization.maxSpend !== reviewed.terms.inAmount ||
+    authorization.minOut !== reviewed.terms.minOut ||
+    authorization.outputMint !== reviewed.terms.outputMint ||
+    authorization.destination !== reviewed.terms.destination ||
+    authorization.altPins.join(",") !== reviewed.terms.altPins.join(",") ||
+    authorization.programs.join(",") !== reviewed.terms.programs.join(",")
   ) {
-    return refused("wallet_mismatch");
+    return refused("authorization_mismatch");
   }
-  const review = reviewDecodedMessage({
-    message: decoded.message,
-    wallet: authorization.wallet,
-    assets: authorization.assets,
-    maxSpend: authorization.maxSpend,
-    maxFees: authorization.maxFees,
-  });
-  if (!review.ok) return refused(review.reason);
   maySubmitToNetwork();
   const signature = sign(null, txMessage, input.privateKey).toString("base64url");
   return { ok: true, signature, reason: "submission_boundary_held", submit: false };
@@ -63,6 +62,8 @@ export async function startIsolatedSigner(input: {
   authorizerToken: string;
   privateKey: KeyObject;
   signerWallet: string;
+  resolver: LookupTableResolver;
+  slot?: number;
 }): Promise<{ url: string; close: () => Promise<void> }> {
   if (!input.token || !input.authorizerUrl || !input.authorizerToken) {
     throw new Error("signer requires a token and an authorizer");
@@ -97,6 +98,8 @@ async function handleSign(
     authorizerToken: string;
     privateKey: KeyObject;
     signerWallet: string;
+    resolver: LookupTableResolver;
+    slot?: number;
   },
 ): Promise<void> {
   if (!bearer(request.headers.authorization, input.token)) {
@@ -129,6 +132,8 @@ async function handleSign(
     txMessageBase64: parsed.txMessageBase64,
     privateKey: input.privateKey,
     signerWallet: input.signerWallet,
+    resolver: input.resolver,
+    slot: input.slot,
     consume: async (intentId, txHash) => {
       const authorizer = await fetch(`${input.authorizerUrl}/consume`, {
         method: "POST",

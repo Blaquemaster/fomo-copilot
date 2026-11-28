@@ -287,6 +287,8 @@ export {
   reviewDecodedMessage,
 } from "./execution/message.js";
 export { TEST_SIGNER_WALLET } from "./execution/testWallet.js";
+export { rpcLookupResolver, type LookupTableResolver } from "./execution/envelope.js";
+export { buildDryRunSwap, reviewSwapMessage, type SwapTerms } from "./execution/swapReview.js";
 export { collectCreatorRecords, creatorSnapshots } from "./creator/collect.js";
 export {
   runCreatorOnce,

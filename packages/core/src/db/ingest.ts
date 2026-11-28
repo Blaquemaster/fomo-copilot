@@ -815,10 +815,20 @@ create table if not exists risk_authorization (
   assets text not null,
   max_spend double precision not null,
   max_fees double precision not null,
+  min_out double precision not null default 0,
+  output_mint text not null default '',
+  destination text not null default '',
+  alt_pins text not null default '',
+  programs text not null default '',
   expires_at timestamptz not null,
   consumed_at timestamptz,
   created_at timestamptz not null
 );
+alter table risk_authorization add column if not exists min_out double precision not null default 0;
+alter table risk_authorization add column if not exists output_mint text not null default '';
+alter table risk_authorization add column if not exists destination text not null default '';
+alter table risk_authorization add column if not exists alt_pins text not null default '';
+alter table risk_authorization add column if not exists programs text not null default '';
 create table if not exists social_observation (
   mint text not null,
   observed_at timestamptz not null,
@@ -897,6 +907,28 @@ create table if not exists workflow_step (
   recorded_at timestamptz not null,
   primary key (run_id, step)
 );
+create or replace function fomo_notify_admission() returns trigger
+language plpgsql as $$
+begin
+  perform pg_notify('fomo_admission', new.signature);
+  return new;
+end;
+$$;
+drop trigger if exists fomo_admission_notify on raw_events;
+create trigger fomo_admission_notify
+after insert on raw_events
+for each row execute function fomo_notify_admission();
+create or replace function fomo_notify_intent() returns trigger
+language plpgsql as $$
+begin
+  perform pg_notify('fomo_intent', new.reason);
+  return new;
+end;
+$$;
+drop trigger if exists fomo_intent_notify on autobuy_intent;
+create trigger fomo_intent_notify
+after insert on autobuy_intent
+for each row execute function fomo_notify_intent();
 `;
 
 export function createPool(

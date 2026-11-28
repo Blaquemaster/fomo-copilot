@@ -1,4 +1,9 @@
-import { createPool, createPostgresAuthorizationStore, startAuthorizer } from "@fomo/core";
+import {
+  createPool,
+  createPostgresAuthorizationStore,
+  rpcLookupResolver,
+  startAuthorizer,
+} from "@fomo/core";
 
 const token = process.env["AUTHORIZER_TOKEN"] ?? "";
 const databaseUrl = process.env["DATABASE_URL"];
@@ -12,6 +17,7 @@ const server = await startAuthorizer({
   port: 8791,
   token,
   store: createPostgresAuthorizationStore(pool),
+  resolver: rpcLookupResolver(process.env["SOLANA_RPC_URL"]),
 });
 process.stdout.write(`authorizer listening ${server.url}\n`);
 await new Promise<void>((resolve) => {

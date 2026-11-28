@@ -2,8 +2,9 @@ import type pg from "pg";
 
 import { collectCreatorRecords } from "../creator/collect.js";
 import { executionEconomics } from "../execution/economics.js";
-import { accountFromLabel, buildTokenTransferMessage } from "../execution/message.js";
 import { decodeBase58 } from "../ingest/base58.js";
+import { TOKEN_PROGRAM_ID, WSOL_MINT } from "../execution/pda.js";
+import { buildDryRunSwap } from "../execution/swapReview.js";
 import type { SignResult } from "../execution/signer.js";
 import { placeSwap } from "../execution/swapClient.js";
 import { syncMarketMinutes } from "../history/sync.js";
@@ -35,9 +36,10 @@ export interface ExecutorClients {
   authorize: (input: {
     intentId: string;
     mint: string;
-    purpose: "entry";
+    purpose: "entry" | "exit";
     txMessageBase64: string;
     wallet: string;
+    reservationUsd: number;
   }) => Promise<{ ok: true; txHash: string } | { ok: false; reason: string }>;
   sign: (input: { intentId: string; txMessageBase64: string }) => Promise<SignResult>;
 }
@@ -46,6 +48,34 @@ export async function runExecutorOnce(
   pool: pg.Pool,
   input: { now: Date; clients: ExecutorClients | null },
 ): Promise<ServiceReport> {
+  if (!input.clients) {
+    return {
+      service: "executor",
+      state: "signer_required",
+      mint: null,
+      policyVersion: null,
+      submit: false,
+      latencyMs: null,
+    };
+  }
+  const openExit = await pool.query<{ mint: string }>(
+    `select mint from owner_position p
+     where not exists (
+       select 1 from autobuy_intent i where i.mint = p.mint and i.kind = 'sell'
+     )
+     order by observed_at asc
+     limit 1`,
+  );
+  const exitMint = openExit.rows[0]?.mint;
+  if (exitMint) {
+    return signSwap(pool, input.clients, input.now, {
+      mint: exitMint,
+      purpose: "exit",
+      side: "sell",
+      runId: `exit:${exitMint}`,
+      reservationUsd: 0,
+    });
+  }
   const found = await pool.query<{ mint: string; signature: string; received_at: Date }>(
     `select mint, signature, received_at from raw_events e
      where mint is not null
@@ -62,16 +92,6 @@ export async function runExecutorOnce(
       service: "executor",
       state: "idle",
       mint: null,
-      policyVersion: null,
-      submit: false,
-      latencyMs: null,
-    };
-  }
-  if (!input.clients) {
-    return {
-      service: "executor",
-      state: "signer_required",
-      mint: row.mint,
       policyVersion: null,
       submit: false,
       latencyMs: null,
@@ -117,16 +137,38 @@ export async function runExecutorOnce(
       latencyMs: null,
     };
   }
-  const txMessage = buildTokenTransferMessage({
-    feePayer,
-    source: accountFromLabel(`${row.mint}:source`),
-    destination: accountFromLabel(`${row.mint}:destination`),
-    amount: 5,
-    computeUnitLimit: 200_000,
-    computeUnitPrice: 1,
+  let outputMint: Uint8Array;
+  try {
+    outputMint = decodeBase58(row.mint);
+  } catch {
+    outputMint = new Uint8Array();
+  }
+  const wsol = decodeBase58(WSOL_MINT);
+  const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
+  if (outputMint.length !== 32 || wsol.length !== 32 || tokenProgram.length !== 32) {
+    return {
+      service: "executor",
+      state: "mint_invalid",
+      mint: row.mint,
+      policyVersion: null,
+      submit: false,
+      latencyMs: null,
+    };
+  }
+  const txMessage = buildDryRunSwap({
+    wallet: feePayer,
+    inputMint: wsol,
+    outputMint,
+    inputTokenProgram: tokenProgram,
+    outputTokenProgram: tokenProgram,
+    inAmount: 1_000_000,
+    quotedOut: 1_000_000,
+    slippageBps: 50,
+    side: "buy",
   });
   const txMessageBase64 = Buffer.from(txMessage).toString("base64");
   const runId = `exec:${row.signature}`;
+  const decisionAt = Date.now();
   const authorized =
     admission?.admitted && stage.open
       ? await input.clients.authorize({
@@ -135,6 +177,7 @@ export async function runExecutorOnce(
           purpose: "entry",
           txMessageBase64,
           wallet: input.clients.signerWallet,
+          reservationUsd: 5,
         })
       : { ok: false as const, reason: "not_admitted" };
   const signed = authorized.ok
@@ -148,7 +191,7 @@ export async function runExecutorOnce(
     observedAt: input.now,
     decisionAt: input.now,
   });
-  const latencyMs = Math.max(0, input.now.getTime() - row.received_at.getTime());
+  const latencyMs = Math.max(0, Date.now() - decisionAt);
   const late = eventVisibleToDecision(new Date(input.now.getTime() + 60_000), input.now);
   const steps = [
     ["ingest", "ready", `${row.signature}:0`],
@@ -168,7 +211,11 @@ export async function runExecutorOnce(
     ["quote", "estimated", economics.quote.estimatedFee === null ? "unknown" : "estimated"],
     ["simulation", "held", signed.reason],
     ["fill", "absent", "no_fill"],
-    ["execution", signed.ok ? "authorized" : "refused", `${signed.reason}:latency_ms=${latencyMs}`],
+    [
+      "execution",
+      signed.ok ? "authorized" : "refused",
+      `${signed.reason}:decision_to_sign_ms=${latencyMs}`,
+    ],
     ["reconciliation", "held", "submission_boundary_held"],
     ["ledger", signed.ok ? "authorized" : "unavailable", runId],
   ] as const;
@@ -357,5 +404,94 @@ export async function runEvaluationOnce(pool: pg.Pool): Promise<{
     inferentialGoEnabled: false,
     assumptionsVersion: scored.scored ? scored.assumptions.version : EXECUTION_ASSUMPTIONS.version,
     enrolled: report.enrolled,
+  };
+}
+
+async function signSwap(
+  pool: pg.Pool,
+  clients: ExecutorClients,
+  now: Date,
+  input: {
+    mint: string;
+    purpose: "exit";
+    side: "sell";
+    runId: string;
+    reservationUsd: number;
+  },
+): Promise<ServiceReport> {
+  let wallet: Uint8Array;
+  let positionMint: Uint8Array;
+  try {
+    wallet = decodeBase58(clients.signerWallet);
+    positionMint = decodeBase58(input.mint);
+  } catch {
+    wallet = new Uint8Array();
+    positionMint = new Uint8Array();
+  }
+  const wsol = decodeBase58(WSOL_MINT);
+  const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
+  if (wallet.length !== 32 || positionMint.length !== 32) {
+    return {
+      service: "executor",
+      state: "mint_invalid",
+      mint: input.mint,
+      policyVersion: null,
+      submit: false,
+      latencyMs: null,
+    };
+  }
+  const txMessage = buildDryRunSwap({
+    wallet,
+    inputMint: positionMint,
+    outputMint: wsol,
+    inputTokenProgram: tokenProgram,
+    outputTokenProgram: tokenProgram,
+    inAmount: 1_000_000,
+    quotedOut: 1_000_000,
+    slippageBps: 50,
+    side: "sell",
+  });
+  const txMessageBase64 = Buffer.from(txMessage).toString("base64");
+  const decisionAt = Date.now();
+  const authorized = await clients.authorize({
+    intentId: input.runId,
+    mint: input.mint,
+    purpose: "exit",
+    txMessageBase64,
+    wallet: clients.signerWallet,
+    reservationUsd: input.reservationUsd,
+  });
+  const signed = authorized.ok
+    ? await clients.sign({ intentId: input.runId, txMessageBase64 })
+    : { ok: false as const, signature: null, reason: authorized.reason, submit: false as const };
+  if (signed.submit !== false) throw new Error("submission boundary refused");
+  const latencyMs = Math.max(0, Date.now() - decisionAt);
+  await pool.query(
+    `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+     values ($1,'execution',$2,$3,$4,$5)
+     on conflict (run_id, step) do update set state = excluded.state, detail = excluded.detail, recorded_at = excluded.recorded_at`,
+    [
+      input.runId,
+      input.mint,
+      signed.ok ? "authorized" : "refused",
+      `${signed.reason}:decision_to_sign_ms=${latencyMs}`,
+      now,
+    ],
+  );
+  if (signed.ok) {
+    await pool.query(
+      `insert into autobuy_intent (kind, mint, arm, stage, size_usd, quote_price, reason, simulated, created_at)
+       select 'sell', $1, 'primary', 'post_graduation', 5, null, $2, 'simulated', $3
+       where not exists (select 1 from autobuy_intent where reason = $2)`,
+      [input.mint, `${input.runId}:${signed.reason}`, now],
+    );
+  }
+  return {
+    service: "executor",
+    state: signed.reason,
+    mint: input.mint,
+    policyVersion: POLICY_VERSION,
+    submit: false,
+    latencyMs,
   };
 }

@@ -3,8 +3,9 @@ import { createPublicKey, generateKeyPairSync } from "node:crypto";
 import { describe, expect, it } from "vitest";
 
 import { authorizeIntent, MemoryAuthorizationStore, startAuthorizer } from "./authorizer.js";
-import { encodeBase58 } from "../ingest/base58.js";
-import { accountFromLabel, buildTokenTransferMessage } from "./message.js";
+import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
+import { TOKEN_PROGRAM_ID } from "./pda.js";
+import { buildDryRunSwap } from "./swapReview.js";
 import { signAuthorizedMessage, startIsolatedSigner } from "./signer.js";
 
 const control = { mode: "open" as const, bankroll: 20, exitReserve: 5, maxFee: 1 };
@@ -23,13 +24,17 @@ function walletKey(): {
 describe("isolated signer", () => {
   it("signs only after the authorizer consumes the matching message", async () => {
     const { privateKey, wallet, raw } = walletKey();
-    const txMessage = buildTokenTransferMessage({
-      feePayer: raw,
-      source: accountFromLabel("source"),
-      destination: accountFromLabel("destination"),
-      amount: 5,
-      computeUnitLimit: 200_000,
-      computeUnitPrice: 1,
+    const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
+    const txMessage = buildDryRunSwap({
+      wallet: raw,
+      inputMint: decodeBase58("So11111111111111111111111111111111111111112"),
+      outputMint: decodeBase58("9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK"),
+      inputTokenProgram: tokenProgram,
+      outputTokenProgram: tokenProgram,
+      inAmount: 1_000_000,
+      quotedOut: 2_000_000,
+      slippageBps: 50,
+      side: "buy",
     });
     const store = new MemoryAuthorizationStore(control);
     const issued = await authorizeIntent(store, {
@@ -39,6 +44,7 @@ describe("isolated signer", () => {
       txMessage,
       wallet,
       at: Date.now(),
+      reservationUsd: 5,
     });
     expect(issued.ok).toBe(true);
     const authorizer = await startAuthorizer({ port: 0, token: "auth-token", store });
@@ -49,6 +55,7 @@ describe("isolated signer", () => {
       authorizerToken: "auth-token",
       privateKey,
       signerWallet: wallet,
+      resolver: { load: () => Promise.resolve(null) },
     });
     const address = new URL(signer.url).hostname;
     expect(address).toBe("127.0.0.1");
@@ -92,20 +99,25 @@ describe("isolated signer", () => {
 
   it("rejects a message that does not match the signer wallet", async () => {
     const { privateKey, wallet } = walletKey();
-    const other = accountFromLabel("other-wallet");
-    const txMessage = buildTokenTransferMessage({
-      feePayer: other,
-      source: accountFromLabel("source"),
-      destination: accountFromLabel("destination"),
-      amount: 5,
-      computeUnitLimit: 200_000,
-      computeUnitPrice: 1,
+    const other = walletKey();
+    const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
+    const txMessage = buildDryRunSwap({
+      wallet: other.raw,
+      inputMint: decodeBase58("So11111111111111111111111111111111111111112"),
+      outputMint: decodeBase58("9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK"),
+      inputTokenProgram: tokenProgram,
+      outputTokenProgram: tokenProgram,
+      inAmount: 1_000_000,
+      quotedOut: 2_000_000,
+      slippageBps: 50,
+      side: "buy",
     });
     const result = await signAuthorizedMessage({
       intentId: "intent-9",
       txMessageBase64: Buffer.from(txMessage).toString("base64"),
       privateKey,
       signerWallet: wallet,
+      resolver: { load: () => Promise.resolve(null) },
       consume: () => Promise.resolve({ ok: false, reason: "should_not_consume" }),
     });
     expect(result.ok).toBe(false);

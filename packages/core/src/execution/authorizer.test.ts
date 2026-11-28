@@ -1,19 +1,33 @@
 import { describe, expect, it } from "vitest";
 
-import { encodeBase58 } from "../ingest/base58.js";
+import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
 import { authorizeIntent, consumeAuthorization, MemoryAuthorizationStore } from "./authorizer.js";
-import { accountFromLabel, buildTokenTransferMessage, hashMessage } from "./message.js";
+import { accountFromLabel, hashMessage } from "./message.js";
+import { TOKEN_PROGRAM_ID } from "./pda.js";
+import { buildDryRunSwap } from "./swapReview.js";
 
 const control = { mode: "open" as const, bankroll: 20, exitReserve: 5, maxFee: 1 };
+const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
 
-function message(wallet = accountFromLabel("wallet")): Uint8Array {
-  return buildTokenTransferMessage({
-    feePayer: wallet,
-    source: accountFromLabel("source"),
-    destination: accountFromLabel("destination"),
-    amount: 5,
-    computeUnitLimit: 200_000,
-    computeUnitPrice: 1,
+function message(wallet = accountFromLabel("wallet"), side: "buy" | "sell" = "buy"): Uint8Array {
+  const inputMint =
+    side === "buy"
+      ? decodeBase58("So11111111111111111111111111111111111111112")
+      : accountFromLabel("mint");
+  const outputMint =
+    side === "buy"
+      ? accountFromLabel("mint")
+      : decodeBase58("So11111111111111111111111111111111111111112");
+  return buildDryRunSwap({
+    wallet,
+    inputMint,
+    outputMint,
+    inputTokenProgram: tokenProgram,
+    outputTokenProgram: tokenProgram,
+    inAmount: 1_000_000,
+    quotedOut: 2_000_000,
+    slippageBps: 50,
+    side,
   });
 }
 
@@ -29,6 +43,7 @@ describe("risk authorizer", () => {
       txMessage,
       wallet,
       at: 1_000,
+      reservationUsd: 5,
     });
     expect(issued.ok).toBe(true);
     expect(
@@ -39,6 +54,7 @@ describe("risk authorizer", () => {
         txMessage,
         wallet,
         at: 1_000,
+        reservationUsd: 5,
       }),
     ).toEqual({ ok: false, reason: "single_intent" });
     if (!issued.ok) return;
@@ -64,6 +80,7 @@ describe("risk authorizer", () => {
       txMessage: message(),
       wallet,
       at: 1_000,
+      reservationUsd: 5,
     });
     expect(issued.ok).toBe(true);
     expect(
@@ -87,6 +104,7 @@ describe("risk authorizer", () => {
           txMessage: message(),
           wallet,
           at: 1,
+          reservationUsd: 5,
         })
       ).ok,
     ).toBe(false);
@@ -95,9 +113,10 @@ describe("risk authorizer", () => {
       intentId: "sell",
       mint: "mint-a",
       purpose: "exit",
-      txMessage: message(),
+      txMessage: message(accountFromLabel("wallet"), "sell"),
       wallet,
       at: 1,
+      reservationUsd: 0,
     });
     expect(halt).toEqual({ ok: false, reason: "signing_halt" });
   });
@@ -111,6 +130,7 @@ describe("risk authorizer", () => {
       txMessage: message(),
       wallet: encodeBase58(accountFromLabel("wallet")),
       at: 1,
+      reservationUsd: 5,
     });
     expect(result).toEqual({ ok: false, reason: "reserved_for_exit" });
   });

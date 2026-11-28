@@ -4,12 +4,9 @@ import { timingSafeEqual } from "node:crypto";
 import type pg from "pg";
 
 import type { RiskMode } from "./ledger.js";
-import {
-  decodeTransactionMessage,
-  hashMessage,
-  reviewDecodedMessage,
-  type DecodedMessage,
-} from "./message.js";
+import { hashMessage } from "./message.js";
+import { reviewSwapMessage, type SwapTerms } from "./swapReview.js";
+import type { LookupTableResolver } from "./envelope.js";
 
 const AUTHORIZATION_TTL_MS = 30_000;
 
@@ -21,6 +18,11 @@ export interface DurableAuthorization {
   assets: readonly string[];
   maxSpend: number;
   maxFees: number;
+  minOut: number;
+  outputMint: string;
+  destination: string;
+  altPins: readonly string[];
+  programs: readonly string[];
   expiresAt: number;
 }
 
@@ -56,6 +58,8 @@ export function issueAuthorization(
     txMessage: Uint8Array;
     wallet: string;
     at: number;
+    reservationUsd: number;
+    terms: SwapTerms;
   },
 ):
   | {
@@ -78,33 +82,35 @@ export function issueAuthorization(
   ) {
     return { ok: false, reason: "exits_only" };
   }
-  const decoded = decodeTransactionMessage(input.txMessage);
-  if (!decoded.ok) return decoded;
-  const assets = assetsFromMessage(decoded.message);
+  if (input.terms.wallet !== input.wallet) return { ok: false, reason: "wallet_mismatch" };
+  if (input.terms.txHash !== hashMessage(input.txMessage))
+    return { ok: false, reason: "hash_mismatch" };
+  if (input.terms.feeLamports > control.maxFee) return { ok: false, reason: "above_max_fees" };
+  const protectedCash = input.purpose === "entry" ? control.exitReserve : 0;
+  if (reserved + input.reservationUsd + protectedCash > control.bankroll) {
+    return { ok: false, reason: "reserved_for_exit" };
+  }
   const authorization: DurableAuthorization = {
     intentId: input.intentId,
     reservationId: input.intentId,
-    txHash: hashMessage(input.txMessage),
+    txHash: input.terms.txHash,
     wallet: input.wallet,
-    assets,
-    maxSpend: decoded.message.spend,
-    maxFees: decoded.message.feeLamports,
+    assets: [
+      input.terms.inputMint,
+      input.terms.outputMint,
+      input.terms.destination,
+      input.terms.source,
+    ],
+    maxSpend: input.terms.inAmount,
+    maxFees: input.terms.feeLamports,
+    minOut: input.terms.minOut,
+    outputMint: input.terms.outputMint,
+    destination: input.terms.destination,
+    altPins: input.terms.altPins,
+    programs: input.terms.programs,
     expiresAt: input.at + AUTHORIZATION_TTL_MS,
   };
-  const review = reviewDecodedMessage({
-    message: decoded.message,
-    wallet: authorization.wallet,
-    assets: authorization.assets,
-    maxSpend: authorization.maxSpend,
-    maxFees: authorization.maxFees,
-  });
-  if (!review.ok) return review;
-  if (authorization.maxFees > control.maxFee) return { ok: false, reason: "above_max_fees" };
-  const protectedCash = input.purpose === "entry" ? control.exitReserve : 0;
-  if (reserved + authorization.maxSpend + protectedCash > control.bankroll) {
-    return { ok: false, reason: "reserved_for_exit" };
-  }
-  return { ok: true, authorization, reservationAmount: authorization.maxSpend };
+  return { ok: true, authorization, reservationAmount: input.reservationUsd };
 }
 
 export async function authorizeIntent(
@@ -116,11 +122,23 @@ export async function authorizeIntent(
     txMessage: Uint8Array;
     wallet: string;
     at: number;
+    reservationUsd: number;
+    slot?: number;
+    resolver?: LookupTableResolver;
   },
 ): Promise<{ ok: true; txHash: string; expiresAt: number } | { ok: false; reason: string }> {
   const control = await store.control();
   if (!control) return { ok: false, reason: "control_missing" };
-  const issued = issueAuthorization(control, await store.reservedTotal(), input);
+  const reviewed = await reviewSwapMessage(
+    input.txMessage,
+    input.resolver ?? { load: () => Promise.resolve(null) },
+    input.slot ?? 0,
+  );
+  if (!reviewed.ok) return reviewed;
+  const issued = issueAuthorization(control, await store.reservedTotal(), {
+    ...input,
+    terms: reviewed.terms,
+  });
   if (!issued.ok) return issued;
   const saved = await store.save({
     reservation: {
@@ -236,8 +254,9 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
         );
         await client.query(
           `insert into risk_authorization
-            (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at, created_at)
-           values ($1,$2,$3,$4,$5,$6,$7,to_timestamp($8 / 1000.0),now())`,
+            (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees,
+             min_out, output_mint, destination, alt_pins, programs, expires_at, created_at)
+           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,to_timestamp($13 / 1000.0),now())`,
           [
             input.authorization.intentId,
             input.authorization.reservationId,
@@ -246,6 +265,11 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
             input.authorization.assets.join(","),
             input.authorization.maxSpend,
             input.authorization.maxFees,
+            input.authorization.minOut,
+            input.authorization.outputMint,
+            input.authorization.destination,
+            input.authorization.altPins.join(","),
+            input.authorization.programs.join(","),
             input.authorization.expiresAt,
           ],
         );
@@ -275,12 +299,18 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
         assets: string;
         max_spend: number;
         max_fees: number;
+        min_out: number;
+        output_mint: string;
+        destination: string;
+        alt_pins: string;
+        programs: string;
         expires_at: Date;
       }>(
         `update risk_authorization
          set consumed_at = now()
          where intent_id = $1 and tx_hash = $2 and consumed_at is null and expires_at > to_timestamp($3 / 1000.0)
-         returning intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at`,
+         returning intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees,
+           min_out, output_mint, destination, alt_pins, programs, expires_at`,
         [intentId, txHash, at],
       );
       const row = result.rows[0];
@@ -293,6 +323,11 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
         assets: row.assets.length === 0 ? [] : row.assets.split(","),
         maxSpend: Number(row.max_spend),
         maxFees: Number(row.max_fees),
+        minOut: Number(row.min_out),
+        outputMint: row.output_mint,
+        destination: row.destination,
+        altPins: row.alt_pins.length === 0 ? [] : row.alt_pins.split(","),
+        programs: row.programs.length === 0 ? [] : row.programs.split(","),
         expiresAt: row.expires_at.getTime(),
       };
     },
@@ -304,12 +339,22 @@ export async function startAuthorizer(input: {
   token: string;
   store: AuthorizationStore;
   now?: () => number;
+  resolver?: LookupTableResolver;
+  slot?: number;
 }): Promise<{ url: string; close: () => Promise<void> }> {
   if (!input.token) throw new Error("authorizer token is required");
   const now = input.now ?? Date.now;
   const server = createServer(async (request, response) => {
     try {
-      await handleAuthorizer(request, response, input.token, input.store, now);
+      await handleAuthorizer(
+        request,
+        response,
+        input.token,
+        input.store,
+        now,
+        input.resolver,
+        input.slot,
+      );
     } catch {
       json(response, 500, { ok: false, reason: "unavailable" });
     }
@@ -324,6 +369,8 @@ async function handleAuthorizer(
   token: string,
   store: AuthorizationStore,
   now: () => number,
+  resolver: LookupTableResolver | undefined,
+  slot: number | undefined,
 ): Promise<void> {
   if (!authorized(request, token)) {
     json(response, 401, { ok: false, reason: "unauthorized" });
@@ -346,6 +393,7 @@ async function handleAuthorizer(
     txMessageBase64?: string;
     wallet?: string;
     txHash?: string;
+    reservationUsd?: number;
   };
   try {
     parsed = JSON.parse(body) as typeof parsed;
@@ -390,18 +438,10 @@ async function handleAuthorizer(
       txMessage,
       wallet: parsed.wallet,
       at: now(),
+      reservationUsd: parsed.reservationUsd ?? (parsed.purpose === "entry" ? 5 : 0),
+      resolver,
+      slot,
     }),
-  );
-}
-
-function assetsFromMessage(message: DecodedMessage): string[] {
-  return message.accountKeys.filter(
-    (account) =>
-      account !== message.feePayer &&
-      account !== "ComputeBudget111111111111111111111111111111" &&
-      account !== "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" &&
-      account !== "11111111111111111111111111111111" &&
-      account !== "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
   );
 }
 

@@ -265,7 +265,7 @@ const pool = createPool(process.env.DATABASE_URL);
 const who = await pool.query("select current_user");
 if (who.rows[0].current_user !== "fomo_ingest") throw new Error("ingestor role mismatch");
 await pool.query(
-  "insert into raw_events (signature, event_index, slot, program_id, event_kind, mint, payload, byte_length, received_at) values ('ci-role-ingest', 0, 1, 'prog', 'pump_create', 'ci-role-mint', '{}', 2, now())",
+  "insert into raw_events (signature, event_index, slot, program_id, event_kind, mint, payload, byte_length, received_at) values ('ci-role-ingest', 0, 1, 'prog', 'pump_create', '9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK', '{}', 2, now())",
 );
 let denied = false;
 try {
@@ -330,8 +330,16 @@ test "$intents" = "1"
 sleep 2
 intents_again=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:ci-role-ingest:%'")
 test "$intents_again" = "1"
+for _ in $(seq 1 20); do
+  sells=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'sell' and mint = '9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK'")
+  if test "$sells" = "1"; then
+    break
+  fi
+  sleep 1
+done
+test "$sells" = "1"
 used=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from risk_authorization where consumed_at is not null")
-test "$used" = "1"
+test "$used" = "2"
 compose --profile paper run -d --name fomo-ci-reconcile --no-deps --entrypoint node \
   -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
   -e AUTOBUY_MODE=dry_run \

@@ -1,6 +1,11 @@
 import { createPrivateKey, createPublicKey } from "node:crypto";
 
-import { encodeBase58, startIsolatedSigner, TEST_SIGNER_WALLET } from "@fomo/core";
+import {
+  encodeBase58,
+  rpcLookupResolver,
+  startIsolatedSigner,
+  TEST_SIGNER_WALLET,
+} from "@fomo/core";
 
 if (process.env["SIGNER_MODE"] !== "test") {
   process.stderr.write("signer refused: SIGNER_MODE must be test\n");
@@ -31,6 +36,7 @@ const server = await startIsolatedSigner({
   authorizerToken,
   privateKey,
   signerWallet: wallet,
+  resolver: rpcLookupResolver(process.env["SOLANA_RPC_URL"]),
 });
 process.stdout.write(`signer listening ${server.url} submit=false\n`);
 await new Promise<void>((resolve) => {
