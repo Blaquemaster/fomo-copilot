@@ -127,7 +127,7 @@ export async function runExecutorOnce(
      limit 1`,
   );
   const row = found.rows[0];
-  if (!row) {
+  if (!row || finishedMints.has(row.mint)) {
     return {
       service: "executor",
       state: "idle",
@@ -384,6 +384,7 @@ export async function runExecutorOnce(
   } finally {
     client.release();
   }
+  finishedMints.add(row.mint);
   return {
     service: "executor",
     state: signed.reason,
@@ -394,6 +395,7 @@ export async function runExecutorOnce(
   };
 }
 
+const finishedMints = new Set<string>();
 const MODES = new Set<RiskMode>(["open", "entries_paused", "exits_only", "signing_halt"]);
 const STAGES = new Set<CheckpointStage>([
   "reserved",

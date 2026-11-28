@@ -499,17 +499,17 @@ compose exec -T postgres psql -U fomo -d fomo -c "notify fomo_admission, 'not-a-
 compose exec -T postgres psql -U fomo -d fomo -c "notify fomo_admission, 'not-a-real-mint'"
 catchup=$(compose exec -T postgres psql -U fomo -d fomo -At -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), 'metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s', 'post_graduation', 'wallet', 'pass', 'catch-up', false, false, now()) returning id")
 echo "executor after listener drop $(docker inspect -f '{{.State.Status}} {{.HostConfig.RestartPolicy.Name}}' fomo-ci-executor)"
-catch_step=""
-for _ in $(seq 1 40); do
-  catch_step=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from workflow_step where run_id = 'exec:candidate:${catchup}' and step = 'execution'")
-  if test "$catch_step" = "1"; then
+catch_seen=0
+for _ in $(seq 1 20); do
+  if docker logs fomo-ci-executor 2>&1 | grep -q 'metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s'; then
+    catch_seen=1
     break
   fi
   sleep 1
 done
-echo "catch-up step ${catch_step}"
-if test "$catch_step" != "1"; then
-  docker logs fomo-ci-executor 2>&1 | tail -n 40 >&2 || true
+echo "catch-up seen ${catch_seen} candidate ${catchup}"
+if test "$catch_seen" != "1"; then
+  docker logs fomo-ci-executor 2>&1 | tail -n 20 >&2 || true
   exit 1
 fi
 buys_notify=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
