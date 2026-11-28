@@ -538,6 +538,7 @@ lost_after=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(
 test "$lost_after" = "1"
 image=$(compose images -q screener)
 docker pause fomo-ci-executor
+compose exec -T postgres psql -U fomo -d fomo -c "update phasec_candidate set recorded_only = true where reason is distinct from 'two-workers'"
 race_id=$(compose exec -T postgres psql -U fomo -d fomo -At -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), 'race-mint', 'post_graduation', 'wallet', 'pass', 'two-workers', false, false, now()) returning id")
 compose exec -T postgres psql -U fomo -d fomo -c "insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at) values ('exec:candidate:${race_id}', 'reserved', 'executor', 'none', now()) on conflict do nothing"
 docker run -d --name fomo-ci-executor-b --network container:fomo-ci-executor --entrypoint node \
