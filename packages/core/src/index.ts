@@ -266,7 +266,12 @@ export {
   type ExecutionOrder,
   type KillSwitches,
 } from "./execution/book.js";
-export { signTestRequest, startTestSigner, type SignRequest, type SignResult } from "./execution/signer.js";
+export {
+  signTestRequest,
+  startTestSigner,
+  type SignRequest,
+  type SignResult,
+} from "./execution/signer.js";
 export {
   runCreatorOnce,
   runEvaluationOnce,

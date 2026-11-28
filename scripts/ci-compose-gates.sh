@@ -231,7 +231,7 @@ grant select, insert on table raw_events to fomo_ingest;
 grant usage, select on sequence raw_events_id_seq to fomo_ingest;
 revoke update, delete, truncate on table raw_events from fomo_ingest;
 grant select on table raw_events to fomo_screen, fomo_report;
-grant insert on table autobuy_intent to fomo_exec;
+grant select, insert on table autobuy_intent to fomo_exec;
 grant usage, select on sequence autobuy_intent_id_seq, cash_entry_id_seq to fomo_exec;
 grant select on table raw_events, phasec_candidate, phasec_position, pump_trade to fomo_exec, fomo_ingest;
 grant select, insert, update on table
