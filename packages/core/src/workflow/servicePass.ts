@@ -121,7 +121,7 @@ export async function runExecutorOnce(
        and recorded_only = false
        and not exists (
          select 1 from workflow_step w
-         where w.run_id = 'exec:candidate:' || c.id::text and w.step = 'execution'
+         where w.mint = c.mint and w.step = 'execution'
        )
      order by pass_at asc
      limit 1`,
