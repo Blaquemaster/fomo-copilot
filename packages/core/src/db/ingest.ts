@@ -905,6 +905,14 @@ create unique index if not exists cash_entry_intent_attempt_idx
   on cash_entry (intent_id, kind) where kind = 'attempt' and intent_id is not null;
 create unique index if not exists cash_entry_chain_leg_idx
   on cash_entry (chain_event_id, kind) where chain_event_id is not null;
+create table if not exists replay_observation (
+  id text primary key,
+  observed_at timestamptz not null,
+  kind text not null,
+  quoted double precision,
+  simulated double precision,
+  confirmed double precision
+);
 create table if not exists execution_checkpoint (
   intent_id text not null,
   stage text not null,

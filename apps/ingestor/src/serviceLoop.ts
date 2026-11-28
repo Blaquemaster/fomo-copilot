@@ -2,6 +2,7 @@ import {
   createPool,
   runCreatorOnce,
   runEvaluationOnce,
+  recoverDurable,
   runExecutorOnce,
   runHistoryOnce,
   runReconcileOnce,
@@ -50,6 +51,10 @@ let backoff = 1_000;
 let lastBeat = 0;
 let notify: (() => void) | null = null;
 let pendingWake = false;
+pool.on("error", () => {
+  pendingWake = true;
+  notify?.();
+});
 const listener = kind === "executor" ? await pool.connect() : null;
 if (listener) {
   await listener.query("listen fomo_admission");
@@ -58,11 +63,16 @@ if (listener) {
     pendingWake = true;
     notify?.();
   });
+  listener.on("error", () => {
+    pendingWake = true;
+    notify?.();
+  });
 }
 try {
   while (!abort.signal.aborted) {
     try {
       if (kind === "executor") await waitForWake(abort.signal, interval);
+      if (kind === "executor") await recoverDurable(pool, new Date());
       const report =
         kind === "executor"
           ? await runExecutorOnce(pool, { now: new Date(), clients })

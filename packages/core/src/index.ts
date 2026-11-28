@@ -291,15 +291,22 @@ export { rpcLookupResolver, type LookupTableResolver } from "./execution/envelop
 export { buildDryRunSwap, reviewSwapMessage, type SwapTerms } from "./execution/swapReview.js";
 export { collectCreatorRecords, creatorSnapshots } from "./creator/collect.js";
 export {
+  recoverDurable,
   runCreatorOnce,
   runEvaluationOnce,
   runExecutorOnce,
   runHistoryOnce,
+  runLogicalReplay,
   runReconcileOnce,
   runSocialOnce,
   runWalletOnce,
   type ExecutorClients,
 } from "./workflow/servicePass.js";
+export {
+  REPLAY_SCORED_DAYS,
+  REPLAY_WARMUP_DAYS,
+  replaySchedule,
+} from "./evaluation/logicalReplay.js";
 export { readOwnerSnapshot } from "./dashboard/records.js";
 export { dashboardShouldListen, startDashboardServer } from "./dashboard/server.js";
 export { dashboardView } from "./dashboard/view.js";

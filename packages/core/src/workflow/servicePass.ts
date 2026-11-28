@@ -1,7 +1,10 @@
 import type pg from "pg";
 
 import { collectCreatorRecords } from "../creator/collect.js";
+import { decideAt, type ReplayDecision, type ReplayFact } from "../evaluation/logicalReplay.js";
 import { executionEconomics } from "../execution/economics.js";
+import { claimWork, recoverExecution, type CheckpointStage } from "../execution/recovery.js";
+import type { RiskMode } from "../execution/ledger.js";
 import { decodeBase58 } from "../ingest/base58.js";
 import { TOKEN_PROGRAM_ID, WSOL_MINT } from "../execution/pda.js";
 import { buildDryRunSwap } from "../execution/swapReview.js";
@@ -134,6 +137,34 @@ export async function runExecutorOnce(
       latencyMs: null,
     };
   }
+  const workerId = process.env["WORKER_ID"] ?? "executor";
+  const runId = `exec:candidate:${row.signature}`;
+  await pool.query(
+    `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
+     values ($1,'reserved',$2,'none',$3)
+     on conflict (intent_id, stage) do nothing`,
+    [runId, workerId, input.now],
+  );
+  const holder = await pool.query<{ worker_id: string }>(
+    `select worker_id from execution_checkpoint where intent_id = $1 and stage = 'reserved'`,
+    [runId],
+  );
+  const claimed = claimWork({
+    holder: holder.rows[0]?.worker_id ?? null,
+    workerId,
+    leaseExpired: false,
+    outcome: "none",
+  });
+  if (!claimed.ok) {
+    return {
+      service: "executor",
+      state: claimed.reason,
+      mint: row.mint,
+      policyVersion: null,
+      submit: false,
+      latencyMs: null,
+    };
+  }
   const route = "available" as const;
   const size = sizedFromRoute({ route, amount: 5 });
   const policy = applyEntryPolicy({
@@ -204,7 +235,6 @@ export async function runExecutorOnce(
     side: "buy",
   });
   const txMessageBase64 = Buffer.from(txMessage).toString("base64");
-  const runId = `exec:candidate:${row.signature}`;
   const decisionAt = Date.now();
   const authorized =
     admission?.admitted && stage.open
@@ -356,6 +386,101 @@ export async function runExecutorOnce(
     submit: false,
     latencyMs,
   };
+}
+
+const MODES = new Set<RiskMode>(["open", "entries_paused", "exits_only", "signing_halt"]);
+const STAGES = new Set<CheckpointStage>([
+  "reserved",
+  "authorized",
+  "signed",
+  "submitted",
+  "confirmed",
+  "ambiguous",
+]);
+const OUTCOMES = new Set(["none", "ambiguous", "confirmed", "rejected", "partial", "fee_only"]);
+
+function asMode(value: string | undefined): RiskMode {
+  return value !== undefined && MODES.has(value as RiskMode) ? (value as RiskMode) : "open";
+}
+
+function asOutcome(
+  value: string | null,
+): "none" | "ambiguous" | "confirmed" | "rejected" | "partial" | "fee_only" {
+  if (value !== null && OUTCOMES.has(value)) {
+    return value as "none" | "ambiguous" | "confirmed" | "rejected" | "partial" | "fee_only";
+  }
+  return "none";
+}
+
+/** Records the recovery decision and does not delete a reservation or a signature. */
+export async function recoverDurable(pool: pg.Pool, now: Date): Promise<void> {
+  const control = await pool.query<{ mode: string }>("select mode from risk_control where id = 1");
+  const mode = asMode(control.rows[0]?.mode);
+  const expired = await pool.query<{ intent_id: string }>(
+    "select intent_id from risk_authorization where expires_at <= now()",
+  );
+  const expiredIds = new Set(expired.rows.map((row) => row.intent_id));
+  const checkpoints = await pool.query<{
+    intent_id: string;
+    stage: string;
+    outcome: string | null;
+    chain_event_id: string | null;
+  }>("select intent_id, stage, outcome, chain_event_id from execution_checkpoint");
+  for (const row of checkpoints.rows) {
+    if (!STAGES.has(row.stage as CheckpointStage)) continue;
+    const stage = row.stage as CheckpointStage;
+    const outcome = asOutcome(row.outcome);
+    const decision = recoverExecution({
+      stage,
+      mode,
+      outcome,
+      authorizationExpired: expiredIds.has(row.intent_id),
+      alreadySigned: row.chain_event_id !== null,
+      alreadySubmitted: stage === "submitted" || stage === "confirmed" || stage === "ambiguous",
+    });
+    await pool.query(
+      `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+       values ($1,'recovery','recovery',$2,$3,$4)
+       on conflict (run_id, step) do nothing`,
+      [
+        `recovery:${row.intent_id}`,
+        decision.releaseReservation ? "release" : "kept",
+        `release=${decision.releaseReservation};replace=${decision.submitReplacement};keepSignature=${decision.keepSignature};keepSubmission=${decision.keepSubmission};admit=${decision.admitNewEntry}`,
+        now,
+      ],
+    );
+  }
+}
+
+export async function runLogicalReplay(pool: pg.Pool, clockMs: number): Promise<ReplayDecision> {
+  const result = await pool.query<{
+    id: string;
+    observed_at: Date;
+    kind: string;
+    quoted: number | null;
+    simulated: number | null;
+    confirmed: number | null;
+  }>("select id, observed_at, kind, quoted, simulated, confirmed from replay_observation");
+  const facts: ReplayFact[] = [];
+  for (const row of result.rows) {
+    if (row.kind !== "admission" && row.kind !== "quote" && row.kind !== "outcome") continue;
+    facts.push({
+      id: row.id,
+      observedAt: row.observed_at.getTime(),
+      kind: row.kind,
+      quoted: row.quoted,
+      simulated: row.simulated,
+      confirmed: row.confirmed,
+    });
+  }
+  const observedAt = facts.find((fact) => fact.kind === "quote")?.observedAt ?? clockMs;
+  return decideAt({
+    facts,
+    clock: clockMs,
+    observedAt,
+    signedAt: clockMs,
+    confirmedAt: null,
+  });
 }
 
 export async function runReconcileOnce(pool: pg.Pool, now: Date): Promise<ServiceReport> {

@@ -90,7 +90,15 @@ export const PERMISSION_MAP = [
   {
     process: "executor",
     role: "fomo_exec",
-    reads: ["phasec_candidate", "workflow_step", "owner_position"],
+    reads: [
+      "phasec_candidate",
+      "workflow_step",
+      "owner_position",
+      "risk_control",
+      "risk_authorization",
+      "execution_checkpoint",
+      "replay_observation",
+    ],
     writes: [
       "workflow_step",
       "completion_decision",
@@ -98,6 +106,7 @@ export const PERMISSION_MAP = [
       "owner_position",
       "owner_service",
       "autobuy_intent",
+      "execution_checkpoint",
     ],
   },
   {
