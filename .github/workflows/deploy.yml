@@ -1,9 +1,10 @@
 name: Deploy
 
+# Held. A push to main does not start this workflow.
+# workflow_dispatch remains only so the file still parses. The job condition
+# is false, so a manual run does not read secrets or contact the server.
 on:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
 
 permissions:
   contents: none
@@ -14,6 +15,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: false
     runs-on: ubuntu-24.04
     steps:
       - name: Check deploy secrets

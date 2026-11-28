@@ -111,7 +111,7 @@ Compare the fingerprint with the DigitalOcean console (or with `ssh-keygen -lf` 
 
 ## 6. First deploy
 
-Merging to `main` starts `.github/workflows/deploy.yml`. If any secret above is missing, the job skips, prints the missing names, and does not open an SSH connection. After you add the secrets, re-run that workflow from the Actions tab.
+`.github/workflows/deploy.yml` is held. A push to `main` does not start it, and a manual run does not execute the job, read the deploy secrets, or open an SSH connection. Turning deployment back on needs a separate owner approval.
 
 When the secrets are present the job:
 
