@@ -1,8 +1,9 @@
 name: Deploy
 
-# No push trigger. GitHub uses the workflow file in the commit being pushed.
-# Merging this file does not start a deploy, and later pushes do not either.
-# A dispatch that is already migrating is not cancelled.
+# Held. A push to main does not start this workflow.
+# workflow_dispatch remains only so the file still parses. The job condition
+# is false, so a manual run does not read secrets or contact the server.
+# Merging this file must not drop that condition.
 on:
   workflow_dispatch:
     inputs:
@@ -24,6 +25,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: false
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout

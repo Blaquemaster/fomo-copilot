@@ -24,6 +24,7 @@ import {
   FROZEN_LIST_VERSION,
   decisionTimes,
   eventVisibleToDecision,
+  listUsable,
   stageAdmission,
 } from "../records/decisionFacts.js";
 import { sizedFromRoute } from "../records/readiness.js";
@@ -727,6 +728,15 @@ export async function recordParkedStrategies(pool: pg.Pool, now: Date): Promise<
       [runId, runId, state, detail, now],
     );
   }
+  if (listUsable(FROZEN_LIST_VERSION, "v4")) {
+    throw new Error("later list replaced the frozen cohort");
+  }
+  await pool.query(
+    `insert into completion_decision (id, mint, event_ids, list_version, readiness, recorded_at)
+     values ('cohort-ci','cohort-ci','',$1,'unavailable',$2)
+     on conflict (id) do update set list_version = excluded.list_version, readiness = excluded.readiness`,
+    [FROZEN_LIST_VERSION, now],
+  );
 }
 
 /** A missing holder count is watch, not a passing number. */
@@ -761,6 +771,19 @@ export async function recordUnknownScreen(pool: pg.Pool, now: Date): Promise<str
      values ('screen-ci','post_graduation','wallets_x_screen',$1,$2,$3)`,
     [screen.verdict, now, screen.warnings.join("; ")],
   );
+  await pool.query(
+    `insert into phasec_candidate
+       (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
+     values
+       ($1,'pause-opportunity','post_graduation','wallet','pass','during_pause',true,true,$1),
+       ($1,'pause-control','post_graduation','screen_no_wallet','pass','during_pause',true,true,$1)`,
+    [now],
+  );
+  const kept = await pool.query<{ n: string }>(
+    `select count(*)::text as n from phasec_candidate
+     where mint in ('pause-opportunity','pause-control') and during_pause and recorded_only`,
+  );
+  if (kept.rows[0]?.n !== "2") throw new Error("pause deleted a candidate");
   return screen.verdict;
 }
 

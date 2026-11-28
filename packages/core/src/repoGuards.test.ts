@@ -23,6 +23,7 @@ describe("repository guards", () => {
     expect(deploy).toContain("promote-tested-digest");
     expect(deploy).toContain('return "dry_run"');
     expect(deploy).not.toContain("\n  push:\n");
+    expect(deploy).toContain("\n    if: false\n");
     expect(deploy).not.toContain("--profile paper up");
     expect(deploy).not.toContain("up -d --build\n");
   });

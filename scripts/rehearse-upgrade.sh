@@ -67,7 +67,7 @@ compose exec -T postgres pg_dump -U fomo -d fomo_rehearse -Fc >"$dump"
 compose exec -T postgres pg_dumpall -U fomo --roles-only >"$roles"
 grep -q 'ROLE fomo' "$roles"
 psql_admin -c "create database fomo_restore"
-compose exec -T postgres pg_restore -U fomo -d fomo_restore --no-owner <"$dump"
+compose exec -T postgres pg_restore -U fomo -d fomo_restore --exit-on-error --no-owner <"$dump"
 restored=$(compose exec -T postgres psql -U fomo -d fomo_restore -At -c "select count(*) from schema_migrations where id = '031_run_identity'")
 test "$restored" = "1"
 rm -f "$applied" "$dump" "$roles"

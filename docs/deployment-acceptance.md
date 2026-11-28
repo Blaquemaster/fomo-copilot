@@ -14,14 +14,11 @@ After the merge, `scripts/check-merged-tree.sh --tree <reviewed-tree> --ref orig
 
 ## Release blocker
 
-Read on 28 November 2026 from `main` at `6555907ee2a0cdf45a6b5cc7dafe92790d833a6b`. That branch's Deploy workflow triggers on every push to `main`. The five newest runs were completed. None of those five were queued. This tree was not used to change `main`.
+The owner merged pull request #79 into `main` as squash `cdbf6e7`. That change leaves Deploy on `workflow_dispatch` and sets the deploy job to `if: false`, so a manual run does not read secrets or contact the server. No Deploy run started after that merge. This tree keeps the same `if: false`. A later integration must not replace it with a job that can read secrets or open a connection.
 
-The final single release must not land on `main` until one of these is true:
+REL-007 is not built here. It waits until this evidence report is accepted. Building it would not publish or deploy it.
 
-- The Deploy workflow on `main` listens only for `workflow_dispatch`.
-- The owner approves that merge as the deploy.
-
-This branch's Deploy workflow is already `workflow_dispatch` only. That does not change the file GitHub runs for a push to `main`.
+The production dump waits on owner approval. `scripts/rehearse-production-backup.sh` restores an approved custom-format dump into an isolated Postgres 16, uses `pg_restore --exit-on-error`, redacts credentials without removing rows, and refuses to run in CI. It was not run. A successful production-derived rehearsal gates deployment. It does not gate creating the release artifact later.
 
 ## What you can approve now
 
@@ -134,13 +131,17 @@ bash scripts/halt-on-schema-drift.sh --applied /tmp/production-schema-migrations
 
 If that prints `sequence stopped: schema drift`, do not migrate and do not dispatch.
 
-Then restore the production backup into an isolated Postgres 16 and apply migrations `023` through `031`:
+Then restore the owner-approved production dump into an isolated Postgres 16. Do not put the dump in CI artifacts, and do not remove historical rows to make the migration pass:
 
 ```bash
-bash scripts/restore-and-upgrade.sh --dump /var/backups/fomo-TIMESTAMP.dump --database fomo_cutover
+bash scripts/rehearse-production-backup.sh \
+  --approval owner-approved \
+  --dump /var/backups/fomo-TIMESTAMP.dump \
+  --env-file /var/backups/fomo-rehearsal.env \
+  --services
 ```
 
-A restore failure, a database that already has `031_run_identity`, or an upgrade failure prints `sequence stopped` and exits non-zero. Do not dispatch after that.
+`pg_restore --exit-on-error` stops on the first SQL error. The sanitizer redacts connection userinfo, bot tokens, and private keys, sets risk mode to `signing_halt`, and records each change. Row counts must match before and after. A restore failure or a changed row count prints `sequence stopped` and exits non-zero. Do not dispatch after that. This command waits on the dump approval and has not been run.
 
 7. Record the replacement with `scripts/replace-ingestor.sh` if you run the replacement by hand instead of the dispatch. The image must already be the verified pull. The script records checkpoint counts, the interruption time, and that wide recovery is disabled. An unrecovered gap stays recorded and blocks readiness. Do not delete checkpoint rows.
 

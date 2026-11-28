@@ -428,3 +428,28 @@ describe("migration inventory", () => {
     expect(report.pending).toHaveLength(13);
   });
 });
+
+describe("production backup rehearsal", () => {
+  const script = path.join(root, "scripts/rehearse-production-backup.sh");
+
+  it("stays prepared until the owner approves a dump and refuses CI", () => {
+    const sql = readFileSync(path.join(root, "scripts/sanitize-rehearsal.sql"), "utf8");
+    expect(sql).not.toMatch(/\b(delete|truncate)\b/i);
+    expect(readFileSync(script, "utf8")).toContain("--exit-on-error");
+    expect(() => execFileSync("bash", [script, "--check"], { encoding: "utf8" })).toThrow(
+      /dump waits on owner approval/,
+    );
+    expect(() =>
+      execFileSync("bash", [script, "--approval", "owner-approved", "--check"], {
+        encoding: "utf8",
+        env: { ...process.env, GITHUB_ACTIONS: "true" },
+      }),
+    ).toThrow(/production dump is not a CI artifact/);
+    expect(
+      execFileSync("bash", [script, "--approval", "owner-approved", "--check"], {
+        encoding: "utf8",
+        env: { ...process.env, GITHUB_ACTIONS: "", GITHUB_WORKSPACE: "" },
+      }),
+    ).toContain("prepared and not run");
+  });
+});

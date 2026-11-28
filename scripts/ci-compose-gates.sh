@@ -419,6 +419,12 @@ parked=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select string_agg
 test "$parked" = "scale_out_off_primary,outside_window,stops_false,take_profit_false"
 screen=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select kind || ':' || body from phasec_alert where mint = 'screen-ci'")
 test "$screen" = "watch:holders missing"
+paused=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from phasec_candidate where mint in ('pause-opportunity','pause-control') and during_pause and recorded_only")
+test "$paused" = "2"
+cohort=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select list_version from completion_decision where id = 'cohort-ci'")
+test "$cohort" = "v3"
+funding=$(compose exec -T postgres psql -U fomo -d fomo -At -c "update wallet_shared_funding set common_control = true" 2>&1 || true)
+echo "$funding" | grep -q "check"
 compose exec -T postgres psql -U fomo -d fomo -c "insert into owner_feed (name, gap, observed_at) values ('pump', true, now()) on conflict (name) do update set gap = true, observed_at = now()" >/dev/null
 compose exec -T postgres psql -U fomo -d fomo -c "insert into diagnostic_spend (scope, helius_credits, jupiter_quotes, public_rpc_calls, spent_usd_micros) values ('monitor-ci', 1000, 0, 0, 0) on conflict (scope) do update set helius_credits = 1000" >/dev/null
 unsold=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select status from creator_holding where creator = 'creator-a' and mint = 'mint-held'")
@@ -1256,7 +1262,11 @@ stage_rows=$(docker compose --project-name fomo-stage --env-file "$stage_env" -f
 test "$stage_rows" = "1"
 docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml down -v
 rm -f "$stage_env" /tmp/fomo-stage.sql
-echo "production backup rehearsal outstanding: no sanitized backup was provided"
+echo "production backup rehearsal not run: the dump waits on owner approval"
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  bash scripts/rehearse-production-backup.sh --approval owner-approved --check >/tmp/fomo-backup-ci.txt 2>&1 || true
+  grep -q "production dump is not a CI artifact" /tmp/fomo-backup-ci.txt
+fi
 
 echo "docker daemon restart brings an unless-stopped container back"
 marker_image=$(docker images -q fomo-ci-screener:latest | head -n 1)

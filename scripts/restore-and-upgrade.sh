@@ -49,7 +49,7 @@ echo "restore $dump into isolated database $database"
 compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres \
   -c "drop database if exists $database" \
   -c "create database $database"
-if ! compose exec -T postgres pg_restore -U fomo -d "$database" --no-owner <"$dump"; then
+if ! compose exec -T postgres pg_restore -U fomo -d "$database" --exit-on-error --no-owner <"$dump"; then
   echo "sequence stopped: restore failure" >&2
   exit 1
 fi
