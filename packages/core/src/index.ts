@@ -286,6 +286,7 @@ export {
   hashMessage,
   reviewDecodedMessage,
 } from "./execution/message.js";
+export { claimWork, recoverExecution } from "./execution/recovery.js";
 export { TEST_SIGNER_WALLET } from "./execution/testWallet.js";
 export { rpcLookupResolver, type LookupTableResolver } from "./execution/envelope.js";
 export { buildDryRunSwap, reviewSwapMessage, type SwapTerms } from "./execution/swapReview.js";
