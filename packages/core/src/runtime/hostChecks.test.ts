@@ -454,5 +454,26 @@ describe("production backup rehearsal", () => {
         env: { ...process.env, GITHUB_ACTIONS: "", GITHUB_WORKSPACE: "" },
       }),
     ).toContain("prepared and not run");
+    const scoped = path.join(root, "scripts/export-scoped.sh");
+    expect(() =>
+      execFileSync("bash", [scoped, "--check"], {
+        encoding: "utf8",
+        env: { ...process.env, GITHUB_ACTIONS: "", GITHUB_WORKSPACE: "" },
+      }),
+    ).toThrow(/dump waits on owner approval/);
+    expect(() =>
+      execFileSync(
+        "bash",
+        [path.join(root, "scripts/cleanup-export.sh"), "--verified", "--database", "fomo"],
+        {
+          encoding: "utf8",
+        },
+      ),
+    ).toThrow(/refuses database fomo/);
+    expect(() =>
+      execFileSync("bash", [path.join(root, "scripts/smoke-release-artifact.sh")], {
+        encoding: "utf8",
+      }),
+    ).toThrow(/archive, handoff, digest, run id, and artifact id are required/);
   });
 });

@@ -16,7 +16,7 @@ After the merge, `scripts/check-merged-tree.sh --tree <reviewed-tree> --ref orig
 
 The owner merged pull request #79 into `main` as squash `cdbf6e7`. That change leaves Deploy on `workflow_dispatch` and sets the deploy job to `if: false`, so a manual run does not read secrets or contact the server. No Deploy run started after that merge. This tree keeps the same `if: false`. A later integration must not replace it with a job that can read secrets or open a connection.
 
-REL-007 is not built here. It waits until this evidence report is accepted. Building it would not publish or deploy it.
+REL-007 is the retained archive from push run `46180921443` at `faa4057`. Its digest is `sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb`. It was not published or deployed. The scoped export is ready for Arvin to run from his computer. This branch did not connect to production.
 
 The production dump waits on owner approval. `scripts/rehearse-production-backup.sh` restores an approved custom-format dump into an isolated Postgres 16, uses `pg_restore --exit-on-error`, redacts credentials without removing rows, and refuses to run in CI. It was not run. A successful production-derived rehearsal gates deployment. It does not gate creating the release artifact later.
 
