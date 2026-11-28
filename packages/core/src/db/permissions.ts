@@ -1,7 +1,7 @@
 /**
  * Written permission map. These roles are not applied to production.
- * The signer has no database login. A process still using the application
- * role is outside this map until that connection changes.
+ * The signer has no database login. The default ingestor still uses the
+ * application role until docs/ingestor-role-rollout.md is run.
  */
 export const PERMISSION_MAP = [
   {
@@ -26,7 +26,7 @@ export const PERMISSION_MAP = [
   {
     process: "executor",
     role: "fomo_exec",
-    reads: ["raw_events", "workflow_step"],
+    reads: ["phasec_candidate", "workflow_step", "owner_position"],
     writes: [
       "workflow_step",
       "completion_decision",

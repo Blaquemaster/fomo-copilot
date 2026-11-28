@@ -77,13 +77,15 @@ export async function runExecutorOnce(
     });
   }
   const found = await pool.query<{ mint: string; signature: string; received_at: Date }>(
-    `select mint, signature, received_at from raw_events e
-     where mint is not null
+    `select mint, id::text as signature, pass_at as received_at
+     from phasec_candidate c
+     where verdict = 'pass'
+       and recorded_only = false
        and not exists (
          select 1 from workflow_step w
-         where w.run_id = 'exec:' || e.signature and w.step = 'execution'
+         where w.run_id = 'exec:candidate:' || c.id::text and w.step = 'execution'
        )
-     order by received_at asc
+     order by pass_at asc
      limit 1`,
   );
   const row = found.rows[0];
@@ -167,7 +169,7 @@ export async function runExecutorOnce(
     side: "buy",
   });
   const txMessageBase64 = Buffer.from(txMessage).toString("base64");
-  const runId = `exec:${row.signature}`;
+  const runId = `exec:candidate:${row.signature}`;
   const decisionAt = Date.now();
   const authorized =
     admission?.admitted && stage.open

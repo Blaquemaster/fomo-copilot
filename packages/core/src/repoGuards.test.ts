@@ -156,6 +156,9 @@ describe("repository guards", () => {
     expect(sql).toContain("create table if not exists coin_x_mention");
     expect(sql).toContain("create table if not exists ingest_feature_daily");
     expect(sql).toContain("raw_events_mint_kind_idx");
+    expect(sql).toContain("drop trigger if exists fomo_admission_notify on raw_events");
+    expect(sql).not.toContain("after insert on raw_events");
+    expect(sql).toContain("after insert on phasec_candidate");
     const workflow = readFileSync(path.join(root, ".github/workflows/deploy.yml"), "utf8");
     expect(workflow).toContain("wss://bsc-rpc.publicnode.com");
     expect(workflow).toContain("vars.HELIUS_MONTHLY_CREDITS");

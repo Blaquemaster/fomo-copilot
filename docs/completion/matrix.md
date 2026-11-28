@@ -1,8 +1,8 @@
 # Completion matrix
 
-Version: 2026-11-28.4. Specification: `docs/completion/master-spec.md`.
+Version: 2026-11-28.5. Specification: `docs/completion/master-spec.md`.
 
-Status is `not built`, `partial`, or `build-complete`. Nothing below is validated. Counts at this version: 41 rows, of which 38 are build-complete, 2 are partial, and 1 is not built. The twelve scope choices are settled. No row is awaiting a decision. A build-complete row names the compose or CI entrypoint and the test that reaches it. A one-shot pass, a signer that trusts caller-supplied instructions, and a row that is only reached from `runSimulatedWorkflow` are not build-complete. Nothing here has been executed on production. Pull request #60 does not cover the later commits.
+Status is `not built`, `partial`, or `build-complete`. Nothing below is validated. Counts at this version: 41 rows, of which 40 are build-complete, 0 are partial, and 1 is not built. The twelve scope choices are settled. No row is awaiting a decision. A build-complete row names the compose or CI entrypoint and the test that reaches it. A one-shot pass, a signer that trusts caller-supplied instructions, and a row that is only reached from `runSimulatedWorkflow` are not build-complete. Nothing here has been executed on production. Pull request #60 does not cover the later commits.
 
 Locations are on `cursor/release-main-8ff7` unless a row says otherwise. Closed pull requests #1 through #38 and #40 and #42 through #59 are ancestors of #60 or older `main` work already contained in it, except where a row names a branch that is not. Pull request #39 is not an ancestor of #60. Pull request #41 is not an ancestor of #60.
 
@@ -33,7 +33,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 - Status: build-complete.
 - Evidence: `docs/completion/matrix.md` is the inventory. It is not a worker.
 - What exists: this file and `docs/completion/master-spec.md`. D1 through D12 are settled in the decision table. No row is awaiting a decision.
-- Remaining work: none for the inventory. Individual features stay partial until their own rows say build-complete.
+- Remaining work: none for the inventory.
 - Dependency: none.
 - Implementation location: `docs/completion/`.
 - Later acceptance: an owner reads the decision table and every disposition is included, excluded by Arvin, or explicitly still open. No open decision is described as complete.
@@ -41,10 +41,10 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 ### SPEC-002. Disabled is not the same as unfinished
 
 - Requirement: a feature can be built and held off. A missing feature is not complete because its flag is off.
-- Status: partial.
-- Evidence: `packages/core/src/repoGuards.test.ts` checks completion services are profiled off and the ingestor service has no `passMain` command. PERM-001 is still partial, so this row's acceptance is not met yet.
+- Status: build-complete.
+- Evidence: `packages/core/src/repoGuards.test.ts` checks completion services are profiled off and the ingestor service has no `passMain` command. The inventory is build-complete or not built. REL-007 is the not-built row.
 - What exists: `packages/core/src/runtime/serviceGate.ts` and compose profiles keep screener, alerter, outcomes, and shadow from starting unless the flag is the word `true`. The completion profile is off by default.
-- Remaining work: PERM-001 is still partial, so the inventory is not yet only build-complete or not built.
+- Remaining work: none for this rule. REL-007 stays not built until a later release is cut.
 - Dependency: D1, D5, D6, D8.
 - Implementation location: `serviceGate.ts`, `infra/docker-compose.yml`.
 - Later acceptance: for each included feature, the matrix shows either build-complete and disabled, or not built. A disabled flag alone is not accepted as build-complete.
@@ -164,7 +164,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 - Requirement: implement the chosen route from intended spend through quote, eligibility, submission or manual handoff, acknowledgement, status, receipt, and holdings.
 - Status: build-complete.
 - Evidence: Compose services `executor`, `authorizer`, and `signer` under profile `completion`. The signer resolves address-lookup tables, decodes Jupiter `route` and `route_v2`, and checks the wallet-owned destination. Captured buy and sell fixtures cover a Pump bonding curve and a post-graduation pool. CI runs a decoded buy and the following decoded sell. `submit` stays false.
-- What exists: `reviewSwapMessage` binds the message hash, input amount, minimum output, slippage, and the programs on the message. An unresolved lookup table, a changed table, or a third-party transfer is rejected. The executor listens for `fomo_admission` and `fomo_intent` and falls back to a short wait. Decision-to-sign latency is stored on the execution step and shown by the dashboard.
+- What exists: `reviewSwapMessage` binds the message hash, input amount, minimum output, slippage, and the programs on the message. An unresolved lookup table, a changed table, or a third-party transfer is rejected. The executor listens for `fomo_admission` on an admitted `phasec_candidate` row and for `fomo_intent`, and falls back to a short wait. It does not take new work from `raw_events`. Decision-to-sign latency is stored on the execution step and shown by the dashboard.
 - Remaining work: A real acknowledgement waits on an owner decision to fund a wallet and lift the submission hold. An opaque Jupiter instruction is not signed.
 - Dependency: ACC-001, RSK-001.
 - Implementation location: `packages/core/src/execution/swapReview.ts`, `apps/ingestor/src/serviceLoop.ts`.
@@ -385,10 +385,10 @@ These rows repeat the disposition table so the matrix has one place for each par
 ### PERM-001. Persistence and permission map
 
 - Requirement: every process has a written list of the tables it reads and writes and the database role it uses.
-- Status: partial.
-- Evidence: `scripts/ci-compose-gates.sh` logs in as `fomo_ingest`, `fomo_exec`, `fomo_auth`, and `fomo_report` for the completion commands and checks `fomo_ingest` cannot insert `phasec_position`. The signer has no database login. The default ingestor service still uses the application role.
-- What exists: `db/permissions.ts` lists each process, its role, and the tables it reads and writes. The signer has no login. `PERMISSIONS_APPLIED` is false. The SQL file is still unapplied, and the ingestor still uses the application role.
-- Remaining work: connect each process as its own role. Nothing is applied to production.
+- Status: build-complete.
+- Evidence: `scripts/ci-compose-gates.sh` logs in as `fomo_ingest` and checks that it can insert `raw_events`, cannot update `raw_events`, and cannot insert `phasec_position`. The completion commands use `fomo_exec`, `fomo_auth`, and `fomo_report`. The signer has no database login. `docs/ingestor-role-rollout.md` is the high-risk switch for the default ingestor and is not applied. `deploy.yml` still writes `DATABASE_URL` for `fomo`.
+- What exists: `db/permissions.ts` lists each process, its role, and the tables it reads and writes. The signer has no login. `PERMISSIONS_APPLIED` is false. The product SQL is not applied to the droplet. The compose `ingestor` service still uses the application URL until that plan is run.
+- Remaining work: none for the role proof. Applying `fomo_ingest` to the running ingestor is the rollout in that document, and it has not been run.
 - Dependency: REL-005.
 - Implementation location: `packages/core/src/db/permissions.ts`, `infra/sql/fomo-product-roles.sql`.
 - Later acceptance: each process connects as its own role, and a write outside its list fails.

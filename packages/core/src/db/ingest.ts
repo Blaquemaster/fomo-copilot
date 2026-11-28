@@ -907,17 +907,20 @@ create table if not exists workflow_step (
   recorded_at timestamptz not null,
   primary key (run_id, step)
 );
+drop trigger if exists fomo_admission_notify on raw_events;
 create or replace function fomo_notify_admission() returns trigger
 language plpgsql as $$
 begin
-  perform pg_notify('fomo_admission', new.signature);
+  perform pg_notify('fomo_admission', new.mint);
   return new;
 end;
 $$;
-drop trigger if exists fomo_admission_notify on raw_events;
+drop trigger if exists fomo_admission_notify on phasec_candidate;
 create trigger fomo_admission_notify
-after insert on raw_events
-for each row execute function fomo_notify_admission();
+after insert on phasec_candidate
+for each row
+when (new.verdict = 'pass' and new.recorded_only = false)
+execute function fomo_notify_admission();
 create or replace function fomo_notify_intent() returns trigger
 language plpgsql as $$
 begin

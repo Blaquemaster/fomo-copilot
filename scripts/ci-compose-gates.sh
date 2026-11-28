@@ -276,6 +276,13 @@ try {
   denied = /permission denied/i.test(String(error));
 }
 if (!denied) throw new Error("fomo_ingest wrote a position");
+let updateDenied = false;
+try {
+  await pool.query("update raw_events set event_kind = 'changed' where signature = 'ci-role-ingest'");
+} catch (error) {
+  updateDenied = /permission denied/i.test(String(error));
+}
+if (!updateDenied) throw new Error("fomo_ingest updated a raw event");
 await pool.end();
 JS
 )"
@@ -301,6 +308,7 @@ wait_log() {
   echo "timed out waiting for $pattern from $name" >&2
   return 1
 }
+compose exec -T postgres psql -U fomo -d fomo -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), '9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK', 'post_graduation', 'wallet', 'pass', 'admitted', false, false, now())"
 compose --profile paper run -d --name fomo-ci-executor --no-deps --entrypoint node \
   -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
   -e SIGNER_URL=http://127.0.0.1:8790 \
@@ -325,10 +333,10 @@ wait_log fomo-ci-signer "signer listening"
 wait_log fomo-ci-authorizer "authorizer listening"
 wait_log fomo-ci-executor "submission_boundary_held"
 docker logs fomo-ci-executor 2>&1 | grep -q '"submit":false'
-intents=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:ci-role-ingest:%'")
+intents=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:candidate:%'")
 test "$intents" = "1"
 sleep 2
-intents_again=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:ci-role-ingest:%'")
+intents_again=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:candidate:%'")
 test "$intents_again" = "1"
 for _ in $(seq 1 20); do
   sells=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'sell' and mint = '9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK'")
