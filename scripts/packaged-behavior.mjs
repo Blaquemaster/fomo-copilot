@@ -122,10 +122,14 @@ const view = dashboardView({
   positions: [],
   spend: null,
 });
-if (view.body.freshness !== "stale" || JSON.stringify(view.body.feeds).includes('"gap":true') !== true) {
+if (
+  view.body.freshness !== "stale" ||
+  JSON.stringify(view.body.feeds).includes('"gap":true') !== true
+) {
   fail("monitoring did not report the stale feed gap");
 }
-if (view.body.services[0]?.mode !== "stopped") fail("monitoring did not report the stopped service");
+if (view.body.services[0]?.mode !== "stopped")
+  fail("monitoring did not report the stopped service");
 const crash = formatCrashAlert({
   app: "screener",
   kind: "crash_test",

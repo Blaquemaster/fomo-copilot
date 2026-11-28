@@ -19,7 +19,9 @@ for (const match of source.slice(start).matchAll(/\["(0\d{2}_[a-z0-9_]+)"\]/g)) 
   ids.push(id);
 }
 if (ids.length === 0 || ids.at(-1) !== "035_market_evidence") {
-  process.stderr.write("sequence stopped: migration registry does not end at 035_market_evidence\n");
+  process.stderr.write(
+    "sequence stopped: migration registry does not end at 035_market_evidence\n",
+  );
   process.exit(1);
 }
 const required = [
@@ -31,7 +33,9 @@ const required = [
 ];
 const tail = ids.slice(ids.indexOf("031_run_identity"));
 if (tail.join(",") !== required.join(",")) {
-  process.stderr.write("sequence stopped: migrations 031 through 035 are missing or out of order\n");
+  process.stderr.write(
+    "sequence stopped: migrations 031 through 035 are missing or out of order\n",
+  );
   process.exit(1);
 }
 if (process.argv.includes("--last")) process.stdout.write(`${ids.at(-1)}\n`);

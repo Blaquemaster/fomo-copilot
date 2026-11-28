@@ -7,16 +7,11 @@
       "image": "fomo-rel007:retained",
       "registryDigest": "sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb",
       "ociArchiveSha256": "35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f",
-      "entrypoint": [
-        "docker-entrypoint.sh"
-      ],
+      "entrypoint": ["docker-entrypoint.sh"],
       "rebuilt": false,
       "mountedCheckout": false,
       "service": "ingestor",
-      "command": [
-        "node",
-        "apps/ingestor/dist/main.js"
-      ],
+      "command": ["node", "apps/ingestor/dist/main.js"],
       "role": "fomo_ingest",
       "secrets": "database and Helius; no signer seed",
       "result": "configuration error without those secrets"
@@ -25,16 +20,11 @@
       "image": "fomo-rel007:retained",
       "registryDigest": "sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb",
       "ociArchiveSha256": "35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f",
-      "entrypoint": [
-        "docker-entrypoint.sh"
-      ],
+      "entrypoint": ["docker-entrypoint.sh"],
       "rebuilt": false,
       "mountedCheckout": false,
       "service": "migrate",
-      "command": [
-        "node",
-        "apps/ingestor/dist/migrate.js"
-      ],
+      "command": ["node", "apps/ingestor/dist/migrate.js"],
       "role": "database owner",
       "secrets": "database owner password",
       "result": "35 migrations ending at 035_market_evidence"
@@ -43,17 +33,11 @@
       "image": "fomo-rel007:retained",
       "registryDigest": "sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb",
       "ociArchiveSha256": "35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f",
-      "entrypoint": [
-        "docker-entrypoint.sh"
-      ],
+      "entrypoint": ["docker-entrypoint.sh"],
       "rebuilt": false,
       "mountedCheckout": false,
       "service": "executor",
-      "command": [
-        "node",
-        "apps/ingestor/dist/serviceLoop.js",
-        "executor"
-      ],
+      "command": ["node", "apps/ingestor/dist/serviceLoop.js", "executor"],
       "role": "fomo_exec",
       "secrets": "SIGNER_URL and AUTHORIZER_URL; no signer seed",
       "result": "refused without signer and authorizer urls"
@@ -62,16 +46,11 @@
       "image": "fomo-rel007:retained",
       "registryDigest": "sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb",
       "ociArchiveSha256": "35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f",
-      "entrypoint": [
-        "docker-entrypoint.sh"
-      ],
+      "entrypoint": ["docker-entrypoint.sh"],
       "rebuilt": false,
       "mountedCheckout": false,
       "service": "authorizer",
-      "command": [
-        "node",
-        "apps/ingestor/dist/authorizer.js"
-      ],
+      "command": ["node", "apps/ingestor/dist/authorizer.js"],
       "role": "fomo_auth",
       "secrets": "AUTHORIZER_TOKEN and database",
       "result": "refused without its token"
@@ -80,16 +59,11 @@
       "image": "fomo-rel007:retained",
       "registryDigest": "sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb",
       "ociArchiveSha256": "35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f",
-      "entrypoint": [
-        "docker-entrypoint.sh"
-      ],
+      "entrypoint": ["docker-entrypoint.sh"],
       "rebuilt": false,
       "mountedCheckout": false,
       "service": "signer",
-      "command": [
-        "node",
-        "apps/ingestor/dist/signer.js"
-      ],
+      "command": ["node", "apps/ingestor/dist/signer.js"],
       "role": "no database login",
       "secrets": "SIGNER_MODE=test and SIGNER_TOKEN",
       "result": "refused unless SIGNER_MODE is test"
@@ -98,17 +72,11 @@
       "image": "fomo-rel007:retained",
       "registryDigest": "sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb",
       "ociArchiveSha256": "35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f",
-      "entrypoint": [
-        "docker-entrypoint.sh"
-      ],
+      "entrypoint": ["docker-entrypoint.sh"],
       "rebuilt": false,
       "mountedCheckout": false,
       "service": "reconcile",
-      "command": [
-        "node",
-        "apps/ingestor/dist/serviceLoop.js",
-        "reconcile"
-      ],
+      "command": ["node", "apps/ingestor/dist/serviceLoop.js", "reconcile"],
       "role": "fomo_exec",
       "secrets": "database",
       "result": "unknown kind is refused; reconcile is a known kind"
@@ -117,17 +85,11 @@
       "image": "fomo-rel007:retained",
       "registryDigest": "sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb",
       "ociArchiveSha256": "35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f",
-      "entrypoint": [
-        "docker-entrypoint.sh"
-      ],
+      "entrypoint": ["docker-entrypoint.sh"],
       "rebuilt": false,
       "mountedCheckout": false,
       "service": "history",
-      "command": [
-        "node",
-        "apps/ingestor/dist/serviceLoop.js",
-        "history"
-      ],
+      "command": ["node", "apps/ingestor/dist/serviceLoop.js", "history"],
       "role": "fomo_ingest",
       "secrets": "database",
       "result": "packaged serviceLoop.js is present"
@@ -136,17 +98,11 @@
       "image": "fomo-rel007:retained",
       "registryDigest": "sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb",
       "ociArchiveSha256": "35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f",
-      "entrypoint": [
-        "docker-entrypoint.sh"
-      ],
+      "entrypoint": ["docker-entrypoint.sh"],
       "rebuilt": false,
       "mountedCheckout": false,
       "service": "social",
-      "command": [
-        "node",
-        "apps/ingestor/dist/serviceLoop.js",
-        "social"
-      ],
+      "command": ["node", "apps/ingestor/dist/serviceLoop.js", "social"],
       "role": "fomo_ingest",
       "secrets": "database; X cap stays 0",
       "result": "packaged serviceLoop.js is present"
@@ -155,17 +111,11 @@
       "image": "fomo-rel007:retained",
       "registryDigest": "sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb",
       "ociArchiveSha256": "35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f",
-      "entrypoint": [
-        "docker-entrypoint.sh"
-      ],
+      "entrypoint": ["docker-entrypoint.sh"],
       "rebuilt": false,
       "mountedCheckout": false,
       "service": "creator",
-      "command": [
-        "node",
-        "apps/ingestor/dist/serviceLoop.js",
-        "creator"
-      ],
+      "command": ["node", "apps/ingestor/dist/serviceLoop.js", "creator"],
       "role": "fomo_ingest",
       "secrets": "database",
       "result": "packaged serviceLoop.js is present"
@@ -174,17 +124,11 @@
       "image": "fomo-rel007:retained",
       "registryDigest": "sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb",
       "ociArchiveSha256": "35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f",
-      "entrypoint": [
-        "docker-entrypoint.sh"
-      ],
+      "entrypoint": ["docker-entrypoint.sh"],
       "rebuilt": false,
       "mountedCheckout": false,
       "service": "wallet",
-      "command": [
-        "node",
-        "apps/ingestor/dist/serviceLoop.js",
-        "wallet"
-      ],
+      "command": ["node", "apps/ingestor/dist/serviceLoop.js", "wallet"],
       "role": "fomo_ingest",
       "secrets": "database",
       "result": "packaged wallet measures, scale-out, stop, and second wave"
@@ -193,17 +137,11 @@
       "image": "fomo-rel007:retained",
       "registryDigest": "sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb",
       "ociArchiveSha256": "35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f",
-      "entrypoint": [
-        "docker-entrypoint.sh"
-      ],
+      "entrypoint": ["docker-entrypoint.sh"],
       "rebuilt": false,
       "mountedCheckout": false,
       "service": "evaluate",
-      "command": [
-        "node",
-        "apps/ingestor/dist/serviceLoop.js",
-        "evaluate"
-      ],
+      "command": ["node", "apps/ingestor/dist/serviceLoop.js", "evaluate"],
       "role": "fomo_report",
       "secrets": "database read",
       "result": "packaged serviceLoop.js is present"
@@ -212,16 +150,11 @@
       "image": "fomo-rel007:retained",
       "registryDigest": "sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb",
       "ociArchiveSha256": "35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f",
-      "entrypoint": [
-        "docker-entrypoint.sh"
-      ],
+      "entrypoint": ["docker-entrypoint.sh"],
       "rebuilt": false,
       "mountedCheckout": false,
       "service": "dashboard",
-      "command": [
-        "node",
-        "apps/dashboard/dist/main.js"
-      ],
+      "command": ["node", "apps/dashboard/dist/main.js"],
       "role": "fomo_report",
       "secrets": "DASHBOARD_TOKEN; no trading control",
       "result": "stayed stopped without DASHBOARD_ENABLED and reported a stale feed gap"
@@ -230,16 +163,11 @@
       "image": "fomo-rel007:retained",
       "registryDigest": "sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb",
       "ociArchiveSha256": "35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f",
-      "entrypoint": [
-        "docker-entrypoint.sh"
-      ],
+      "entrypoint": ["docker-entrypoint.sh"],
       "rebuilt": false,
       "mountedCheckout": false,
       "service": "screener",
-      "command": [
-        "node",
-        "apps/screener/dist/main.js"
-      ],
+      "command": ["node", "apps/screener/dist/main.js"],
       "role": "fomo_screen",
       "secrets": "no paper flag",
       "result": "stayed stopped; crash_test formed a crash report and did not send it"
@@ -248,16 +176,11 @@
       "image": "fomo-rel007:retained",
       "registryDigest": "sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb",
       "ociArchiveSha256": "35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f",
-      "entrypoint": [
-        "docker-entrypoint.sh"
-      ],
+      "entrypoint": ["docker-entrypoint.sh"],
       "rebuilt": false,
       "mountedCheckout": false,
       "service": "alerter",
-      "command": [
-        "node",
-        "apps/alerter/dist/main.js"
-      ],
+      "command": ["node", "apps/alerter/dist/main.js"],
       "role": "no alert delivery",
       "secrets": "no bot token",
       "result": "stayed stopped"
@@ -266,16 +189,11 @@
       "image": "fomo-rel007:retained",
       "registryDigest": "sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb",
       "ociArchiveSha256": "35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f",
-      "entrypoint": [
-        "docker-entrypoint.sh"
-      ],
+      "entrypoint": ["docker-entrypoint.sh"],
       "rebuilt": false,
       "mountedCheckout": false,
       "service": "outcomes",
-      "command": [
-        "node",
-        "apps/screener/dist/outcomeWorker.js"
-      ],
+      "command": ["node", "apps/screener/dist/outcomeWorker.js"],
       "role": "fomo_screen",
       "secrets": "OUTCOMES_ENABLED unset",
       "result": "packaged worker file is present"
@@ -284,16 +202,11 @@
       "image": "fomo-rel007:retained",
       "registryDigest": "sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb",
       "ociArchiveSha256": "35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f",
-      "entrypoint": [
-        "docker-entrypoint.sh"
-      ],
+      "entrypoint": ["docker-entrypoint.sh"],
       "rebuilt": false,
       "mountedCheckout": false,
       "service": "shadow",
-      "command": [
-        "node",
-        "apps/screener/dist/shadowWorker.js"
-      ],
+      "command": ["node", "apps/screener/dist/shadowWorker.js"],
       "role": "fomo_shadow",
       "secrets": "SHADOW_ENABLED unset",
       "result": "packaged worker file is present"
@@ -302,16 +215,11 @@
       "image": "fomo-rel007:retained",
       "registryDigest": "sha256:ce2ca7c866004b83cae63f957eb61d9ba0f87129ce0845b107df4df4aeccedeb",
       "ociArchiveSha256": "35b8cdd4b25868a83be54542e1adc3befb91a75467cf92a7e6a5c65ab5dfe56f",
-      "entrypoint": [
-        "docker-entrypoint.sh"
-      ],
+      "entrypoint": ["docker-entrypoint.sh"],
       "rebuilt": false,
       "mountedCheckout": false,
       "service": "audit",
-      "command": [
-        "node",
-        "apps/ingestor/dist/audit.js"
-      ],
+      "command": ["node", "apps/ingestor/dist/audit.js"],
       "role": "fomo_ingest",
       "secrets": "database",
       "result": "packaged audit file is present"
