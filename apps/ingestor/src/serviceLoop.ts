@@ -63,9 +63,14 @@ if (listener) {
     pendingWake = true;
     notify?.();
   });
-  listener.on("error", () => {
+  let listenerReleased = false;
+  listener.on("error", (error: Error) => {
     pendingWake = true;
     notify?.();
+    if (!listenerReleased) {
+      listenerReleased = true;
+      listener.release(error);
+    }
   });
 }
 try {

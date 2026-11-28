@@ -165,6 +165,22 @@ export async function runExecutorOnce(
       latencyMs: null,
     };
   }
+  const markRefused = async (state: string): Promise<ServiceReport> => {
+    await pool.query(
+      `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+       values ($1,'execution',$2,'refused',$3,$4)
+       on conflict (run_id, step) do nothing`,
+      [runId, row.mint, state, input.now],
+    );
+    return {
+      service: "executor",
+      state,
+      mint: row.mint,
+      policyVersion: null,
+      submit: false,
+      latencyMs: null,
+    };
+  };
   const route = "available" as const;
   const size = sizedFromRoute({ route, amount: 5 });
   const policy = applyEntryPolicy({
@@ -195,16 +211,7 @@ export async function runExecutorOnce(
   } catch {
     feePayer = new Uint8Array();
   }
-  if (feePayer.length !== 32) {
-    return {
-      service: "executor",
-      state: "wallet_invalid",
-      mint: row.mint,
-      policyVersion: null,
-      submit: false,
-      latencyMs: null,
-    };
-  }
+  if (feePayer.length !== 32) return markRefused("wallet_invalid");
   let outputMint: Uint8Array;
   try {
     outputMint = decodeBase58(row.mint);
@@ -214,14 +221,7 @@ export async function runExecutorOnce(
   const wsol = decodeBase58(WSOL_MINT);
   const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
   if (outputMint.length !== 32 || wsol.length !== 32 || tokenProgram.length !== 32) {
-    return {
-      service: "executor",
-      state: "mint_invalid",
-      mint: row.mint,
-      policyVersion: null,
-      submit: false,
-      latencyMs: null,
-    };
+    return markRefused("mint_invalid");
   }
   const txMessage = buildDryRunSwap({
     wallet: feePayer,
