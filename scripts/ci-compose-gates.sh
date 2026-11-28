@@ -496,7 +496,7 @@ for mode in entries_paused exits_only signing_halt; do
   test "$buys_mode" = "$buys_before"
 done
 compose exec -T postgres psql -U fomo -d fomo -c "insert into risk_authorization (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at, created_at) values ('expired-intent', 'lost-intent', 'expired-hash', '99Fj2XCzfnUfeVwUJsirvcuNpiMw7HKe54nu4zsPye9j', '', 1, 1, now() - interval '1 minute', now())"
-docker exec fomo-ci-executor node --input-type=module -e 'const response = await fetch("http://127.0.0.1:8791/consume", { method: "POST", headers: { authorization: "Bearer ci-authorizer-token", "content-type": "application/json" }, body: JSON.stringify({ intentId: "expired-intent", txHash: "expired-hash" }) }); const body = await response.text(); if (body !== "null") throw new Error(body);'
+docker exec fomo-ci-executor node --input-type=module -e 'const response = await fetch("http://127.0.0.1:8791/consume", { method: "POST", headers: { authorization: "Bearer ci-authorizer-token", "content-type": "application/json" }, body: JSON.stringify({ intentId: "expired-intent", txHash: "expired-hash" }) }); const body = await response.json(); if (body.ok !== false || body.reason !== "authorization_not_usable") throw new Error(JSON.stringify(body));'
 expired_kept=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from risk_authorization where intent_id = 'expired-intent' and consumed_at is null")
 test "$expired_kept" = "1"
 docker update --restart unless-stopped fomo-ci-executor
