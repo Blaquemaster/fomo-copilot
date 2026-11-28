@@ -49,6 +49,7 @@ describe("repository guards", () => {
     expect(ingestor).not.toContain("profiles:");
     for (const name of [
       "executor",
+      "authorizer",
       "signer",
       "reconcile",
       "history",
@@ -60,9 +61,14 @@ describe("repository guards", () => {
     ]) {
       const block =
         compose.split(new RegExp(`^ {2}${name}:`, "m"))[1]?.split(/^ {2}[a-z]/m)[0] ?? "";
-      expect(block).toContain('profiles: ["completion"]');
-      expect(block).toContain('restart: "no"');
+      expect(block, name).toContain('profiles: ["completion"]');
+      expect(block, name).not.toContain('restart: "always"');
+      expect(block, name).not.toContain("0.0.0.0");
     }
+    expect(compose).toContain('command: ["node", "apps/ingestor/dist/serviceLoop.js", "executor"]');
+    expect(compose).toContain('command: ["node", "apps/dashboard/dist/main.js"]');
+    expect(compose).toContain('network_mode: "service:executor"');
+    expect(compose).not.toContain("passMain.js");
     expect(rootCompose).not.toMatch(/^\s*ports\s*:/m);
   });
 

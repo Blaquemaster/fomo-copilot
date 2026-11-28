@@ -1,0 +1,22 @@
+import { createPool, createPostgresAuthorizationStore, startAuthorizer } from "@fomo/core";
+
+const token = process.env["AUTHORIZER_TOKEN"] ?? "";
+const databaseUrl = process.env["DATABASE_URL"];
+if (!token || !databaseUrl) {
+  process.stderr.write("authorizer refused: AUTHORIZER_TOKEN and DATABASE_URL are required\n");
+  process.exit(1);
+}
+
+const pool = createPool(databaseUrl);
+const server = await startAuthorizer({
+  port: 8791,
+  token,
+  store: createPostgresAuthorizationStore(pool),
+});
+process.stdout.write(`authorizer listening ${server.url}\n`);
+await new Promise<void>((resolve) => {
+  process.once("SIGINT", () => resolve());
+  process.once("SIGTERM", () => resolve());
+});
+await server.close();
+await pool.end();

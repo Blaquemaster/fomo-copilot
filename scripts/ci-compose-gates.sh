@@ -220,13 +220,15 @@ compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d fomo <<'SQL'
 drop role if exists fomo_ingest;
 drop role if exists fomo_screen;
 drop role if exists fomo_exec;
+drop role if exists fomo_auth;
 drop role if exists fomo_report;
 create role fomo_ingest login nosuperuser nocreatedb nocreaterole noinherit password 'password1';
 create role fomo_screen login nosuperuser nocreatedb nocreaterole noinherit password 'password1';
 create role fomo_exec login nosuperuser nocreatedb nocreaterole noinherit password 'password1';
+create role fomo_auth login nosuperuser nocreatedb nocreaterole noinherit password 'password1';
 create role fomo_report login nosuperuser nocreatedb nocreaterole noinherit password 'password1';
-grant connect on database fomo to fomo_ingest, fomo_screen, fomo_exec, fomo_report;
-grant usage on schema public to fomo_ingest, fomo_screen, fomo_exec, fomo_report;
+grant connect on database fomo to fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
+grant usage on schema public to fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
 grant select, insert on table raw_events to fomo_ingest;
 grant usage, select on sequence raw_events_id_seq to fomo_ingest;
 revoke update, delete, truncate on table raw_events from fomo_ingest;
@@ -234,15 +236,21 @@ grant select on table raw_events to fomo_screen, fomo_report;
 grant select, insert on table autobuy_intent to fomo_exec;
 grant usage, select on sequence autobuy_intent_id_seq, cash_entry_id_seq to fomo_exec;
 grant select on table raw_events, phasec_candidate, phasec_position, pump_trade to fomo_exec, fomo_ingest;
-grant select on table owner_position to fomo_ingest;
+grant select on table owner_position, pump_coin, wallet_shared_funding to fomo_ingest;
 grant select, insert, update on table
   workflow_step, completion_decision, cash_entry, owner_position, owner_service
   to fomo_exec;
 grant select, insert, update on table
   minute_aggregate, social_observation, wallet_measure, wallet_evidence_report,
-  wallet_shared_funding, creator_event, raw_market_evidence
+  wallet_shared_funding, creator_event, raw_market_evidence, owner_service,
+  creator_launch, creator_holding, creator_sale, creator_relationship
   to fomo_ingest;
 grant usage, select on sequence creator_event_id_seq, raw_market_evidence_id_seq to fomo_ingest;
+grant select on table risk_control to fomo_auth;
+grant select, insert on table risk_reservation to fomo_auth;
+grant select, insert, update on table risk_authorization to fomo_auth;
+revoke delete, truncate on table risk_reservation, risk_authorization from fomo_auth;
+revoke insert, update, delete, truncate on table risk_authorization, risk_reservation, risk_control from fomo_exec, fomo_ingest, fomo_report;
 grant select on table
   workflow_step, completion_decision, cash_entry, owner_position, owner_service, owner_feed,
   minute_aggregate, social_observation, wallet_measure, wallet_evidence_report, raw_events
@@ -274,40 +282,131 @@ JS
 
 echo "completion profile stays off the default project"
 compose config --services | grep -qx ingestor
-if compose config --services | grep -Eq '^(executor|signer|history|social|dashboard)$'; then
+if compose config --services | grep -Eq '^(executor|authorizer|signer|history|social|dashboard)$'; then
   echo "completion service started without its profile" >&2
   exit 1
 fi
-compose --profile paper run -d --name fomo-ci-signer --no-deps --entrypoint node \
-  -e SIGNER_MODE=test \
-  screener apps/ingestor/dist/signer.js
-sleep 2
-run_role() {
-  local role="$1"
-  local kind="$2"
-  compose --profile paper run --rm --no-deps --entrypoint node \
-    -e DATABASE_URL="postgres://${role}:password1@postgres:5432/fomo" \
-    -e SIGNER_URL=http://fomo-ci-signer:8790 \
-    -e AUTOBUY_MODE=dry_run \
-    screener apps/ingestor/dist/passMain.js "$kind"
+image=$(compose images -q screener)
+test -n "$image"
+wait_log() {
+  local name="$1"
+  local pattern="$2"
+  for _ in $(seq 1 40); do
+    if docker logs "$name" 2>&1 | grep -q "$pattern"; then
+      return 0
+    fi
+    sleep 1
+  done
+  docker logs "$name" >&2 || true
+  echo "timed out waiting for $pattern from $name" >&2
+  return 1
 }
-exec_log=$(run_role fomo_exec executor)
-echo "$exec_log" | grep -q '"submit":false'
-echo "$exec_log" | grep -q 'submission_boundary_held'
-run_role fomo_exec executor >/tmp/fomo-exec-again.txt
+compose --profile paper run -d --name fomo-ci-executor --no-deps --entrypoint node \
+  -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
+  -e SIGNER_URL=http://127.0.0.1:8790 \
+  -e AUTHORIZER_URL=http://127.0.0.1:8791 \
+  -e SIGNER_TOKEN=ci-signer-token \
+  -e AUTHORIZER_TOKEN=ci-authorizer-token \
+  -e SIGNER_PUBLIC_KEY=99Fj2XCzfnUfeVwUJsirvcuNpiMw7HKe54nu4zsPye9j \
+  -e AUTOBUY_MODE=dry_run \
+  screener apps/ingestor/dist/serviceLoop.js executor
+docker run -d --name fomo-ci-authorizer --network container:fomo-ci-executor --entrypoint node \
+  -e DATABASE_URL=postgres://fomo_auth:password1@postgres:5432/fomo \
+  -e AUTHORIZER_TOKEN=ci-authorizer-token \
+  "$image" apps/ingestor/dist/authorizer.js
+docker run -d --name fomo-ci-signer --network container:fomo-ci-executor --entrypoint node \
+  -e SIGNER_MODE=test \
+  -e SIGNER_TOKEN=ci-signer-token \
+  -e AUTHORIZER_URL=http://127.0.0.1:8791 \
+  -e AUTHORIZER_TOKEN=ci-authorizer-token \
+  -e AUTOBUY_MODE=dry_run \
+  "$image" apps/ingestor/dist/signer.js
+wait_log fomo-ci-signer "signer listening"
+wait_log fomo-ci-authorizer "authorizer listening"
+wait_log fomo-ci-executor "submission_boundary_held"
+docker logs fomo-ci-executor 2>&1 | grep -q '"submit":false'
 intents=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:ci-role-ingest:%'")
 test "$intents" = "1"
-recon_log=$(run_role fomo_exec reconcile)
-echo "$recon_log" | grep -q '"state":"held"'
-run_role fomo_ingest history >/tmp/fomo-history.txt
-run_role fomo_ingest social >/tmp/fomo-social.txt
-run_role fomo_ingest creator >/tmp/fomo-creator.txt
-run_role fomo_ingest wallet >/tmp/fomo-wallet.txt
-eval_log=$(run_role fomo_report evaluate)
-echo "$eval_log" | grep -q '"notAnEdge":true'
-dash_log=$(run_role fomo_report dashboard)
-echo "$dash_log" | grep -q '"tradingControl":"absent"'
-docker rm -f fomo-ci-signer >/dev/null
+sleep 2
+intents_again=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:ci-role-ingest:%'")
+test "$intents_again" = "1"
+used=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from risk_authorization where consumed_at is not null")
+test "$used" = "1"
+compose --profile paper run -d --name fomo-ci-reconcile --no-deps --entrypoint node \
+  -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
+  -e AUTOBUY_MODE=dry_run \
+  screener apps/ingestor/dist/serviceLoop.js reconcile
+compose exec -T postgres psql -U fomo -d fomo <<'SQL'
+insert into pump_coin (mint, bonding_curve, creator, created_slot, created_at, signature)
+values ('mint-held', 'curve-held', 'creator-a', 1, now(), 'sig-held'),
+       ('mint-sold', 'curve-sold', 'creator-a', 1, now(), 'sig-sold')
+on conflict (mint) do nothing;
+insert into pump_trade (signature, event_index, slot, mint, side, trader, is_creator, reason)
+values ('sig-sell', 0, 2, 'mint-sold', 'sell', 'creator-a', true, 'creator')
+on conflict (signature, event_index) do nothing;
+insert into wallet_shared_funding (funder, wallet, common_control)
+values ('funder-1', 'creator-a', false)
+on conflict (funder, wallet) do nothing;
+SQL
+compose --profile paper run -d --name fomo-ci-history --no-deps --entrypoint node \
+  -e DATABASE_URL=postgres://fomo_ingest:password1@postgres:5432/fomo \
+  screener apps/ingestor/dist/serviceLoop.js history
+compose --profile paper run -d --name fomo-ci-social --no-deps --entrypoint node \
+  -e DATABASE_URL=postgres://fomo_ingest:password1@postgres:5432/fomo \
+  screener apps/ingestor/dist/serviceLoop.js social
+compose --profile paper run -d --name fomo-ci-creator --no-deps --entrypoint node \
+  -e DATABASE_URL=postgres://fomo_ingest:password1@postgres:5432/fomo \
+  screener apps/ingestor/dist/serviceLoop.js creator
+compose --profile paper run -d --name fomo-ci-wallet --no-deps --entrypoint node \
+  -e DATABASE_URL=postgres://fomo_ingest:password1@postgres:5432/fomo \
+  screener apps/ingestor/dist/serviceLoop.js wallet
+compose --profile paper run -d --name fomo-ci-evaluate --no-deps --entrypoint node \
+  -e DATABASE_URL=postgres://fomo_report:password1@postgres:5432/fomo \
+  screener apps/ingestor/dist/serviceLoop.js evaluate
+wait_log fomo-ci-reconcile '"state":"held"'
+wait_log fomo-ci-history '"service":"history"'
+wait_log fomo-ci-social '"service":"social"'
+wait_log fomo-ci-creator 'relationships:1'
+wait_log fomo-ci-wallet '"service":"wallet"'
+wait_log fomo-ci-evaluate '"notAnEdge":true'
+unsold=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select status from creator_holding where creator = 'creator-a' and mint = 'mint-held'")
+sold=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select status from creator_holding where creator = 'creator-a' and mint = 'mint-sold'")
+test "$unsold" = "observed_unsold"
+test "$sold" = "sold"
+compose --profile paper run -d --name fomo-ci-dashboard --no-deps --entrypoint node \
+  -e DATABASE_URL=postgres://fomo_report:password1@postgres:5432/fomo \
+  -e POSTGRES_USER=fomo_report \
+  -e POSTGRES_PASSWORD=password1 \
+  -e POSTGRES_DB=fomo \
+  -e DASHBOARD_ENABLED=true \
+  -e DASHBOARD_TOKEN=ci-dashboard-token \
+  -e DASHBOARD_PORT=8787 \
+  -e HELIUS_API_KEY=ci-fake-helius \
+  -e TELEGRAM_BOT_TOKEN=ci-fake-token \
+  -e TELEGRAM_ADMIN_CHAT_ID=1 \
+  -e NODE_ENV=test \
+  -e LOG_LEVEL=info \
+  screener apps/dashboard/dist/main.js
+wait_log fomo-ci-dashboard "owner dashboard listening"
+docker exec fomo-ci-dashboard node --input-type=module -e "$(cat <<'JS'
+const login = await fetch("http://127.0.0.1:8787/session", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ token: "ci-dashboard-token" }),
+});
+if (!login.ok) throw new Error("dashboard login failed");
+const cookie = login.headers.get("set-cookie") ?? "";
+const view = await fetch("http://127.0.0.1:8787/api/view", { headers: { cookie } });
+const body = await view.text();
+if (!view.ok || !body.includes('"tradingControl":"absent"')) {
+  throw new Error(body);
+}
+const missing = await fetch("http://127.0.0.1:8787/api/view");
+if (missing.status !== 401) throw new Error("dashboard allowed an anonymous view");
+JS
+)"
+docker stop fomo-ci-executor fomo-ci-signer fomo-ci-authorizer fomo-ci-reconcile fomo-ci-history fomo-ci-social fomo-ci-creator fomo-ci-wallet fomo-ci-evaluate fomo-ci-dashboard >/dev/null
+docker rm -f fomo-ci-executor fomo-ci-signer fomo-ci-authorizer fomo-ci-reconcile fomo-ci-history fomo-ci-social fomo-ci-creator fomo-ci-wallet fomo-ci-evaluate fomo-ci-dashboard >/dev/null
 
 echo "shadow container identity cannot write a position"
 compose --profile shadow run --rm --no-deps --entrypoint node shadow \

@@ -266,12 +266,28 @@ export {
   type ExecutionOrder,
   type KillSwitches,
 } from "./execution/book.js";
+export { signAuthorizedMessage, startIsolatedSigner, type SignResult } from "./execution/signer.js";
 export {
-  signTestRequest,
-  startTestSigner,
-  type SignRequest,
-  type SignResult,
-} from "./execution/signer.js";
+  authorizeIntent,
+  consumeAuthorization,
+  createPostgresAuthorizationStore,
+  issueAuthorization,
+  MemoryAuthorizationStore,
+  startAuthorizer,
+  type AuthorizationStore,
+  type DurableAuthorization,
+  type RiskControl,
+} from "./execution/authorizer.js";
+export {
+  accountFromLabel,
+  buildProbeMessage,
+  buildTokenTransferMessage,
+  decodeTransactionMessage,
+  hashMessage,
+  reviewDecodedMessage,
+} from "./execution/message.js";
+export { TEST_SIGNER_WALLET } from "./execution/testWallet.js";
+export { collectCreatorRecords, creatorSnapshots } from "./creator/collect.js";
 export {
   runCreatorOnce,
   runEvaluationOnce,
@@ -280,6 +296,7 @@ export {
   runReconcileOnce,
   runSocialOnce,
   runWalletOnce,
+  type ExecutorClients,
 } from "./workflow/servicePass.js";
 export { readOwnerSnapshot } from "./dashboard/records.js";
 export { dashboardShouldListen, startDashboardServer } from "./dashboard/server.js";

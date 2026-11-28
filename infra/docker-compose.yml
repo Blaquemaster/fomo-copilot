@@ -257,15 +257,19 @@ services:
         max-file: "3"
 
   # Off unless `--profile completion` is set. The ingestor service is unchanged.
+  # Signer and authorizer share the executor network namespace and listen on 127.0.0.1.
   executor:
     profiles: ["completion"]
     build:
       context: ..
       dockerfile: apps/ingestor/Dockerfile
-    command: ["node", "apps/ingestor/dist/passMain.js", "executor"]
-    restart: "no"
+    command: ["node", "apps/ingestor/dist/serviceLoop.js", "executor"]
+    restart: "unless-stopped"
     environment:
       AUTOBUY_MODE: dry_run
+      SIGNER_URL: http://127.0.0.1:8790
+      AUTHORIZER_URL: http://127.0.0.1:8791
+      SIGNER_PUBLIC_KEY: 99Fj2XCzfnUfeVwUJsirvcuNpiMw7HKe54nu4zsPye9j
     env_file:
       - path: ../.env
         required: false
@@ -277,18 +281,44 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  authorizer:
+    profiles: ["completion"]
+    network_mode: "service:executor"
+    depends_on:
+      - executor
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/authorizer.js"]
+    restart: "unless-stopped"
+    environment:
+      AUTOBUY_MODE: dry_run
+    env_file:
+      - path: ../.env
+        required: false
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
   signer:
     profiles: ["completion"]
+    network_mode: "service:executor"
+    depends_on:
+      - executor
     build:
       context: ..
       dockerfile: apps/ingestor/Dockerfile
     command: ["node", "apps/ingestor/dist/signer.js"]
-    restart: "no"
+    restart: "unless-stopped"
     environment:
       SIGNER_MODE: test
       AUTOBUY_MODE: dry_run
-    networks:
-      - internal
+      AUTHORIZER_URL: http://127.0.0.1:8791
+    env_file:
+      - path: ../.env
+        required: false
     init: true
     cap_drop:
       - ALL
@@ -300,8 +330,8 @@ services:
     build:
       context: ..
       dockerfile: apps/ingestor/Dockerfile
-    command: ["node", "apps/ingestor/dist/passMain.js", "reconcile"]
-    restart: "no"
+    command: ["node", "apps/ingestor/dist/serviceLoop.js", "reconcile"]
+    restart: "unless-stopped"
     environment:
       AUTOBUY_MODE: dry_run
     env_file:
@@ -320,8 +350,8 @@ services:
     build:
       context: ..
       dockerfile: apps/ingestor/Dockerfile
-    command: ["node", "apps/ingestor/dist/passMain.js", "history"]
-    restart: "no"
+    command: ["node", "apps/ingestor/dist/serviceLoop.js", "history"]
+    restart: "unless-stopped"
     env_file:
       - path: ../.env
         required: false
@@ -338,8 +368,8 @@ services:
     build:
       context: ..
       dockerfile: apps/ingestor/Dockerfile
-    command: ["node", "apps/ingestor/dist/passMain.js", "social"]
-    restart: "no"
+    command: ["node", "apps/ingestor/dist/serviceLoop.js", "social"]
+    restart: "unless-stopped"
     env_file:
       - path: ../.env
         required: false
@@ -356,8 +386,8 @@ services:
     build:
       context: ..
       dockerfile: apps/ingestor/Dockerfile
-    command: ["node", "apps/ingestor/dist/passMain.js", "creator"]
-    restart: "no"
+    command: ["node", "apps/ingestor/dist/serviceLoop.js", "creator"]
+    restart: "unless-stopped"
     env_file:
       - path: ../.env
         required: false
@@ -374,8 +404,8 @@ services:
     build:
       context: ..
       dockerfile: apps/ingestor/Dockerfile
-    command: ["node", "apps/ingestor/dist/passMain.js", "wallet"]
-    restart: "no"
+    command: ["node", "apps/ingestor/dist/serviceLoop.js", "wallet"]
+    restart: "unless-stopped"
     env_file:
       - path: ../.env
         required: false
@@ -392,8 +422,8 @@ services:
     build:
       context: ..
       dockerfile: apps/ingestor/Dockerfile
-    command: ["node", "apps/ingestor/dist/passMain.js", "evaluate"]
-    restart: "no"
+    command: ["node", "apps/ingestor/dist/serviceLoop.js", "evaluate"]
+    restart: "unless-stopped"
     env_file:
       - path: ../.env
         required: false
@@ -410,10 +440,11 @@ services:
     build:
       context: ..
       dockerfile: apps/ingestor/Dockerfile
-    command: ["node", "apps/ingestor/dist/passMain.js", "dashboard"]
-    restart: "no"
+    command: ["node", "apps/dashboard/dist/main.js"]
+    restart: "on-failure"
     environment:
       DASHBOARD_ENABLED: "true"
+      DASHBOARD_PORT: "8787"
     env_file:
       - path: ../.env
         required: false

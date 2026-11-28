@@ -61,7 +61,7 @@ export interface ReviewedInstruction {
   referencedAccounts: readonly string[];
 }
 
-const ALLOWED_PROGRAMS = new Set([
+export const ALLOWED_PROGRAMS = new Set([
   "ComputeBudget111111111111111111111111111111",
   "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
   "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",

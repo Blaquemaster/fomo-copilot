@@ -1,17 +1,9 @@
-import { createServer, type IncomingMessage } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { sign, timingSafeEqual, type KeyObject } from "node:crypto";
 
-import { createTestSigner } from "./book.js";
-import { maySubmitToNetwork, reviewInstructions, type ReviewedInstruction } from "./contract.js";
-import { sign } from "node:crypto";
-
-export interface SignRequest {
-  txMessage: string;
-  wallet: string;
-  mint: string;
-  amount: number;
-  instructions: readonly ReviewedInstruction[];
-  allowedAccounts: readonly string[];
-}
+import { maySubmitToNetwork } from "./contract.js";
+import type { DurableAuthorization } from "./authorizer.js";
+import { decodeTransactionMessage, hashMessage, reviewDecodedMessage } from "./message.js";
 
 export interface SignResult {
   ok: boolean;
@@ -20,53 +12,75 @@ export interface SignResult {
   submit: false;
 }
 
-/** Test key only. The result cannot be broadcast. */
-export function signTestRequest(input: SignRequest): SignResult {
-  const review = reviewInstructions({
-    instructions: input.instructions,
-    reservedAmount: input.amount,
-    allowedDestination: input.mint,
-    allowedAccounts: input.allowedAccounts,
+export async function signAuthorizedMessage(input: {
+  txMessageBase64: string;
+  intentId: string;
+  consume: (
+    intentId: string,
+    txHash: string,
+  ) => Promise<{ ok: true; authorization: DurableAuthorization } | { ok: false; reason: string }>;
+  privateKey: KeyObject;
+  signerWallet: string;
+}): Promise<SignResult> {
+  let txMessage: Buffer;
+  try {
+    txMessage = Buffer.from(input.txMessageBase64, "base64");
+  } catch {
+    return refused("body");
+  }
+  const decoded = decodeTransactionMessage(txMessage);
+  if (!decoded.ok) return refused(decoded.reason);
+  if (decoded.message.feePayer !== input.signerWallet) return refused("wallet_mismatch");
+  const txHash = hashMessage(txMessage);
+  const consumed = await input.consume(input.intentId, txHash);
+  if (!consumed.ok) return refused(consumed.reason);
+  const authorization = consumed.authorization;
+  if (authorization.txHash !== txHash) return refused("hash_mismatch");
+  if (
+    authorization.wallet !== input.signerWallet ||
+    decoded.message.feePayer !== input.signerWallet
+  ) {
+    return refused("wallet_mismatch");
+  }
+  const review = reviewDecodedMessage({
+    message: decoded.message,
+    wallet: authorization.wallet,
+    assets: authorization.assets,
+    maxSpend: authorization.maxSpend,
+    maxFees: authorization.maxFees,
   });
-  if (!review.ok) return { ok: false, signature: null, reason: review.reason, submit: false };
+  if (!review.ok) return refused(review.reason);
   maySubmitToNetwork();
-  const signer = createTestSigner();
-  const signature = sign(null, Buffer.from(input.txMessage), signer.privateKey).toString(
-    "base64url",
-  );
+  const signature = sign(null, txMessage, input.privateKey).toString("base64url");
   return { ok: true, signature, reason: "submission_boundary_held", submit: false };
 }
 
-export async function startTestSigner(
-  port = 0,
-): Promise<{ url: string; close: () => Promise<void> }> {
+/** Listens on 127.0.0.1 and requires the bearer token. There is no in-process fallback. */
+export async function startIsolatedSigner(input: {
+  port?: number;
+  token: string;
+  authorizerUrl: string;
+  authorizerToken: string;
+  privateKey: KeyObject;
+  signerWallet: string;
+}): Promise<{ url: string; close: () => Promise<void> }> {
+  if (!input.token || !input.authorizerUrl || !input.authorizerToken) {
+    throw new Error("signer requires a token and an authorizer");
+  }
   const server = createServer(async (request, response) => {
-    if (
-      request.method !== "POST" ||
-      new URL(request.url ?? "/", "http://127.0.0.1").pathname !== "/sign"
-    ) {
-      response.writeHead(404);
-      response.end();
-      return;
-    }
-    const body = await readBody(request);
-    let parsed: SignRequest;
     try {
-      parsed = JSON.parse(body) as SignRequest;
+      await handleSign(request, response, input);
     } catch {
-      response.writeHead(400);
-      response.end();
-      return;
+      json(response, 500, refused("unavailable"));
     }
-    const result = signTestRequest(parsed);
-    response.writeHead(200, { "content-type": "application/json" });
-    response.end(JSON.stringify(result));
   });
-  await new Promise<void>((resolve) => server.listen(port, "0.0.0.0", () => resolve()));
+  await new Promise<void>((resolve) => {
+    server.listen(input.port ?? 0, "127.0.0.1", () => resolve());
+  });
   const address = server.address();
-  const bound = address && typeof address === "object" ? address.port : port;
+  const port = address && typeof address === "object" ? address.port : 0;
   return {
-    url: `http://127.0.0.1:${bound}`,
+    url: `http://127.0.0.1:${port}`,
     close: () =>
       new Promise((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
@@ -74,11 +88,94 @@ export async function startTestSigner(
   };
 }
 
-function readBody(request: IncomingMessage): Promise<string> {
+async function handleSign(
+  request: IncomingMessage,
+  response: ServerResponse,
+  input: {
+    token: string;
+    authorizerUrl: string;
+    authorizerToken: string;
+    privateKey: KeyObject;
+    signerWallet: string;
+  },
+): Promise<void> {
+  if (!bearer(request.headers.authorization, input.token)) {
+    json(response, 401, refused("unauthorized"));
+    return;
+  }
+  const url = new URL(request.url ?? "/", "http://127.0.0.1");
+  if (request.method !== "POST" || url.pathname !== "/sign") {
+    json(response, 404, refused("not_found"));
+    return;
+  }
+  const body = await readBody(request);
+  if (body === null) {
+    json(response, 400, refused("body"));
+    return;
+  }
+  let parsed: { intentId?: string; txMessageBase64?: string };
+  try {
+    parsed = JSON.parse(body) as typeof parsed;
+  } catch {
+    json(response, 400, refused("body"));
+    return;
+  }
+  if (!parsed.intentId || !parsed.txMessageBase64) {
+    json(response, 400, refused("body"));
+    return;
+  }
+  const result = await signAuthorizedMessage({
+    intentId: parsed.intentId,
+    txMessageBase64: parsed.txMessageBase64,
+    privateKey: input.privateKey,
+    signerWallet: input.signerWallet,
+    consume: async (intentId, txHash) => {
+      const authorizer = await fetch(`${input.authorizerUrl}/consume`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${input.authorizerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ intentId, txHash }),
+      });
+      return (await authorizer.json()) as
+        { ok: true; authorization: DurableAuthorization } | { ok: false; reason: string };
+    },
+  });
+  json(response, 200, result);
+}
+
+function refused(reason: string): SignResult {
+  return { ok: false, signature: null, reason, submit: false };
+}
+
+function bearer(header: string | undefined, token: string): boolean {
+  if (!header?.startsWith("Bearer ")) return false;
+  const got = Buffer.from(header.slice("Bearer ".length));
+  const want = Buffer.from(token);
+  return got.length === want.length && timingSafeEqual(got, want);
+}
+
+function readBody(request: IncomingMessage): Promise<string | null> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    let size = 0;
+    request.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > 65_536) {
+        resolve(null);
+        request.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
     request.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
     request.on("error", reject);
   });
+}
+
+function json(response: ServerResponse, status: number, body: unknown): void {
+  if (response.writableEnded) return;
+  response.writeHead(status, { "content-type": "application/json" });
+  response.end(JSON.stringify(body));
 }

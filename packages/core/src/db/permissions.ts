@@ -24,6 +24,25 @@ export const PERMISSION_MAP = [
     appendOnly: true,
   },
   {
+    process: "executor",
+    role: "fomo_exec",
+    reads: ["raw_events", "workflow_step"],
+    writes: [
+      "workflow_step",
+      "completion_decision",
+      "cash_entry",
+      "owner_position",
+      "owner_service",
+      "autobuy_intent",
+    ],
+  },
+  {
+    process: "risk-authorizer",
+    role: "fomo_auth",
+    reads: ["risk_control", "risk_reservation"],
+    writes: ["risk_reservation", "risk_authorization"],
+  },
+  {
     process: "reporting",
     role: "fomo_report",
     reads: [

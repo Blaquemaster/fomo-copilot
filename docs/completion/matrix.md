@@ -1,8 +1,8 @@
 # Completion matrix
 
-Version: 2026-11-28.3. Specification: `docs/completion/master-spec.md`.
+Version: 2026-11-28.4. Specification: `docs/completion/master-spec.md`.
 
-Status is `not built`, `partial`, or `build-complete`. Nothing below is validated. Counts at this version: 41 rows, of which 38 are build-complete, 2 are partial, and 1 is not built. The twelve scope choices are settled. No row is awaiting a decision. A build-complete row names the compose or CI entrypoint and the test that reaches it. A row that is only reached from `runSimulatedWorkflow` is partial. Nothing here has been executed on production. Pull request #60 does not cover the later commits.
+Status is `not built`, `partial`, or `build-complete`. Nothing below is validated. Counts at this version: 41 rows, of which 38 are build-complete, 2 are partial, and 1 is not built. The twelve scope choices are settled. No row is awaiting a decision. A build-complete row names the compose or CI entrypoint and the test that reaches it. A one-shot pass, a signer that trusts caller-supplied instructions, and a row that is only reached from `runSimulatedWorkflow` are not build-complete. Nothing here has been executed on production. Pull request #60 does not cover the later commits.
 
 Locations are on `cursor/release-main-8ff7` unless a row says otherwise. Closed pull requests #1 through #38 and #40 and #42 through #59 are ancestors of #60 or older `main` work already contained in it, except where a row names a branch that is not. Pull request #39 is not an ancestor of #60. Pull request #41 is not an ancestor of #60.
 
@@ -64,7 +64,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: store chain time, observation time, and decision time separately. Store provenance, recovery status, parser version, wallet-list version, and run identity. A later backfill must not look as if an earlier decision could see it.
 - Status: build-complete.
-- Evidence: `apps/ingestor/src/passMain.ts` executor, compose service `executor` profile `completion`. CI: `scripts/ci-compose-gates.sh` runs it as `fomo_exec`.
+- Evidence: Compose service `executor` runs `serviceLoop.js executor` under profile `completion`. CI runs it as `fomo_exec` and checks the stored times.
 - What exists: `decisionTimes` stores chain time, observation time, and decision time separately, plus parser version `solana-2026-11-28`. `eventVisibleToDecision` marks a later backfill as not visible. The workflow stores both.
 - Remaining work: none for that check. Older ingest rows do not all carry the three times yet.
 - Dependency: ACC-001.
@@ -163,9 +163,9 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: implement the chosen route from intended spend through quote, eligibility, submission or manual handoff, acknowledgement, status, receipt, and holdings.
 - Status: build-complete.
-- Evidence: Compose services `executor` and `signer`. `signer.ts` has no database login. `signTestRequest` returns `submit: false`. CI runs both.
-- What exists: `placeSwap` builds the Swap V2 order and execute requests and does not send them. The workflow stores the held execution, the reconciliation step, and the test-key signature. A second run of the same id does not create a second intent.
-- Remaining work: none for the simulated path. A real acknowledgement waits on an owner decision to fund a wallet and lift the submission hold.
+- Evidence: Compose services `executor`, `authorizer`, and `signer` under profile `completion`. The authorizer writes `risk_authorization` as `fomo_auth`. The signer has no database login, binds `127.0.0.1`, requires `SIGNER_TOKEN`, decodes the transaction message, and consumes the authorization once. CI checks `submit` is false and one consumed authorization.
+- What exists: `placeSwap` builds the Swap V2 order and execute requests and does not send them. The executor refuses to start without `SIGNER_URL` and `AUTHORIZER_URL`. A Jupiter instruction whose layout is not decoded is rejected. A second consume of the same authorization fails. The workflow stores the held execution.
+- Remaining work: A real acknowledgement waits on an owner decision to fund a wallet and lift the submission hold. An opaque Jupiter instruction is not signed.
 - Dependency: ACC-001, RSK-001.
 - Implementation location: `packages/core/src/autobuy/run.ts`, `packages/core/src/phasec/fomoLookup.ts`.
 - Later acceptance: each terminal and unresolved state has a stored row. A second automatic submission does not follow an uncertain first submission.
@@ -185,7 +185,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: connect the original events, screen facts, wallet evidence, configuration, decision, control assignment, order intent, attempts, observations, and accounting entries.
 - Status: build-complete.
-- Evidence: The executor writes one run id across the event, decision, intent, and cash rows. CI runs it twice and expects one intent.
+- Evidence: The running executor writes one run id across the event, decision, intent, and cash rows. CI checks that id stays one intent.
 - What exists: `readDecisionRecord` returns the event id, the policy version, the intent count, and the cash rows for one run id. A second run does not add a second intent.
 - Remaining work: none for that read path. Screen facts are still recomputed by the screener for its own tables.
 - Dependency: ING-002, EXE-001.
@@ -207,8 +207,8 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: deterministic replay of a decision and its result, including duplicate delivery.
 - Status: build-complete.
-- Evidence: CI runs the executor twice. `autobuy_intent` for that signature stays at one row.
-- What exists: running the simulated workflow twice for one id keeps one decision, one intent, and one attempt. Ingest replay remains in `apps/ingestor/src/replay.ts`.
+- Evidence: CI leaves the executor loop running and checks `autobuy_intent` for that signature stays at one row.
+- What exists: the executor loop skips an event that already has an execution step. Ingest replay remains in `apps/ingestor/src/replay.ts`.
 - Remaining work: none for the duplicate decision. Ingest replay is unchanged.
 - Dependency: ACC-001.
 - Implementation location: `apps/ingestor/src/replay.ts`.
@@ -240,8 +240,8 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: show services and mode, release identity, feed health and gaps, opportunities and reasons, wallet evidence, positions and cash, provider and diagnostic spend, strategy limits, and alert configuration. Empty, stale, and unavailable are explicit. Secrets are not shown. Controls cannot turn trading on by accident.
 - Status: build-complete.
-- Evidence: Compose service `dashboard` profile `completion`, command `passMain.js dashboard`. CI checks `tradingControl` is `absent`.
-- What exists: `apps/dashboard/src/main.ts` listens on 127.0.0.1 only when `DASHBOARD_ENABLED=true` and `DASHBOARD_TOKEN` is set. It reads `owner_service`, `owner_feed`, `workflow_step`, `owner_position`, and `wallet_evidence_report`. Empty, stale, and unavailable stay explicit. The token is not in the body. There is no trading route. The process stays stopped when the flag is off.
+- Evidence: Compose service `dashboard` profile `completion` runs `apps/dashboard/dist/main.js`. CI logs in with `DASHBOARD_TOKEN`, reads `/api/view` with the session cookie, and checks an anonymous read is rejected.
+- What exists: `apps/dashboard/src/main.ts` listens on 127.0.0.1 only when `DASHBOARD_ENABLED=true` and `DASHBOARD_TOKEN` is set. The token is not hard-coded. It reads `owner_service`, `owner_feed`, `workflow_step`, `owner_position`, and `wallet_evidence_report`. Empty, stale, and unavailable stay explicit. The token is not in the body. There is no trading route. The process stays stopped when the flag or the token is unset.
 - Remaining work: none for the view. It is not in the default compose project, so a deploy does not start it.
 - Dependency: ACC-001.
 - Implementation location: `apps/dashboard/src/main.ts`, `packages/core/src/dashboard/server.ts`.
@@ -262,7 +262,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: lag, recovery, and gaps by feed; provider usage and remaining diagnostic allowance; crash report.
 - Status: build-complete.
-- Evidence: The dashboard service prints feed and spend state. The diagnostic runner still leaves the ingestor running.
+- Evidence: The dashboard server returns feed and spend state on `/api/view`. The diagnostic runner still leaves the ingestor running.
 - What exists: the dashboard shows feed gaps and diagnostic spend remaining. A feed row with `gap` true is shown as a gap. The diagnostic runner still stops its own jobs at the credit ceiling and leaves the ingestor running.
 - Remaining work: none for this view. Spend above the ceiling is the existing diagnostic stop.
 - Dependency: D8.
@@ -273,7 +273,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: deterministic replay, failure scenarios, execution reconciliation, matched controls, portfolio simulation, fee sensitivities, missing-outcome bounds, and a final report. Scenarios cover outages, migrations, duplicates, restarts, stale data, unavailable quotes, uncertain execution, partial exits, budget exhaustion, and permission failures.
 - Status: build-complete.
-- Evidence: Compose service `evaluate` reads `completion_decision` and prints `notAnEdge`. CI checks that line.
+- Evidence: Compose service `evaluate` runs `serviceLoop.js evaluate`, reads `completion_decision`, and keeps printing `notAnEdge`. CI checks that line.
 - What exists: `runEvaluationCatalog` writes one fixture report. Inferential Go stays false. The report says it is not an edge. The scenarios cover outage, migration, duplicate, restart, stale data, an unavailable quote, uncertain execution, a partial exit, budget, and permissions.
 - Remaining work: none for the fixture report. A passing fixture is not a measured edge.
 - Dependency: D12, ACC-001, EXE-001.
@@ -350,23 +350,23 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 These rows repeat the disposition table so the matrix has one place for each parked capability.
 
-| ID      | Requirement                       | Status         | What exists and where                                                                                                  | Remaining work                                              | Dependency | Implementation location                     | Later acceptance                                                                 |
-| ------- | --------------------------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- | ---------- | ------------------------------------------- | -------------------------------------------------------------------------------- |
-| PRK-001 | Four stages and scale-out         | build-complete | `protocol.ts` stages. Scale-out accounting exists and is off.                                                          | Config, precedence, and readiness for every included stage. | RDY-001    | `packages/core/src/phasec/protocol.ts`      | Each stage trades on ready data or records `unavailable`.                        |
-| PRK-002 | Second wave                       | build-complete | `secondWave.ts` and the second-wave arms. D12 keeps it out of the primary comparison.                                  | A secondary strategy with its own position owner.           | STR-002    | `packages/core/src/phasec/secondWave.ts`    | It cannot open a second position on a mint the primary path already holds.       |
-| PRK-003 | Live mint-linked social collector | build-complete | `apps/ingestor/src/loop.ts` starts `socialJob.ts:runSocialMaintenance`. Live cap stays 0.                              | None. No paid subscription.                                 | none       | `packages/core/src/ingest/socialCollect.ts` | A missing post is `unknown`. The monthly counter stops the collector at the cap. |
-| PRK-004 | Creator module                    | build-complete | `walletJob.ts:runWalletMaintenance` writes a creator event per stored buy. A shared funder is not common control.      | None for the job.                                           | ACC-001    | `packages/core/src/creator/record.ts`       | A shared funder is stored and is not labeled common control.                     |
-| PRK-005 | 30-day observed history           | build-complete | `loop.ts` starts `historyJob.ts:runHistoryMaintenance`, which calls `history/sync.ts:syncMarketMinutes`.               | None for the minute pass. Archive is `archiveMinutes`.      | none       | `packages/core/src/history/minutes.ts`      | A quiet covered minute is zero. A minute with no coverage is a gap.              |
-| PRK-006 | Automatic entry and exit          | build-complete | The ledger authorizes one intent. The book holds submission. Entry pause, exits-only, and a signing halt are separate. | Send no Jupiter order. Connect exits to positions.          | EXE-001    | `packages/core/src/execution/book.ts`       | A timeout does not create a second buy. Deploy keeps `AUTOBUY_MODE=dry_run`.     |
-| PRK-007 | Flap parser archived              | build-complete | `BSC_INGEST` defaults to off. The parser and stored rows stay.                                                         | None for the archive. Trading stays excluded.               | none       | `apps/ingestor/src/bsc.ts`                  | The default Solana start opens no BSC socket.                                    |
+| ID      | Requirement                       | Status         | What exists and where                                                                                                                                                                             | Remaining work                                                     | Dependency | Implementation location                     | Later acceptance                                                                 |
+| ------- | --------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ | ---------- | ------------------------------------------- | -------------------------------------------------------------------------------- |
+| PRK-001 | Four stages and scale-out         | build-complete | `protocol.ts` stages. Scale-out accounting exists and is off.                                                                                                                                     | Config, precedence, and readiness for every included stage.        | RDY-001    | `packages/core/src/phasec/protocol.ts`      | Each stage trades on ready data or records `unavailable`.                        |
+| PRK-002 | Second wave                       | build-complete | `secondWave.ts` and the second-wave arms. D12 keeps it out of the primary comparison.                                                                                                             | A secondary strategy with its own position owner.                  | STR-002    | `packages/core/src/phasec/secondWave.ts`    | It cannot open a second position on a mint the primary path already holds.       |
+| PRK-003 | Live mint-linked social collector | build-complete | `loop.ts` starts `runSocialMaintenance`. Profile `completion` also runs `serviceLoop.js social`. Live cap stays 0.                                                                                | None. No paid subscription.                                        | none       | `packages/core/src/ingest/socialCollect.ts` | A missing post is `unknown`. The monthly counter stops the collector at the cap. |
+| PRK-004 | Creator module                    | build-complete | `serviceLoop.js creator` writes holdings, sales, launches, and shared-funder links from `pump_coin`, `pump_trade`, and `wallet_shared_funding`. Common control stays false.                       | None for that collection.                                          | ACC-001    | `packages/core/src/creator/collect.ts`      | A shared funder is stored and is not labeled common control.                     |
+| PRK-005 | 30-day observed history           | build-complete | `loop.ts` starts `runHistoryMaintenance`. Profile `completion` also runs `serviceLoop.js history`, which calls `syncMarketMinutes`.                                                               | None for the minute pass. Archive is `archiveMinutes`.             | none       | `packages/core/src/history/minutes.ts`      | A quiet covered minute is zero. A minute with no coverage is a gap.              |
+| PRK-006 | Automatic entry and exit          | build-complete | `fomo_auth` stores one authorization bound to the message hash, wallet, assets, spend, fees, and expiry. Entry pause, exits-only, and a signing halt are separate. The signer does not broadcast. | Connect a decoded exit to an open position. Send no Jupiter order. | EXE-001    | `packages/core/src/execution/authorizer.ts` | A second consume is refused. Deploy keeps `AUTOBUY_MODE=dry_run`.                |
+| PRK-007 | Flap parser archived              | build-complete | `BSC_INGEST` defaults to off. The parser and stored rows stay.                                                                                                                                    | None for the archive. Trading stays excluded.                      | none       | `apps/ingestor/src/bsc.ts`                  | The default Solana start opens no BSC socket.                                    |
 
 ### FLOW-001. One path from ingest to evaluation
 
 - Requirement: one workflow from ingest, through wallet classification, screening and risk, the decision, execution, reconciliation, the owner view, and evaluation.
 - Status: build-complete.
-- Evidence: CI runs executor, reconcile, history, social, creator, wallet, evaluate, and dashboard in that profile.
-- What exists: `runSimulatedWorkflow` stores one run id on the event, the decision, the held execution, the ledger step, and the evaluation step. The dashboard reads that id. No order is sent.
-- Remaining work: none for the simulated path. The live processes do not start this path on their own.
+- Evidence: CI starts the completion-profile loops for executor, reconcile, history, social, creator, wallet, and evaluate, and the dashboard server. The default project does not start them.
+- What exists: the executor loop stores one run id on the event, the decision, the held execution, and the cash row. The dashboard reads stored rows. No order is sent.
+- Remaining work: the default ingestor does not start the executor. The completion profile does, and it stays off unless that profile is selected.
 - Dependency: ACC-001, EXE-001, DSH-001, EVL-001.
 - Implementation location: `packages/core/src/workflow/run.ts`.
 - Later acceptance: one fixture mint produces one id that is present in the event, the decision, the execution attempt, the dashboard, and the evaluation export.
@@ -386,7 +386,7 @@ These rows repeat the disposition table so the matrix has one place for each par
 
 - Requirement: every process has a written list of the tables it reads and writes and the database role it uses.
 - Status: partial.
-- Evidence: `scripts/ci-compose-gates.sh` logs in as `fomo_ingest`, `fomo_exec`, and `fomo_report` for the completion commands and checks `fomo_ingest` cannot insert `phasec_position`. The default ingestor service still uses the application role.
+- Evidence: `scripts/ci-compose-gates.sh` logs in as `fomo_ingest`, `fomo_exec`, `fomo_auth`, and `fomo_report` for the completion commands and checks `fomo_ingest` cannot insert `phasec_position`. The signer has no database login. The default ingestor service still uses the application role.
 - What exists: `db/permissions.ts` lists each process, its role, and the tables it reads and writes. The signer has no login. `PERMISSIONS_APPLIED` is false. The SQL file is still unapplied, and the ingestor still uses the application role.
 - Remaining work: connect each process as its own role. Nothing is applied to production.
 - Dependency: REL-005.

@@ -9,12 +9,14 @@ CREATE ROLE fomo_screen LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
   CONNECTION LIMIT 4 PASSWORD '<set out of band>';
 CREATE ROLE fomo_exec LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
   CONNECTION LIMIT 4 PASSWORD '<set out of band>';
+CREATE ROLE fomo_auth LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
+  CONNECTION LIMIT 4 PASSWORD '<set out of band>';
 CREATE ROLE fomo_report LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
   CONNECTION LIMIT 4 PASSWORD '<set out of band>';
 
-REVOKE CREATE ON SCHEMA public FROM fomo_ingest, fomo_screen, fomo_exec, fomo_report;
-GRANT CONNECT ON DATABASE <POSTGRES_DB> TO fomo_ingest, fomo_screen, fomo_exec, fomo_report;
-GRANT USAGE ON SCHEMA public TO fomo_ingest, fomo_screen, fomo_exec, fomo_report;
+REVOKE CREATE ON SCHEMA public FROM fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
+GRANT CONNECT ON DATABASE <POSTGRES_DB> TO fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
+GRANT USAGE ON SCHEMA public TO fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
 
 GRANT SELECT, INSERT ON TABLE raw_events TO fomo_ingest;
 GRANT SELECT ON TABLE owner_position, phasec_position TO fomo_ingest;
@@ -26,6 +28,10 @@ GRANT SELECT, INSERT ON TABLE phasec_candidate, phasec_alert TO fomo_screen;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE raw_events FROM fomo_screen;
 
 GRANT SELECT ON TABLE phasec_candidate, phasec_position TO fomo_exec;
+GRANT SELECT ON TABLE risk_control TO fomo_auth;
+GRANT SELECT, INSERT ON TABLE risk_reservation TO fomo_auth;
+GRANT SELECT, INSERT, UPDATE ON TABLE risk_authorization TO fomo_auth;
+REVOKE DELETE, TRUNCATE ON TABLE risk_reservation, risk_authorization FROM fomo_auth;
 GRANT INSERT ON TABLE autobuy_intent, phasec_execution, phasec_quote_attempt, phasec_quote_failure TO fomo_exec;
 REVOKE UPDATE, DELETE, TRUNCATE ON TABLE
   autobuy_intent, phasec_execution, phasec_quote_attempt, phasec_quote_failure

@@ -761,6 +761,64 @@ create table if not exists creator_event (
   detail text not null,
   recorded_at timestamptz not null
 );
+create table if not exists creator_launch (
+  creator text not null,
+  mint text not null,
+  recorded_at timestamptz not null,
+  primary key (creator, mint)
+);
+create table if not exists creator_holding (
+  creator text not null,
+  mint text not null,
+  status text not null,
+  recorded_at timestamptz not null,
+  primary key (creator, mint)
+);
+create table if not exists creator_sale (
+  creator text not null,
+  mint text not null,
+  signature text not null,
+  recorded_at timestamptz not null,
+  primary key (signature)
+);
+create table if not exists creator_relationship (
+  creator text not null,
+  other_wallet text not null,
+  evidence text not null,
+  common_control boolean not null,
+  recorded_at timestamptz not null,
+  primary key (creator, other_wallet, evidence),
+  check (common_control = false)
+);
+create table if not exists risk_control (
+  id integer primary key check (id = 1),
+  mode text not null,
+  bankroll double precision not null,
+  exit_reserve double precision not null,
+  max_fee double precision not null
+);
+insert into risk_control (id, mode, bankroll, exit_reserve, max_fee)
+values (1, 'open', 20, 5, 1)
+on conflict (id) do nothing;
+create table if not exists risk_reservation (
+  id text primary key,
+  mint text not null,
+  purpose text not null,
+  amount double precision not null,
+  created_at timestamptz not null
+);
+create table if not exists risk_authorization (
+  intent_id text primary key,
+  reservation_id text not null,
+  tx_hash text not null,
+  wallet text not null,
+  assets text not null,
+  max_spend double precision not null,
+  max_fees double precision not null,
+  expires_at timestamptz not null,
+  consumed_at timestamptz,
+  created_at timestamptz not null
+);
 create table if not exists social_observation (
   mint text not null,
   observed_at timestamptz not null,
