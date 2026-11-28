@@ -1,6 +1,7 @@
 import type { Pool } from "pg";
 
 import { rpcCredits } from "../ingest/budget.js";
+import { FAILURE_MAP } from "../runtime/failures.js";
 import { DIAGNOSTIC_BUDGET } from "./diagnosticSpec.js";
 
 /** The 50,000 Helius credits count diagnostic additions only, not the running ingestor. */
@@ -71,7 +72,7 @@ export function boundedScanBudget(maxScannedTransactions: number): {
 export const EXHAUSTION_EFFECT = {
   allowance: DIAGNOSTIC_ALLOWANCE,
   stops: ["reference_scan", "reconciliation", "quote_collection"] as const,
-  ingestor: "keeps_running" as const,
+  ingestor: FAILURE_MAP.credit_ceiling.ingestor,
 } as const;
 
 export function heliusDiagnosticCredits(

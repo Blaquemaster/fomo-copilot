@@ -256,6 +256,175 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Off unless `--profile completion` is set. The ingestor service is unchanged.
+  executor:
+    profiles: ["completion"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/passMain.js", "executor"]
+    restart: "no"
+    environment:
+      AUTOBUY_MODE: dry_run
+    env_file:
+      - path: ../.env
+        required: false
+    networks:
+      - internal
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  signer:
+    profiles: ["completion"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/signer.js"]
+    restart: "no"
+    environment:
+      SIGNER_MODE: test
+      AUTOBUY_MODE: dry_run
+    networks:
+      - internal
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  reconcile:
+    profiles: ["completion"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/passMain.js", "reconcile"]
+    restart: "no"
+    environment:
+      AUTOBUY_MODE: dry_run
+    env_file:
+      - path: ../.env
+        required: false
+    networks:
+      - internal
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  history:
+    profiles: ["completion"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/passMain.js", "history"]
+    restart: "no"
+    env_file:
+      - path: ../.env
+        required: false
+    networks:
+      - internal
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  social:
+    profiles: ["completion"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/passMain.js", "social"]
+    restart: "no"
+    env_file:
+      - path: ../.env
+        required: false
+    networks:
+      - internal
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  creator:
+    profiles: ["completion"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/passMain.js", "creator"]
+    restart: "no"
+    env_file:
+      - path: ../.env
+        required: false
+    networks:
+      - internal
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  wallet-job:
+    profiles: ["completion"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/passMain.js", "wallet"]
+    restart: "no"
+    env_file:
+      - path: ../.env
+        required: false
+    networks:
+      - internal
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  evaluate:
+    profiles: ["completion"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/passMain.js", "evaluate"]
+    restart: "no"
+    env_file:
+      - path: ../.env
+        required: false
+    networks:
+      - internal
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  dashboard:
+    profiles: ["completion"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/passMain.js", "dashboard"]
+    restart: "no"
+    environment:
+      DASHBOARD_ENABLED: "true"
+    env_file:
+      - path: ../.env
+        required: false
+    networks:
+      - internal
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
 volumes:
   pgdata:
 

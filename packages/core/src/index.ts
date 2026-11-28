@@ -266,6 +266,16 @@ export {
   type ExecutionOrder,
   type KillSwitches,
 } from "./execution/book.js";
+export { signTestRequest, startTestSigner, type SignRequest, type SignResult } from "./execution/signer.js";
+export {
+  runCreatorOnce,
+  runEvaluationOnce,
+  runExecutorOnce,
+  runHistoryOnce,
+  runReconcileOnce,
+  runSocialOnce,
+  runWalletOnce,
+} from "./workflow/servicePass.js";
 export { readOwnerSnapshot } from "./dashboard/records.js";
 export { dashboardShouldListen, startDashboardServer } from "./dashboard/server.js";
 export { dashboardView } from "./dashboard/view.js";

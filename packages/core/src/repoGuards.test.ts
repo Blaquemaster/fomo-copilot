@@ -44,6 +44,25 @@ describe("repository guards", () => {
     expect(compose).not.toMatch(/^\s*ports\s*:/m);
     expect(compose).not.toContain("0.0.0.0");
     expect(compose).not.toMatch(/transactionSubscribe/);
+    const ingestor = compose.split(/^ {2}ingestor:/m)[1]?.split(/^ {2}[a-z]/m)[0] ?? "";
+    expect(ingestor).not.toContain("passMain.js");
+    expect(ingestor).not.toContain("profiles:");
+    for (const name of [
+      "executor",
+      "signer",
+      "reconcile",
+      "history",
+      "social",
+      "creator",
+      "wallet-job",
+      "evaluate",
+      "dashboard",
+    ]) {
+      const block =
+        compose.split(new RegExp(`^ {2}${name}:`, "m"))[1]?.split(/^ {2}[a-z]/m)[0] ?? "";
+      expect(block).toContain('profiles: ["completion"]');
+      expect(block).toContain('restart: "no"');
+    }
     expect(rootCompose).not.toMatch(/^\s*ports\s*:/m);
   });
 

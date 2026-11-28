@@ -232,7 +232,20 @@ grant usage, select on sequence raw_events_id_seq to fomo_ingest;
 revoke update, delete, truncate on table raw_events from fomo_ingest;
 grant select on table raw_events to fomo_screen, fomo_report;
 grant insert on table autobuy_intent to fomo_exec;
-grant usage, select on sequence autobuy_intent_id_seq to fomo_exec;
+grant usage, select on sequence autobuy_intent_id_seq, cash_entry_id_seq to fomo_exec;
+grant select on table raw_events, phasec_candidate, phasec_position, pump_trade to fomo_exec, fomo_ingest;
+grant select, insert, update on table
+  workflow_step, completion_decision, cash_entry, owner_position, owner_service
+  to fomo_exec;
+grant select, insert, update on table
+  minute_aggregate, social_observation, wallet_measure, wallet_evidence_report,
+  wallet_shared_funding, creator_event, raw_market_evidence
+  to fomo_ingest;
+grant usage, select on sequence creator_event_id_seq, raw_market_evidence_id_seq to fomo_ingest;
+grant select on table
+  workflow_step, completion_decision, cash_entry, owner_position, owner_service, owner_feed,
+  minute_aggregate, social_observation, wallet_measure, wallet_evidence_report, raw_events
+  to fomo_report;
 revoke insert, update, delete, truncate on table raw_events from fomo_exec, fomo_report, fomo_screen;
 SQL
 compose --profile paper run --rm --no-deps --entrypoint node \
@@ -243,7 +256,7 @@ const pool = createPool(process.env.DATABASE_URL);
 const who = await pool.query("select current_user");
 if (who.rows[0].current_user !== "fomo_ingest") throw new Error("ingestor role mismatch");
 await pool.query(
-  "insert into raw_events (signature, event_index, slot, program_id, event_kind, payload, byte_length, received_at) values ('ci-role-ingest', 0, 1, 'prog', 'pump_create', '{}', 2, now())",
+  "insert into raw_events (signature, event_index, slot, program_id, event_kind, mint, payload, byte_length, received_at) values ('ci-role-ingest', 0, 1, 'prog', 'pump_create', 'ci-role-mint', '{}', 2, now())",
 );
 let denied = false;
 try {
@@ -257,6 +270,43 @@ if (!denied) throw new Error("fomo_ingest wrote a position");
 await pool.end();
 JS
 )"
+
+echo "completion profile stays off the default project"
+compose config --services | grep -qx ingestor
+if compose config --services | grep -Eq '^(executor|signer|history|social|dashboard)$'; then
+  echo "completion service started without its profile" >&2
+  exit 1
+fi
+compose --profile paper run -d --name fomo-ci-signer --no-deps --entrypoint node \
+  -e SIGNER_MODE=test \
+  screener apps/ingestor/dist/signer.js
+sleep 2
+run_role() {
+  local role="$1"
+  local kind="$2"
+  compose --profile paper run --rm --no-deps --entrypoint node \
+    -e DATABASE_URL="postgres://${role}:password1@postgres:5432/fomo" \
+    -e SIGNER_URL=http://fomo-ci-signer:8790 \
+    -e AUTOBUY_MODE=dry_run \
+    screener apps/ingestor/dist/passMain.js "$kind"
+}
+exec_log=$(run_role fomo_exec executor)
+echo "$exec_log" | grep -q '"submit":false'
+echo "$exec_log" | grep -q 'submission_boundary_held'
+run_role fomo_exec executor >/tmp/fomo-exec-again.txt
+intents=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:ci-role-ingest:%'")
+test "$intents" = "1"
+recon_log=$(run_role fomo_exec reconcile)
+echo "$recon_log" | grep -q '"state":"held"'
+run_role fomo_ingest history >/tmp/fomo-history.txt
+run_role fomo_ingest social >/tmp/fomo-social.txt
+run_role fomo_ingest creator >/tmp/fomo-creator.txt
+run_role fomo_ingest wallet >/tmp/fomo-wallet.txt
+eval_log=$(run_role fomo_report evaluate)
+echo "$eval_log" | grep -q '"notAnEdge":true'
+dash_log=$(run_role fomo_report dashboard)
+echo "$dash_log" | grep -q '"tradingControl":"absent"'
+docker rm -f fomo-ci-signer >/dev/null
 
 echo "shadow container identity cannot write a position"
 compose --profile shadow run --rm --no-deps --entrypoint node shadow \
