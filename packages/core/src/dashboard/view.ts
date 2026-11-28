@@ -12,6 +12,7 @@ export interface DashboardRequest {
   releaseSha?: string | null;
   walletEvidence?: readonly { wallet: string; concentration: number | null }[];
   strategyLimits?: { bankroll: number; exitReserve: number } | null;
+  signLatencyMs?: number | null;
 }
 
 export function dashboardView(input: DashboardRequest): {
@@ -41,6 +42,7 @@ export function dashboardView(input: DashboardRequest): {
           : input.walletEvidence,
       strategyLimits: input.strategyLimits ?? "unavailable",
       tradingControl: "absent",
+      signLatencyMs: input.signLatencyMs ?? "empty",
     },
   };
 }

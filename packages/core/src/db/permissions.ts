@@ -1,14 +1,71 @@
 /**
  * Written permission map. These roles are not applied to production.
- * The signer has no database login. A process still using the application
- * role is outside this map until that connection changes.
+ * The signer has no database login. Migrate runs as the database owner.
+ * The default ingestor still uses the application role until
+ * docs/ingestor-role-rollout.md is run. PERMISSIONS_APPLIED stays false.
  */
 export const PERMISSION_MAP = [
   {
+    process: "migrate",
+    role: "database owner",
+    reads: [],
+    writes: ["schema"],
+  },
+  {
     process: "ingestor",
     role: "fomo_ingest",
+    reads: ["raw_events", "owner_position", "phasec_position", "phasec_candidate"],
+    writes: [
+      "raw_events",
+      "ingest_status",
+      "ingest_checkpoint",
+      "ingest_backfill",
+      "ingest_daily",
+      "ingest_month",
+      "candidates",
+      "decode_failure",
+      "pump_coin",
+      "pump_trade",
+      "pump_coin_stats",
+      "minute_aggregate",
+      "social_observation",
+      "raw_market_evidence",
+      "tracked_wallet",
+      "wallet_fill",
+      "wallet_early_buy",
+      "wallet_measure",
+      "wallet_movement",
+    ],
+  },
+  {
+    process: "history",
+    role: "fomo_ingest",
+    reads: ["raw_events", "owner_position", "phasec_position"],
+    writes: ["minute_aggregate", "raw_market_evidence", "owner_service"],
+  },
+  {
+    process: "social",
+    role: "fomo_ingest",
     reads: ["raw_events"],
-    writes: ["raw_events", "ingest_status", "ingest_checkpoint", "ingest_backfill"],
+    writes: ["social_observation", "owner_service"],
+  },
+  {
+    process: "creator",
+    role: "fomo_ingest",
+    reads: ["pump_coin", "pump_trade", "wallet_shared_funding"],
+    writes: [
+      "creator_launch",
+      "creator_holding",
+      "creator_sale",
+      "creator_relationship",
+      "owner_service",
+    ],
+  },
+  {
+    process: "wallet-job",
+    role: "fomo_ingest",
+    reads: ["pump_trade"],
+    writes: ["wallet_measure", "owner_service"],
   },
   {
     process: "screener",
@@ -22,6 +79,25 @@ export const PERMISSION_MAP = [
     reads: ["phasec_candidate", "phasec_position"],
     writes: ["autobuy_intent", "phasec_execution", "phasec_quote_attempt", "phasec_quote_failure"],
     appendOnly: true,
+  },
+  {
+    process: "executor",
+    role: "fomo_exec",
+    reads: ["phasec_candidate", "workflow_step", "owner_position"],
+    writes: [
+      "workflow_step",
+      "completion_decision",
+      "cash_entry",
+      "owner_position",
+      "owner_service",
+      "autobuy_intent",
+    ],
+  },
+  {
+    process: "risk-authorizer",
+    role: "fomo_auth",
+    reads: ["risk_control", "risk_reservation"],
+    writes: ["risk_reservation", "risk_authorization"],
   },
   {
     process: "reporting",

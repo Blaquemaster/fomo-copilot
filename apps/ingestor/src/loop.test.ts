@@ -24,6 +24,7 @@ const env: Env = {
   HELIUS_PLAN: "developer",
   HELIUS_WS_MODE: "auto",
   INGEST_MODE: "dry-run",
+  INGESTOR_SKIP_MIGRATE: false,
   INGEST_VENUE: "meteora",
   PUMP_SUBSCRIBE_TRADES: false,
   PUMP_SUBSCRIBE_CREATE_POOL: false,

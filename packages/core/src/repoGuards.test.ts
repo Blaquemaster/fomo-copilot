@@ -44,6 +44,46 @@ describe("repository guards", () => {
     expect(compose).not.toMatch(/^\s*ports\s*:/m);
     expect(compose).not.toContain("0.0.0.0");
     expect(compose).not.toMatch(/transactionSubscribe/);
+    const ingestor = compose.split(/^ {2}ingestor:/m)[1]?.split(/^ {2}[a-z]/m)[0] ?? "";
+    expect(ingestor).not.toContain("passMain.js");
+    expect(ingestor).not.toContain("profiles:");
+    expect(ingestor).not.toContain("INGESTOR_SKIP_MIGRATE");
+    const migrate = compose.split(/^ {2}migrate:/m)[1]?.split(/^ {2}[a-z]/m)[0] ?? "";
+    expect(migrate).toContain('profiles: ["migrate"]');
+    expect(migrate).toContain('restart: "no"');
+    expect(migrate).toContain('command: ["node", "apps/ingestor/dist/migrate.js"]');
+    const roles = readFileSync(path.join(root, "infra/sql/fomo-product-roles.sql"), "utf8");
+    const gates = readFileSync(path.join(root, "scripts/ci-compose-gates.sh"), "utf8");
+    expect(roles).toContain("minute_aggregate, social_observation, raw_market_evidence");
+    expect(roles).toContain("pump_coin, pump_trade, pump_coin_stats");
+    expect(roles).toContain("creator_launch, creator_holding, creator_sale, creator_relationship");
+    expect(gates).toContain("infra/sql/fomo-product-roles.sql");
+    expect(gates).not.toContain("create role fomo_ingest");
+    const deploy = readFileSync(path.join(root, ".github/workflows/deploy.yml"), "utf8");
+    expect(deploy).not.toContain("INGESTOR_SKIP_MIGRATE");
+    expect(deploy).not.toContain("fomo_ingest");
+    for (const name of [
+      "executor",
+      "authorizer",
+      "signer",
+      "reconcile",
+      "history",
+      "social",
+      "creator",
+      "wallet-job",
+      "evaluate",
+      "dashboard",
+    ]) {
+      const block =
+        compose.split(new RegExp(`^ {2}${name}:`, "m"))[1]?.split(/^ {2}[a-z]/m)[0] ?? "";
+      expect(block, name).toContain('profiles: ["completion"]');
+      expect(block, name).not.toContain('restart: "always"');
+      expect(block, name).not.toContain("0.0.0.0");
+    }
+    expect(compose).toContain('command: ["node", "apps/ingestor/dist/serviceLoop.js", "executor"]');
+    expect(compose).toContain('command: ["node", "apps/dashboard/dist/main.js"]');
+    expect(compose).toContain('network_mode: "service:executor"');
+    expect(compose).not.toContain("passMain.js");
     expect(rootCompose).not.toMatch(/^\s*ports\s*:/m);
   });
 
@@ -131,6 +171,9 @@ describe("repository guards", () => {
     expect(sql).toContain("create table if not exists coin_x_mention");
     expect(sql).toContain("create table if not exists ingest_feature_daily");
     expect(sql).toContain("raw_events_mint_kind_idx");
+    expect(sql).toContain("drop trigger if exists fomo_admission_notify on raw_events");
+    expect(sql).not.toContain("after insert on raw_events");
+    expect(sql).toContain("after insert on phasec_candidate");
     const workflow = readFileSync(path.join(root, ".github/workflows/deploy.yml"), "utf8");
     expect(workflow).toContain("wss://bsc-rpc.publicnode.com");
     expect(workflow).toContain("vars.HELIUS_MONTHLY_CREDITS");

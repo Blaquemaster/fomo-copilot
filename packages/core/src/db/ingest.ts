@@ -761,6 +761,74 @@ create table if not exists creator_event (
   detail text not null,
   recorded_at timestamptz not null
 );
+create table if not exists creator_launch (
+  creator text not null,
+  mint text not null,
+  recorded_at timestamptz not null,
+  primary key (creator, mint)
+);
+create table if not exists creator_holding (
+  creator text not null,
+  mint text not null,
+  status text not null,
+  recorded_at timestamptz not null,
+  primary key (creator, mint)
+);
+create table if not exists creator_sale (
+  creator text not null,
+  mint text not null,
+  signature text not null,
+  recorded_at timestamptz not null,
+  primary key (signature)
+);
+create table if not exists creator_relationship (
+  creator text not null,
+  other_wallet text not null,
+  evidence text not null,
+  common_control boolean not null,
+  recorded_at timestamptz not null,
+  primary key (creator, other_wallet, evidence),
+  check (common_control = false)
+);
+create table if not exists risk_control (
+  id integer primary key check (id = 1),
+  mode text not null,
+  bankroll double precision not null,
+  exit_reserve double precision not null,
+  max_fee double precision not null
+);
+insert into risk_control (id, mode, bankroll, exit_reserve, max_fee)
+values (1, 'open', 20, 5, 1)
+on conflict (id) do nothing;
+create table if not exists risk_reservation (
+  id text primary key,
+  mint text not null,
+  purpose text not null,
+  amount double precision not null,
+  created_at timestamptz not null
+);
+create table if not exists risk_authorization (
+  intent_id text primary key,
+  reservation_id text not null,
+  tx_hash text not null,
+  wallet text not null,
+  assets text not null,
+  max_spend double precision not null,
+  max_fees double precision not null,
+  min_out double precision not null default 0,
+  output_mint text not null default '',
+  destination text not null default '',
+  alt_pins text not null default '',
+  programs text not null default '',
+  expires_at timestamptz not null,
+  consumed_at timestamptz,
+  created_at timestamptz not null
+);
+alter table risk_authorization add column if not exists min_out double precision not null default 0;
+alter table risk_authorization add column if not exists output_mint text not null default '';
+alter table risk_authorization add column if not exists destination text not null default '';
+alter table risk_authorization add column if not exists alt_pins text not null default '';
+alter table risk_authorization add column if not exists programs text not null default '';
 create table if not exists social_observation (
   mint text not null,
   observed_at timestamptz not null,
@@ -839,6 +907,31 @@ create table if not exists workflow_step (
   recorded_at timestamptz not null,
   primary key (run_id, step)
 );
+drop trigger if exists fomo_admission_notify on raw_events;
+create or replace function fomo_notify_admission() returns trigger
+language plpgsql as $$
+begin
+  perform pg_notify('fomo_admission', new.mint);
+  return new;
+end;
+$$;
+drop trigger if exists fomo_admission_notify on phasec_candidate;
+create trigger fomo_admission_notify
+after insert on phasec_candidate
+for each row
+when (new.verdict = 'pass' and new.recorded_only = false)
+execute function fomo_notify_admission();
+create or replace function fomo_notify_intent() returns trigger
+language plpgsql as $$
+begin
+  perform pg_notify('fomo_intent', new.reason);
+  return new;
+end;
+$$;
+drop trigger if exists fomo_intent_notify on autobuy_intent;
+create trigger fomo_intent_notify
+after insert on autobuy_intent
+for each row execute function fomo_notify_intent();
 `;
 
 export function createPool(

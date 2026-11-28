@@ -52,6 +52,13 @@ export async function readOwnerSnapshot(
   const runs = await pool.query<{ run_id: string }>(
     "select distinct run_id from workflow_step order by run_id limit 20",
   );
+  const latency = await pool.query<{ detail: string | null }>(
+    `select detail from workflow_step
+     where step = 'execution' and detail like '%decision_to_sign_ms=%'
+     order by recorded_at desc
+     limit 1`,
+  );
+  const signLatencyMs = readLatency(latency.rows[0]?.detail ?? null);
   const observedAt = latest(
     services.rows.map((row) => row.observed_at),
     feeds.rows.map((row) => row.observed_at),
@@ -79,8 +86,16 @@ export async function readOwnerSnapshot(
         concentration: row.concentration === null ? null : Number(row.concentration),
       })),
       strategyLimits: { bankroll: 20, exitReserve: 5 },
+      signLatencyMs,
     },
   };
+}
+
+function readLatency(detail: string | null): number | null {
+  const match = detail?.match(/decision_to_sign_ms=(\d+)/);
+  if (!match?.[1]) return null;
+  const value = Number(match[1]);
+  return Number.isFinite(value) ? value : null;
 }
 
 async function readSpend(pool: pg.Pool): Promise<{ diagnosticRemaining: number | null } | null> {

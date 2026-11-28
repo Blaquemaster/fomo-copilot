@@ -12,7 +12,7 @@ await startApp({
     const pool = createPool(env.DATABASE_URL, { synchronousCommitOff: true });
     const repo = new IngestRepository(pool);
     try {
-      await migrate(pool);
+      if (!env.INGESTOR_SKIP_MIGRATE) await migrate(pool);
       if (process.argv.includes("--spot-check")) {
         process.stdout.write(`${await repo.spotCheckText(20)}\n`);
         return;

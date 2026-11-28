@@ -72,6 +72,40 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  migrate:
+    # One-shot schema migrate as the database owner. docker compose up does not start it.
+    # The ingestor still migrates on startup unless INGESTOR_SKIP_MIGRATE=true.
+    profiles: ["migrate"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    restart: "no"
+    command: ["node", "apps/ingestor/dist/migrate.js"]
+    env_file:
+      - path: ../.env
+        required: false
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - internal
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   # Paper trading and Telegram alerts stay off unless the deploy flag
   # ENABLE_PAPER=true is set. `docker compose up` does not start this profile.
   screener:
@@ -255,6 +289,206 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+  # Off unless `--profile completion` is set. The ingestor service is unchanged.
+  # Signer and authorizer share the executor network namespace and listen on 127.0.0.1.
+  executor:
+    profiles: ["completion"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/serviceLoop.js", "executor"]
+    restart: "unless-stopped"
+    environment:
+      AUTOBUY_MODE: dry_run
+      SIGNER_URL: http://127.0.0.1:8790
+      AUTHORIZER_URL: http://127.0.0.1:8791
+      SIGNER_PUBLIC_KEY: 99Fj2XCzfnUfeVwUJsirvcuNpiMw7HKe54nu4zsPye9j
+    env_file:
+      - path: ../.env
+        required: false
+    networks:
+      - internal
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  authorizer:
+    profiles: ["completion"]
+    network_mode: "service:executor"
+    depends_on:
+      - executor
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/authorizer.js"]
+    restart: "unless-stopped"
+    environment:
+      AUTOBUY_MODE: dry_run
+    env_file:
+      - path: ../.env
+        required: false
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  signer:
+    profiles: ["completion"]
+    network_mode: "service:executor"
+    depends_on:
+      - executor
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/signer.js"]
+    restart: "unless-stopped"
+    environment:
+      SIGNER_MODE: test
+      AUTOBUY_MODE: dry_run
+      AUTHORIZER_URL: http://127.0.0.1:8791
+    env_file:
+      - path: ../.env
+        required: false
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  reconcile:
+    profiles: ["completion"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/serviceLoop.js", "reconcile"]
+    restart: "unless-stopped"
+    environment:
+      AUTOBUY_MODE: dry_run
+    env_file:
+      - path: ../.env
+        required: false
+    networks:
+      - internal
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  history:
+    profiles: ["completion"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/serviceLoop.js", "history"]
+    restart: "unless-stopped"
+    env_file:
+      - path: ../.env
+        required: false
+    networks:
+      - internal
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  social:
+    profiles: ["completion"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/serviceLoop.js", "social"]
+    restart: "unless-stopped"
+    env_file:
+      - path: ../.env
+        required: false
+    networks:
+      - internal
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  creator:
+    profiles: ["completion"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/serviceLoop.js", "creator"]
+    restart: "unless-stopped"
+    env_file:
+      - path: ../.env
+        required: false
+    networks:
+      - internal
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  wallet-job:
+    profiles: ["completion"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/serviceLoop.js", "wallet"]
+    restart: "unless-stopped"
+    env_file:
+      - path: ../.env
+        required: false
+    networks:
+      - internal
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  evaluate:
+    profiles: ["completion"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/serviceLoop.js", "evaluate"]
+    restart: "unless-stopped"
+    env_file:
+      - path: ../.env
+        required: false
+    networks:
+      - internal
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  dashboard:
+    profiles: ["completion"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/dashboard/dist/main.js"]
+    restart: "on-failure"
+    environment:
+      DASHBOARD_ENABLED: "true"
+      DASHBOARD_PORT: "8787"
+    env_file:
+      - path: ../.env
+        required: false
+    networks:
+      - internal
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
 
 volumes:
   pgdata:

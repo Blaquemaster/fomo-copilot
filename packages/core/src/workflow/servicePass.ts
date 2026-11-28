@@ -1,0 +1,499 @@
+import type pg from "pg";
+
+import { collectCreatorRecords } from "../creator/collect.js";
+import { executionEconomics } from "../execution/economics.js";
+import { decodeBase58 } from "../ingest/base58.js";
+import { TOKEN_PROGRAM_ID, WSOL_MINT } from "../execution/pda.js";
+import { buildDryRunSwap } from "../execution/swapReview.js";
+import type { SignResult } from "../execution/signer.js";
+import { placeSwap } from "../execution/swapClient.js";
+import { syncMarketMinutes } from "../history/sync.js";
+import { syncSocialObservations } from "../ingest/socialSync.js";
+import { walletPersistencePayload } from "../ingest/walletIntelligence.js";
+import { admitOne } from "../phasec/admission.js";
+import { applyEntryPolicy, POLICY_VERSION, positionWriteAllowed } from "../phasec/policy.js";
+import { EXECUTION_ASSUMPTIONS, evaluationRunner, primaryReport } from "../evaluation/primary.js";
+import {
+  FROZEN_LIST_VERSION,
+  decisionTimes,
+  eventVisibleToDecision,
+  stageAdmission,
+} from "../records/decisionFacts.js";
+import { sizedFromRoute } from "../records/readiness.js";
+import type { EarlyBuy } from "../ingest/wallets.js";
+
+export interface ServiceReport {
+  service: string;
+  state: string;
+  mint: string | null;
+  policyVersion: string | null;
+  submit: false;
+  latencyMs: number | null;
+}
+
+export interface ExecutorClients {
+  signerWallet: string;
+  authorize: (input: {
+    intentId: string;
+    mint: string;
+    purpose: "entry" | "exit";
+    txMessageBase64: string;
+    wallet: string;
+    reservationUsd: number;
+  }) => Promise<{ ok: true; txHash: string } | { ok: false; reason: string }>;
+  sign: (input: { intentId: string; txMessageBase64: string }) => Promise<SignResult>;
+}
+
+export async function runExecutorOnce(
+  pool: pg.Pool,
+  input: { now: Date; clients: ExecutorClients | null },
+): Promise<ServiceReport> {
+  if (!input.clients) {
+    return {
+      service: "executor",
+      state: "signer_required",
+      mint: null,
+      policyVersion: null,
+      submit: false,
+      latencyMs: null,
+    };
+  }
+  const openExit = await pool.query<{ mint: string }>(
+    `select mint from owner_position p
+     where not exists (
+       select 1 from autobuy_intent i where i.mint = p.mint and i.kind = 'sell'
+     )
+     order by observed_at asc
+     limit 1`,
+  );
+  const exitMint = openExit.rows[0]?.mint;
+  if (exitMint) {
+    return signSwap(pool, input.clients, input.now, {
+      mint: exitMint,
+      purpose: "exit",
+      side: "sell",
+      runId: `exit:${exitMint}`,
+      reservationUsd: 0,
+    });
+  }
+  const found = await pool.query<{ mint: string; signature: string; received_at: Date }>(
+    `select mint, id::text as signature, pass_at as received_at
+     from phasec_candidate c
+     where verdict = 'pass'
+       and recorded_only = false
+       and not exists (
+         select 1 from workflow_step w
+         where w.run_id = 'exec:candidate:' || c.id::text and w.step = 'execution'
+       )
+     order by pass_at asc
+     limit 1`,
+  );
+  const row = found.rows[0];
+  if (!row) {
+    return {
+      service: "executor",
+      state: "idle",
+      mint: null,
+      policyVersion: null,
+      submit: false,
+      latencyMs: null,
+    };
+  }
+  const route = "available" as const;
+  const size = sizedFromRoute({ route, amount: 5 });
+  const policy = applyEntryPolicy({
+    amount: 5,
+    bankroll: 20,
+    exitReserve: 5,
+    route,
+    liquidityUsd: 1000,
+    fresh: true,
+  });
+  const allowed = positionWriteAllowed(policy);
+  const stage = stageAdmission("post_graduation", size.state === "ready" && allowed.written);
+  const admission = allowed.written
+    ? admitOne({
+        signals: [
+          { mint: row.mint, stage: "post_graduation", owner: "primary", amount: 5 },
+          { mint: row.mint, stage: "second_wave", owner: "second", amount: 5 },
+        ],
+        bankroll: 20,
+        exitReserve: 5,
+      })
+    : null;
+  const placed = placeSwap({ mint: row.mint, amount: 5 });
+  const economics = executionEconomics({ estimatedFee: null });
+  let feePayer: Uint8Array;
+  try {
+    feePayer = decodeBase58(input.clients.signerWallet);
+  } catch {
+    feePayer = new Uint8Array();
+  }
+  if (feePayer.length !== 32) {
+    return {
+      service: "executor",
+      state: "wallet_invalid",
+      mint: row.mint,
+      policyVersion: null,
+      submit: false,
+      latencyMs: null,
+    };
+  }
+  let outputMint: Uint8Array;
+  try {
+    outputMint = decodeBase58(row.mint);
+  } catch {
+    outputMint = new Uint8Array();
+  }
+  const wsol = decodeBase58(WSOL_MINT);
+  const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
+  if (outputMint.length !== 32 || wsol.length !== 32 || tokenProgram.length !== 32) {
+    return {
+      service: "executor",
+      state: "mint_invalid",
+      mint: row.mint,
+      policyVersion: null,
+      submit: false,
+      latencyMs: null,
+    };
+  }
+  const txMessage = buildDryRunSwap({
+    wallet: feePayer,
+    inputMint: wsol,
+    outputMint,
+    inputTokenProgram: tokenProgram,
+    outputTokenProgram: tokenProgram,
+    inAmount: 1_000_000,
+    quotedOut: 1_000_000,
+    slippageBps: 50,
+    side: "buy",
+  });
+  const txMessageBase64 = Buffer.from(txMessage).toString("base64");
+  const runId = `exec:candidate:${row.signature}`;
+  const decisionAt = Date.now();
+  const authorized =
+    admission?.admitted && stage.open
+      ? await input.clients.authorize({
+          intentId: runId,
+          mint: row.mint,
+          purpose: "entry",
+          txMessageBase64,
+          wallet: input.clients.signerWallet,
+          reservationUsd: 5,
+        })
+      : { ok: false as const, reason: "not_admitted" };
+  const signed = authorized.ok
+    ? await input.clients.sign({ intentId: runId, txMessageBase64 })
+    : { ok: false as const, signature: null, reason: authorized.reason, submit: false as const };
+  if (signed.submit !== false || placed.sent !== false) {
+    throw new Error("submission boundary refused");
+  }
+  const times = decisionTimes({
+    chainAt: new Date(input.now.getTime() - 60_000),
+    observedAt: input.now,
+    decisionAt: input.now,
+  });
+  const latencyMs = Math.max(0, Date.now() - decisionAt);
+  const late = eventVisibleToDecision(new Date(input.now.getTime() + 60_000), input.now);
+  const steps = [
+    ["ingest", "ready", `${row.signature}:0`],
+    [
+      "times",
+      "ready",
+      `${times.chainAt}|${times.observedAt}|${times.decisionAt}|${times.parserVersion}`,
+    ],
+    ["late_event", late ? "ready" : "unavailable", "backfill_after_decision"],
+    ["stage", stage.readiness, stage.open ? "post_graduation" : "not_opened"],
+    ["decision", allowed.written ? "ready" : "unavailable", POLICY_VERSION],
+    [
+      "admission",
+      admission?.admitted ? "ready" : "unavailable",
+      admission?.rejected[0]?.reason ?? "none",
+    ],
+    ["quote", "estimated", economics.quote.estimatedFee === null ? "unknown" : "estimated"],
+    ["simulation", "held", signed.reason],
+    ["fill", "absent", "no_fill"],
+    [
+      "execution",
+      signed.ok ? "authorized" : "refused",
+      `${signed.reason}:decision_to_sign_ms=${latencyMs}`,
+    ],
+    ["reconciliation", "held", "submission_boundary_held"],
+    ["ledger", signed.ok ? "authorized" : "unavailable", runId],
+  ] as const;
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    for (const [step, state, detail] of steps) {
+      await client.query(
+        `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+         values ($1,$2,$3,$4,$5,$6)
+         on conflict (run_id, step) do update set state = excluded.state, detail = excluded.detail, recorded_at = excluded.recorded_at`,
+        [runId, step, row.mint, state, detail, input.now],
+      );
+    }
+    await client.query(
+      `insert into completion_decision (id, mint, event_ids, list_version, execution_id, readiness, recorded_at)
+       values ($1,$2,$3,$4,$5,$6,$7)
+       on conflict (id) do update set readiness = excluded.readiness, list_version = excluded.list_version, recorded_at = excluded.recorded_at`,
+      [
+        runId,
+        row.mint,
+        `${row.signature}:0`,
+        FROZEN_LIST_VERSION,
+        signed.ok ? runId : null,
+        allowed.written ? "ready" : "unavailable",
+        input.now,
+      ],
+    );
+    await client.query(`update completion_decision set policy_version = $2 where id = $1`, [
+      runId,
+      POLICY_VERSION,
+    ]);
+    await client.query(
+      `insert into cash_entry (run_id, kind, amount, note, recorded_at)
+       select $1, 'attempt', 0, 'submission held', $2
+       where not exists (select 1 from cash_entry where run_id = $1 and kind = 'attempt')`,
+      [runId, input.now],
+    );
+    if (signed.ok) {
+      const reason = `${runId}:${signed.reason}`;
+      await client.query(
+        `insert into autobuy_intent (kind, mint, arm, stage, size_usd, quote_price, reason, simulated, created_at)
+         select 'buy', $1, 'primary', 'post_graduation', 5, null, $2, 'simulated', $3
+         where not exists (select 1 from autobuy_intent where reason = $2)`,
+        [row.mint, reason, input.now],
+      );
+    }
+    if (admission?.admitted) {
+      await client.query(
+        `insert into owner_position (mint, reserved, observed_at) values ($1,$2,$3)
+         on conflict (mint) do update set reserved = excluded.reserved, observed_at = excluded.observed_at`,
+        [row.mint, admission.admitted.reserved, input.now],
+      );
+    }
+    await client.query("commit");
+  } catch (error) {
+    await client.query("rollback");
+    throw error;
+  } finally {
+    client.release();
+  }
+  return {
+    service: "executor",
+    state: signed.reason,
+    mint: row.mint,
+    policyVersion: POLICY_VERSION,
+    submit: false,
+    latencyMs,
+  };
+}
+
+export async function runReconcileOnce(pool: pg.Pool, now: Date): Promise<ServiceReport> {
+  const pending = await pool.query<{ run_id: string; mint: string }>(
+    `select run_id, mint from workflow_step where step = 'execution' order by recorded_at desc limit 1`,
+  );
+  const row = pending.rows[0];
+  if (!row)
+    return {
+      service: "reconcile",
+      state: "idle",
+      mint: null,
+      policyVersion: null,
+      submit: false,
+      latencyMs: null,
+    };
+  await pool.query(
+    `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+     values ($1,'reconciliation',$2,'held','submission_boundary_held',$3)
+     on conflict (run_id, step) do update set state = 'held', detail = 'submission_boundary_held', recorded_at = excluded.recorded_at`,
+    [row.run_id, row.mint, now],
+  );
+  return {
+    service: "reconcile",
+    state: "held",
+    mint: row.mint,
+    policyVersion: null,
+    submit: false,
+    latencyMs: null,
+  };
+}
+
+export async function runHistoryOnce(pool: pg.Pool, now: Date): Promise<ServiceReport> {
+  const result = await syncMarketMinutes(pool, now);
+  return {
+    service: "history",
+    state: `written:${result.universe}`,
+    mint: null,
+    policyVersion: null,
+    submit: false,
+    latencyMs: null,
+  };
+}
+
+export async function runSocialOnce(pool: pg.Pool, now: Date): Promise<ServiceReport> {
+  const result = await syncSocialObservations(pool, now);
+  return {
+    service: "social",
+    state: `cap_zero:${result.mints}`,
+    mint: null,
+    policyVersion: null,
+    submit: false,
+    latencyMs: null,
+  };
+}
+
+export async function runCreatorOnce(pool: pg.Pool, now: Date): Promise<ServiceReport> {
+  const collected = await collectCreatorRecords(pool, now);
+  return {
+    service: "creator",
+    state: `holdings:${collected.holdings}:sales:${collected.sales}:launches:${collected.launches}:relationships:${collected.relationships}`,
+    mint: null,
+    policyVersion: null,
+    submit: false,
+    latencyMs: null,
+  };
+}
+
+export async function runWalletOnce(pool: pg.Pool, now: Date): Promise<ServiceReport> {
+  const stored = await pool.query<{ wallet: string; mint: string }>(
+    `select trader as wallet, mint from pump_trade where side = 'buy' and trader is not null limit 20`,
+  );
+  const rows: EarlyBuy[] = stored.rows.map((row) => ({
+    wallet: row.wallet,
+    mint: row.mint,
+    side: "buy",
+    graduated: false,
+  }));
+  const payload = walletPersistencePayload(rows);
+  for (const measure of payload.measures) {
+    await pool.query(
+      `insert into wallet_measure (wallet, mint, kind, status, value, recorded_at)
+       values ($1,$2,$3,$4,$5,$6)
+       on conflict (wallet, mint, kind) do update set status = excluded.status, value = excluded.value, recorded_at = excluded.recorded_at`,
+      [measure.wallet, measure.mint, measure.kind, measure.status, measure.value, now],
+    );
+  }
+  return {
+    service: "wallet",
+    state: "written",
+    mint: rows[0]?.mint ?? null,
+    policyVersion: null,
+    submit: false,
+    latencyMs: null,
+  };
+}
+
+export async function runEvaluationOnce(pool: pg.Pool): Promise<{
+  service: "evaluate";
+  notAnEdge: true;
+  inferentialGoEnabled: false;
+  assumptionsVersion: string;
+  enrolled: number;
+}> {
+  const decisions = await pool.query<{ id: string }>(`select id from completion_decision`);
+  const report = primaryReport(
+    decisions.rows.map(() => ({ enrolled: true, filled: false, outcome: null })),
+  );
+  const scored = evaluationRunner({
+    assumptionsVersion: EXECUTION_ASSUMPTIONS.version,
+    rows: decisions.rows.map(() => ({ enrolled: true, filled: false, outcome: null })),
+    coverage: [{ stage: "post_graduation", buy: "available", sell: "available" }],
+  });
+  return {
+    service: "evaluate",
+    notAnEdge: true,
+    inferentialGoEnabled: false,
+    assumptionsVersion: scored.scored ? scored.assumptions.version : EXECUTION_ASSUMPTIONS.version,
+    enrolled: report.enrolled,
+  };
+}
+
+async function signSwap(
+  pool: pg.Pool,
+  clients: ExecutorClients,
+  now: Date,
+  input: {
+    mint: string;
+    purpose: "exit";
+    side: "sell";
+    runId: string;
+    reservationUsd: number;
+  },
+): Promise<ServiceReport> {
+  let wallet: Uint8Array;
+  let positionMint: Uint8Array;
+  try {
+    wallet = decodeBase58(clients.signerWallet);
+    positionMint = decodeBase58(input.mint);
+  } catch {
+    wallet = new Uint8Array();
+    positionMint = new Uint8Array();
+  }
+  const wsol = decodeBase58(WSOL_MINT);
+  const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
+  if (wallet.length !== 32 || positionMint.length !== 32) {
+    return {
+      service: "executor",
+      state: "mint_invalid",
+      mint: input.mint,
+      policyVersion: null,
+      submit: false,
+      latencyMs: null,
+    };
+  }
+  const txMessage = buildDryRunSwap({
+    wallet,
+    inputMint: positionMint,
+    outputMint: wsol,
+    inputTokenProgram: tokenProgram,
+    outputTokenProgram: tokenProgram,
+    inAmount: 1_000_000,
+    quotedOut: 1_000_000,
+    slippageBps: 50,
+    side: "sell",
+  });
+  const txMessageBase64 = Buffer.from(txMessage).toString("base64");
+  const decisionAt = Date.now();
+  const authorized = await clients.authorize({
+    intentId: input.runId,
+    mint: input.mint,
+    purpose: "exit",
+    txMessageBase64,
+    wallet: clients.signerWallet,
+    reservationUsd: input.reservationUsd,
+  });
+  const signed = authorized.ok
+    ? await clients.sign({ intentId: input.runId, txMessageBase64 })
+    : { ok: false as const, signature: null, reason: authorized.reason, submit: false as const };
+  if (signed.submit !== false) throw new Error("submission boundary refused");
+  const latencyMs = Math.max(0, Date.now() - decisionAt);
+  await pool.query(
+    `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+     values ($1,'execution',$2,$3,$4,$5)
+     on conflict (run_id, step) do update set state = excluded.state, detail = excluded.detail, recorded_at = excluded.recorded_at`,
+    [
+      input.runId,
+      input.mint,
+      signed.ok ? "authorized" : "refused",
+      `${signed.reason}:decision_to_sign_ms=${latencyMs}`,
+      now,
+    ],
+  );
+  if (signed.ok) {
+    await pool.query(
+      `insert into autobuy_intent (kind, mint, arm, stage, size_usd, quote_price, reason, simulated, created_at)
+       select 'sell', $1, 'primary', 'post_graduation', 5, null, $2, 'simulated', $3
+       where not exists (select 1 from autobuy_intent where reason = $2)`,
+      [input.mint, `${input.runId}:${signed.reason}`, now],
+    );
+  }
+  return {
+    service: "executor",
+    state: signed.reason,
+    mint: input.mint,
+    policyVersion: POLICY_VERSION,
+    submit: false,
+    latencyMs,
+  };
+}
