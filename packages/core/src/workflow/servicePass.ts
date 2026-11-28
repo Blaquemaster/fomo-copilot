@@ -165,6 +165,12 @@ export async function runExecutorOnce(
       latencyMs: null,
     };
   }
+  await pool.query(
+    `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+     values ($1,'execution',$2,'claimed','claimed',$3)
+     on conflict (run_id, step) do nothing`,
+    [runId, row.mint, input.now],
+  );
   const markRefused = async (state: string): Promise<ServiceReport> => {
     await pool.query(
       `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
