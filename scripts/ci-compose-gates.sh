@@ -484,8 +484,13 @@ echo "lost recovery ${lost_recovery}"
 echo "$lost_recovery" | grep -q 'release=false'
 echo "$lost_recovery" | grep -q 'admit=false'
 for mode in entries_paused exits_only signing_halt; do
+  case "$mode" in
+    entries_paused) pending_mint=So11111111111111111111111111111111111111112 ;;
+    exits_only) pending_mint=TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA ;;
+    signing_halt) pending_mint=ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL ;;
+  esac
   compose exec -T postgres psql -U fomo -d fomo -c "update risk_control set mode = '${mode}'"
-  compose exec -T postgres psql -U fomo -d fomo -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), 'So11111111111111111111111111111111111111112', 'post_graduation', 'wallet', 'pass', '${mode}-pending', false, false, now())"
+  compose exec -T postgres psql -U fomo -d fomo -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), '${pending_mint}', 'post_graduation', 'wallet', 'pass', '${mode}-pending', false, false, now())"
   sleep 1
   buys_mode=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
   test "$buys_mode" = "$buys_before"
@@ -498,7 +503,7 @@ docker update --restart unless-stopped fomo-ci-executor
 compose exec -T postgres psql -U fomo -d fomo -c "select pg_terminate_backend(pid) from pg_stat_activity where usename = 'fomo_exec' and query ilike 'listen%'"
 compose exec -T postgres psql -U fomo -d fomo -c "notify fomo_admission, 'not-a-real-mint'"
 compose exec -T postgres psql -U fomo -d fomo -c "notify fomo_admission, 'not-a-real-mint'"
-catchup=$(compose exec -T postgres psql -U fomo -d fomo -At -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), 'So11111111111111111111111111111111111111112', 'post_graduation', 'wallet', 'pass', 'catch-up', false, false, now()) returning id")
+catchup=$(compose exec -T postgres psql -U fomo -d fomo -At -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), 'metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s', 'post_graduation', 'wallet', 'pass', 'catch-up', false, false, now()) returning id")
 catch_step=""
 for _ in $(seq 1 20); do
   catch_step=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from workflow_step where run_id = 'exec:candidate:${catchup}' and step = 'execution'")
