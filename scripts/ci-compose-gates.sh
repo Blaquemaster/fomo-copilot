@@ -69,6 +69,13 @@ compose exec -T postgres pg_isready -U fomo -d fomo
 echo "migrate"
 compose --profile paper run --rm --no-deps --entrypoint node screener \
   --input-type=module -e 'import { createPool, migrate } from "@fomo/core"; const pool = createPool(process.env.DATABASE_URL); await migrate(pool); await pool.end();'
+docker tag "$image_id" fomo-ci-screener:latest
+echo "owner migrate command"
+compose --profile migrate run --rm --no-deps --no-build migrate | grep -q "migrate complete"
+if compose config --services | grep -qx migrate; then
+  echo "migrate service started without its profile" >&2
+  exit 1
+fi
 
 echo "stale container restart"
 compose --profile paper run -d --name fomo-ci-stale-screener --no-deps -e PAPER_ENABLED=TRUE -e ALERTS_ENABLED=yes screener
@@ -216,47 +223,8 @@ revoke insert, update, delete, truncate on table
 SQL
 
 echo "product roles on the CI database only"
-compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d fomo <<'SQL'
-drop role if exists fomo_ingest;
-drop role if exists fomo_screen;
-drop role if exists fomo_exec;
-drop role if exists fomo_auth;
-drop role if exists fomo_report;
-create role fomo_ingest login nosuperuser nocreatedb nocreaterole noinherit password 'password1';
-create role fomo_screen login nosuperuser nocreatedb nocreaterole noinherit password 'password1';
-create role fomo_exec login nosuperuser nocreatedb nocreaterole noinherit password 'password1';
-create role fomo_auth login nosuperuser nocreatedb nocreaterole noinherit password 'password1';
-create role fomo_report login nosuperuser nocreatedb nocreaterole noinherit password 'password1';
-grant connect on database fomo to fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
-grant usage on schema public to fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
-grant select, insert on table raw_events to fomo_ingest;
-grant usage, select on sequence raw_events_id_seq to fomo_ingest;
-revoke update, delete, truncate on table raw_events from fomo_ingest;
-grant select on table raw_events to fomo_screen, fomo_report;
-grant select, insert on table autobuy_intent to fomo_exec;
-grant usage, select on sequence autobuy_intent_id_seq, cash_entry_id_seq to fomo_exec;
-grant select on table raw_events, phasec_candidate, phasec_position, pump_trade to fomo_exec, fomo_ingest;
-grant select on table owner_position, pump_coin, wallet_shared_funding to fomo_ingest;
-grant select, insert, update on table
-  workflow_step, completion_decision, cash_entry, owner_position, owner_service
-  to fomo_exec;
-grant select, insert, update on table
-  minute_aggregate, social_observation, wallet_measure, wallet_evidence_report,
-  wallet_shared_funding, creator_event, raw_market_evidence, owner_service,
-  creator_launch, creator_holding, creator_sale, creator_relationship
-  to fomo_ingest;
-grant usage, select on sequence creator_event_id_seq, raw_market_evidence_id_seq to fomo_ingest;
-grant select on table risk_control to fomo_auth;
-grant select, insert on table risk_reservation to fomo_auth;
-grant select, insert, update on table risk_authorization to fomo_auth;
-revoke delete, truncate on table risk_reservation, risk_authorization from fomo_auth;
-revoke insert, update, delete, truncate on table risk_authorization, risk_reservation, risk_control from fomo_exec, fomo_ingest, fomo_report;
-grant select on table
-  workflow_step, completion_decision, cash_entry, owner_position, owner_service, owner_feed,
-  minute_aggregate, social_observation, wallet_measure, wallet_evidence_report, raw_events
-  to fomo_report;
-revoke insert, update, delete, truncate on table raw_events from fomo_exec, fomo_report, fomo_screen;
-SQL
+compose exec -T postgres psql -v ON_ERROR_STOP=1 -v role_password=password1 -v dbname=fomo -U fomo -d fomo -f - \
+  < infra/sql/fomo-product-roles.sql
 compose --profile paper run --rm --no-deps --entrypoint node \
   -e DATABASE_URL=postgres://fomo_ingest:password1@postgres:5432/fomo \
   screener --input-type=module -e "$(cat <<'JS'
@@ -283,6 +251,13 @@ try {
   updateDenied = /permission denied/i.test(String(error));
 }
 if (!updateDenied) throw new Error("fomo_ingest updated a raw event");
+let ddlDenied = false;
+try {
+  await pool.query("create table fomo_ingest_denied (id integer)");
+} catch (error) {
+  ddlDenied = /permission denied/i.test(String(error));
+}
+if (!ddlDenied) throw new Error("fomo_ingest ran migrate DDL");
 await pool.end();
 JS
 )"

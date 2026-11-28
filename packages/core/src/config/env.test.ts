@@ -31,6 +31,13 @@ describe("loadEnv", () => {
     expect(env.POSTGRES_USER).toBe("fomo");
     expect(env.THRESHOLDS_PATH).toBeUndefined();
     expect(env.BACKFILL_SLOT_MARGIN).toBe(16);
+    expect(env.INGESTOR_SKIP_MIGRATE).toBe(false);
+  });
+
+  it("skips migrate only when the flag is the word true", () => {
+    expect(loadEnv(validEnv()).INGESTOR_SKIP_MIGRATE).toBe(false);
+    expect(loadEnv(validEnv({ INGESTOR_SKIP_MIGRATE: "false" })).INGESTOR_SKIP_MIGRATE).toBe(false);
+    expect(loadEnv(validEnv({ INGESTOR_SKIP_MIGRATE: "true" })).INGESTOR_SKIP_MIGRATE).toBe(true);
   });
 
   it("defaults NODE_ENV and LOG_LEVEL when they are absent", () => {

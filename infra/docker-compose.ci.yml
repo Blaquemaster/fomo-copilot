@@ -5,6 +5,12 @@ services:
     env_file:
       - path: ${CI_APP_ENV:?set CI_APP_ENV}
         required: true
+  migrate:
+    env_file:
+      - path: ${CI_APP_ENV:?set CI_APP_ENV}
+        required: true
+    image: fomo-ci-screener:latest
+    pull_policy: never
   screener:
     env_file:
       - path: ${CI_APP_ENV:?set CI_APP_ENV}

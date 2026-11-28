@@ -33,19 +33,47 @@ The creator-event write comes back by restoring the `saveCreatorEvents` loop in 
 
 ## Least-privilege ingestor role
 
-Status: **not applied**.
+Status: **not applied**. `PERMISSIONS_APPLIED` stays false.
 
-The designated role is `fomo_ingest` in `infra/sql/fomo-product-roles.sql` and in the CI grants. CI connects as that role, inserts one `raw_events` row, and checks that an update of `raw_events` and an insert into `phasec_position` are denied. `PERMISSIONS_APPLIED` stays false. `deploy.yml` still writes `DATABASE_URL` for the application user `fomo`. The `ingestor` service in `infra/docker-compose.yml` still takes that URL. The running process also calls `migrate()`, which the least-privilege role cannot do.
+`infra/sql/fomo-product-roles.sql` names every grant. CI applies that file and does not keep a second grant list. The grants include history (`minute_aggregate`, `raw_market_evidence`), social (`social_observation`), creator (`creator_launch`, `creator_holding`, `creator_sale`, `creator_relationship`, `creator_event`), and pump (`pump_coin`, `pump_trade`, `pump_coin_stats`), plus the ingest bookkeeping tables the loop writes. `raw_events` stays append-only. `fomo_ingest` cannot create tables.
+
+The ingestor still calls `migrate()` on startup. That is the live behavior. `INGESTOR_SKIP_MIGRATE=true` skips it. The default service does not set the flag. Schema changes run as the database owner through the one-shot `migrate` service (`profiles: ["migrate"]`, `restart: "no"`, `node apps/ingestor/dist/migrate.js`). `docker compose up` does not start that profile.
+
+`deploy.yml` still writes `DATABASE_URL` for the application user `fomo`. The compose `ingestor` service still takes that URL. Postgres keeps `POSTGRES_USER` from `.env`. Do not change that variable: the postgres service interpolates it.
+
+### Prepared deploy change
+
+This is not in `.github/workflows/deploy.yml`. Do not add it on this branch.
+
+After the owner `.env` is in place, and after `infra/sql/fomo-product-roles.sql` has been applied out of band with a password that is not in git:
+
+```bash
+compose=(docker compose --env-file .env -f infra/docker-compose.yml -f infra/ingestor-image.yml)
+"${compose[@]}" --profile migrate run --rm --no-deps migrate
+"${compose[@]}" -f infra/ingestor-role.yml up -d --no-deps --no-build ingestor
+```
+
+`infra/ingestor-role.yml` is not in the repo. It would be:
+
+```yaml
+services:
+  ingestor:
+    environment:
+      POSTGRES_USER: fomo_ingest
+      POSTGRES_PASSWORD: "<the role password>"
+      DATABASE_URL: postgres://fomo_ingest:<the role password>@postgres:5432/fomo
+      INGESTOR_SKIP_MIGRATE: "true"
+```
+
+The override is only on the ingestor service. `.env` stays on `fomo`, so postgres and the migrate service stay the owner. `loadEnv` checks that `DATABASE_URL` matches `POSTGRES_USER` and `POSTGRES_PASSWORD` inside that service.
 
 ### Rollout
 
-1. Apply `infra/sql/fomo-product-roles.sql` on a copy of the database, with a password set out of band. Do not apply it on the droplet as part of this branch.
-2. Run `migrate()` once as the table owner. `fomo_ingest` must not be the migrator.
-3. Grant each table the running loop reads or writes, by name, to `fomo_ingest`. Do not use `ON ALL TABLES`. `infra/sql/fomo-product-roles.sql` grants the ingest and wallet tables. The live loop also writes history, social, creator, and pump tables. Those extra grants are in `scripts/ci-compose-gates.sh` and are not in the product SQL. Do not point the service at `fomo_ingest` until the product SQL lists every one of them.
-4. The ingestor process calls `migrate()` on startup. That stays on the owner role. Start the writing process only after migrate has finished.
-5. Start one ingestor with `DATABASE_URL` using `fomo_ingest` and confirm `current_user`, a raw insert, a denied raw update, and a denied position insert.
-6. Only after that check, point the compose `ingestor` service at that URL. `deploy.yml` must be changed in the same commit, or the generated `.env` will put the process back on `fomo`.
+1. Run `migrate` once as the owner, with the command above. Confirm the log says `migrate complete`.
+2. Apply `infra/sql/fomo-product-roles.sql` with `-v role_password=... -v dbname=fomo`. Do not apply it as part of this branch.
+3. Start one ingestor with the override and confirm `current_user` is `fomo_ingest`, a raw insert works, a raw update is denied, and a position insert is denied.
+4. Only after that check, point the deploy script at the override. Until then the running service keeps migrating as `fomo`.
 
 ### Rollback
 
-Point `DATABASE_URL` back at `fomo` and restart the ingestor. Leave the role in place. Do not drop it while a process might still be using it, and do not restore an older snapshot to undo the role.
+Remove the override file from the compose command and restart the ingestor. It returns to `fomo` and migrates on startup again. Leave the role in place. Do not drop it while a process might still be using it, and do not restore an older snapshot to undo the role.

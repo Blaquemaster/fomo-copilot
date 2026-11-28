@@ -51,6 +51,15 @@ export const envSchema = z.object({
   // enhanced is the full-program firehose and is not the default.
   HELIUS_WS_MODE: z.enum(["auto", "standard", "enhanced"]).default("auto"),
   INGEST_MODE: z.enum(["dry-run", "continuous"]).default("dry-run"),
+  /**
+   * Unset or false: the ingestor runs migrate() on startup, which is the live behavior.
+   * true: skip migrate. The owner runs apps/ingestor/dist/migrate.js first.
+   * The default service does not set this.
+   */
+  INGESTOR_SKIP_MIGRATE: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((value) => value === "true"),
   /** pump is the live source. meteora keeps the previous DBC/DAMM subscription. */
   INGEST_VENUE: z.enum(["pump", "meteora"]).default("pump"),
   /**

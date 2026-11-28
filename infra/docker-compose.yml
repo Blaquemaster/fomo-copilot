@@ -72,6 +72,40 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  migrate:
+    # One-shot schema migrate as the database owner. docker compose up does not start it.
+    # The ingestor still migrates on startup unless INGESTOR_SKIP_MIGRATE=true.
+    profiles: ["migrate"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    restart: "no"
+    command: ["node", "apps/ingestor/dist/migrate.js"]
+    env_file:
+      - path: ../.env
+        required: false
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - internal
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   # Paper trading and Telegram alerts stay off unless the deploy flag
   # ENABLE_PAPER=true is set. `docker compose up` does not start this profile.
   screener:

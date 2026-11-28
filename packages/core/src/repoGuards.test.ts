@@ -47,6 +47,21 @@ describe("repository guards", () => {
     const ingestor = compose.split(/^ {2}ingestor:/m)[1]?.split(/^ {2}[a-z]/m)[0] ?? "";
     expect(ingestor).not.toContain("passMain.js");
     expect(ingestor).not.toContain("profiles:");
+    expect(ingestor).not.toContain("INGESTOR_SKIP_MIGRATE");
+    const migrate = compose.split(/^ {2}migrate:/m)[1]?.split(/^ {2}[a-z]/m)[0] ?? "";
+    expect(migrate).toContain('profiles: ["migrate"]');
+    expect(migrate).toContain('restart: "no"');
+    expect(migrate).toContain('command: ["node", "apps/ingestor/dist/migrate.js"]');
+    const roles = readFileSync(path.join(root, "infra/sql/fomo-product-roles.sql"), "utf8");
+    const gates = readFileSync(path.join(root, "scripts/ci-compose-gates.sh"), "utf8");
+    expect(roles).toContain("minute_aggregate, social_observation, raw_market_evidence");
+    expect(roles).toContain("pump_coin, pump_trade, pump_coin_stats");
+    expect(roles).toContain("creator_launch, creator_holding, creator_sale, creator_relationship");
+    expect(gates).toContain("infra/sql/fomo-product-roles.sql");
+    expect(gates).not.toContain("create role fomo_ingest");
+    const deploy = readFileSync(path.join(root, ".github/workflows/deploy.yml"), "utf8");
+    expect(deploy).not.toContain("INGESTOR_SKIP_MIGRATE");
+    expect(deploy).not.toContain("fomo_ingest");
     for (const name of [
       "executor",
       "authorizer",

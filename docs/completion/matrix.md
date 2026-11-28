@@ -1,6 +1,6 @@
 # Completion matrix
 
-Version: 2026-11-28.5. Specification: `docs/completion/master-spec.md`.
+Version: 2026-11-28.6. Specification: `docs/completion/master-spec.md`.
 
 Status is `not built`, `partial`, or `build-complete`. Nothing below is validated. Counts at this version: 41 rows, of which 40 are build-complete, 0 are partial, and 1 is not built. The twelve scope choices are settled. No row is awaiting a decision. A build-complete row names the compose or CI entrypoint and the test that reaches it. A one-shot pass, a signer that trusts caller-supplied instructions, and a row that is only reached from `runSimulatedWorkflow` are not build-complete. Nothing here has been executed on production. Pull request #60 does not cover the later commits.
 
@@ -386,9 +386,9 @@ These rows repeat the disposition table so the matrix has one place for each par
 
 - Requirement: every process has a written list of the tables it reads and writes and the database role it uses.
 - Status: build-complete.
-- Evidence: `scripts/ci-compose-gates.sh` logs in as `fomo_ingest` and checks that it can insert `raw_events`, cannot update `raw_events`, and cannot insert `phasec_position`. The completion commands use `fomo_exec`, `fomo_auth`, and `fomo_report`. The signer has no database login. `docs/ingestor-role-rollout.md` is the high-risk switch for the default ingestor and is not applied. `deploy.yml` still writes `DATABASE_URL` for `fomo`.
-- What exists: `db/permissions.ts` lists each process, its role, and the tables it reads and writes. The signer has no login. `PERMISSIONS_APPLIED` is false. The product SQL is not applied to the droplet. The compose `ingestor` service still uses the application URL until that plan is run.
-- Remaining work: none for the role proof. Applying `fomo_ingest` to the running ingestor is the rollout in that document, and it has not been run.
+- Evidence: CI applies `infra/sql/fomo-product-roles.sql` and does not keep a second grant list. As `fomo_ingest` it inserts `raw_events`, and a raw update, a position insert, and `CREATE TABLE` are denied. Compose service `migrate` is profile `migrate`, `restart: "no"`, and runs `apps/ingestor/dist/migrate.js` as the owner. `INGESTOR_SKIP_MIGRATE` defaults off, so the ingestor service still migrates. `deploy.yml` does not set the flag and still writes `DATABASE_URL` for `fomo`. The paired override is only in `docs/ingestor-role-rollout.md`.
+- What exists: `db/permissions.ts` lists each process, its role, and the tables it reads and writes. The signer has no login. `PERMISSIONS_APPLIED` is false. The product SQL is not applied to the droplet. The compose `ingestor` service still uses the application URL.
+- Remaining work: none for the role file or the migrate split. Applying `fomo_ingest` to the running ingestor is the rollout in that document, and it has not been run.
 - Dependency: REL-005.
 - Implementation location: `packages/core/src/db/permissions.ts`, `infra/sql/fomo-product-roles.sql`.
 - Later acceptance: each process connects as its own role, and a write outside its list fails.

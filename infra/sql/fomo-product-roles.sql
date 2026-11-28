@@ -1,52 +1,144 @@
--- DO NOT APPLY to production.
+-- DO NOT APPLY to the droplet from this branch.
 -- Runtime roles do not own tables and cannot grant to themselves.
--- Permissions are named per table. Append-only tables reject update and delete.
+-- Every grant names its table. There is no ON ALL TABLES.
+-- Append-only tables reject update and delete.
 -- The signer has no database login.
+--
+-- Apply only as the table owner, after migrate:
+--   psql -v ON_ERROR_STOP=1 -v role_password='<set out of band>' -v dbname=<POSTGRES_DB> \
+--     -f infra/sql/fomo-product-roles.sql
+-- CI uses the same file. It sets role_password and dbname. It does not add grants.
 
 CREATE ROLE fomo_ingest LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
-  CONNECTION LIMIT 4 PASSWORD '<set out of band>';
+  CONNECTION LIMIT 4 PASSWORD :'role_password';
 CREATE ROLE fomo_screen LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
-  CONNECTION LIMIT 4 PASSWORD '<set out of band>';
+  CONNECTION LIMIT 4 PASSWORD :'role_password';
 CREATE ROLE fomo_exec LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
-  CONNECTION LIMIT 4 PASSWORD '<set out of band>';
+  CONNECTION LIMIT 4 PASSWORD :'role_password';
 CREATE ROLE fomo_auth LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
-  CONNECTION LIMIT 4 PASSWORD '<set out of band>';
+  CONNECTION LIMIT 4 PASSWORD :'role_password';
 CREATE ROLE fomo_report LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
-  CONNECTION LIMIT 4 PASSWORD '<set out of band>';
+  CONNECTION LIMIT 4 PASSWORD :'role_password';
 
 REVOKE CREATE ON SCHEMA public FROM fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
-GRANT CONNECT ON DATABASE <POSTGRES_DB> TO fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
+GRANT CONNECT ON DATABASE :"dbname" TO fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
 GRANT USAGE ON SCHEMA public TO fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
 
+-- Reporting reads diagnostic_spend. The table is created here so this grant has a target.
+-- infra/sql/fomo-shadow-diagnostic.sql creates the same tables for the shadow role.
+CREATE TABLE IF NOT EXISTS diagnostic_spend (
+  scope text PRIMARY KEY,
+  helius_credits bigint NOT NULL DEFAULT 0,
+  jupiter_quotes bigint NOT NULL DEFAULT 0,
+  public_rpc_calls bigint NOT NULL DEFAULT 0,
+  spent_usd_micros bigint NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS diagnostic_spend_event (
+  id bigserial PRIMARY KEY,
+  scope text NOT NULL,
+  provider text NOT NULL,
+  method text NOT NULL,
+  units bigint NOT NULL,
+  process_id text NOT NULL,
+  accepted boolean NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- fomo_ingest. raw_events stays append-only. The role cannot migrate.
 GRANT SELECT, INSERT ON TABLE raw_events TO fomo_ingest;
-GRANT SELECT ON TABLE owner_position, phasec_position TO fomo_ingest;
-GRANT SELECT, INSERT, UPDATE ON TABLE ingest_status, ingest_checkpoint, ingest_backfill TO fomo_ingest;
+GRANT USAGE, SELECT ON SEQUENCE raw_events_id_seq TO fomo_ingest;
 REVOKE UPDATE, DELETE, TRUNCATE ON TABLE raw_events FROM fomo_ingest;
 
+GRANT SELECT, INSERT, UPDATE ON TABLE
+  ingest_status, ingest_checkpoint, ingest_backfill, ingest_daily, ingest_month,
+  ingest_venue_daily, ingest_feature_daily, ingest_frame_hourly, ingest_venue_coverage,
+  ingest_coin, ingest_heap_sample, ingest_recovery_checkpoint, ingest_recall_audit
+  TO fomo_ingest;
+GRANT USAGE, SELECT ON SEQUENCE
+  ingest_backfill_id_seq, ingest_heap_sample_id_seq, ingest_recovery_checkpoint_id_seq,
+  ingest_recall_audit_id_seq
+  TO fomo_ingest;
+GRANT DELETE ON TABLE ingest_checkpoint TO fomo_ingest;
+
+GRANT SELECT, INSERT ON TABLE decode_failure TO fomo_ingest;
+GRANT USAGE, SELECT ON SEQUENCE decode_failure_id_seq TO fomo_ingest;
+
+GRANT SELECT, INSERT, UPDATE ON TABLE candidates TO fomo_ingest;
+GRANT USAGE, SELECT ON SEQUENCE candidates_id_seq TO fomo_ingest;
+
+GRANT SELECT, INSERT, UPDATE ON TABLE pump_coin, pump_trade, pump_coin_stats TO fomo_ingest;
+GRANT SELECT ON TABLE phasec_candidate, phasec_position, owner_position TO fomo_ingest;
+
+GRANT SELECT, INSERT, UPDATE ON TABLE
+  minute_aggregate, social_observation, raw_market_evidence, owner_service
+  TO fomo_ingest;
+GRANT USAGE, SELECT ON SEQUENCE raw_market_evidence_id_seq TO fomo_ingest;
+
+GRANT SELECT, INSERT, UPDATE ON TABLE
+  creator_event, creator_launch, creator_holding, creator_sale, creator_relationship
+  TO fomo_ingest;
+GRANT USAGE, SELECT ON SEQUENCE creator_event_id_seq TO fomo_ingest;
+
+GRANT SELECT, INSERT, UPDATE ON TABLE
+  wallet_measure, wallet_evidence_report, wallet_shared_funding,
+  tracked_wallet, wallet_fill, wallet_early_buy, wallet_backfill_mint, wallet_job,
+  coin_wallet_signal, coin_x_mention
+  TO fomo_ingest;
+GRANT SELECT, INSERT ON TABLE wallet_movement TO fomo_ingest;
+GRANT USAGE, SELECT ON SEQUENCE wallet_movement_id_seq TO fomo_ingest;
+REVOKE UPDATE, DELETE, TRUNCATE ON TABLE wallet_movement FROM fomo_ingest;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
+  ingest_asset, ingest_chain_checkpoint, ingest_asset_enrich, ingest_chain_event
+  TO fomo_ingest;
+GRANT SELECT, INSERT ON TABLE ingest_chain_audit TO fomo_ingest;
+GRANT USAGE, SELECT ON SEQUENCE ingest_chain_audit_id_seq TO fomo_ingest;
+
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE
+  phasec_position, phasec_candidate, phasec_alert, autobuy_intent,
+  risk_authorization, risk_reservation, risk_control, schema_migrations
+  FROM fomo_ingest;
+
+-- fomo_screen writes admissions. It does not write raw events.
 GRANT SELECT ON TABLE raw_events, pump_trade, wallet_fill, tracked_wallet TO fomo_screen;
 GRANT SELECT, INSERT ON TABLE phasec_candidate, phasec_alert TO fomo_screen;
+GRANT USAGE, SELECT ON SEQUENCE phasec_candidate_id_seq, phasec_alert_id_seq TO fomo_screen;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE raw_events FROM fomo_screen;
 
-GRANT SELECT ON TABLE phasec_candidate, phasec_position TO fomo_exec;
+-- fomo_exec. Execution-record tables stay append-only. Workflow rows are updated in place.
+GRANT SELECT ON TABLE
+  raw_events, phasec_candidate, phasec_position, pump_trade, autobuy_intent, owner_position
+  TO fomo_exec;
+GRANT SELECT, INSERT ON TABLE
+  autobuy_intent, phasec_execution, phasec_quote_attempt, phasec_quote_failure
+  TO fomo_exec;
+GRANT USAGE, SELECT ON SEQUENCE
+  autobuy_intent_id_seq, cash_entry_id_seq, phasec_quote_attempt_id_seq, phasec_quote_failure_id_seq
+  TO fomo_exec;
+REVOKE UPDATE, DELETE, TRUNCATE ON TABLE
+  autobuy_intent, phasec_execution, phasec_quote_attempt, phasec_quote_failure, raw_events
+  FROM fomo_exec;
+GRANT SELECT, INSERT, UPDATE ON TABLE
+  workflow_step, completion_decision, cash_entry, owner_position, owner_service
+  TO fomo_exec;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE
+  risk_authorization, risk_reservation, risk_control
+  FROM fomo_exec;
+
+-- fomo_auth issues one authorization and does not delete it.
 GRANT SELECT ON TABLE risk_control TO fomo_auth;
 GRANT SELECT, INSERT ON TABLE risk_reservation TO fomo_auth;
 GRANT SELECT, INSERT, UPDATE ON TABLE risk_authorization TO fomo_auth;
 REVOKE DELETE, TRUNCATE ON TABLE risk_reservation, risk_authorization FROM fomo_auth;
-GRANT INSERT ON TABLE autobuy_intent, phasec_execution, phasec_quote_attempt, phasec_quote_failure TO fomo_exec;
-REVOKE UPDATE, DELETE, TRUNCATE ON TABLE
-  autobuy_intent, phasec_execution, phasec_quote_attempt, phasec_quote_failure
-  FROM fomo_exec;
 
+-- fomo_report reads. It does not write.
 GRANT SELECT ON TABLE
   raw_events, phasec_candidate, phasec_alert, phasec_position, phasec_execution,
   autobuy_intent, diagnostic_spend, ingest_month,
   owner_service, owner_feed, owner_position, wallet_measure, wallet_movement,
   wallet_evidence_report, wallet_shared_funding, workflow_step, completion_decision,
-  cash_entry
+  cash_entry, minute_aggregate, social_observation
   TO fomo_report;
-
-GRANT INSERT ON TABLE wallet_measure, wallet_movement, wallet_evidence_report, wallet_shared_funding
-  TO fomo_ingest;
-REVOKE UPDATE, DELETE, TRUNCATE ON TABLE
-  wallet_measure, wallet_movement, wallet_evidence_report, wallet_shared_funding
-  FROM fomo_ingest;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE
+  raw_events, risk_authorization, risk_reservation, risk_control
+  FROM fomo_report;
