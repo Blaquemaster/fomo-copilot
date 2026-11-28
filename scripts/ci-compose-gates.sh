@@ -449,12 +449,25 @@ consumed_kept=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select cou
 test "$consumed_kept" = "2"
 compose exec -T postgres psql -U fomo -d fomo -c "insert into execution_checkpoint (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at) values ('partial-intent', 'signed', 'executor', 'chain-partial', 'partial', now()), ('fee-intent', 'submitted', 'executor', 'chain-fee', 'fee_only', now()), ('lost-intent', 'submitted', 'executor', 'chain-lost', 'ambiguous', now()) on conflict do nothing"
 compose exec -T postgres psql -U fomo -d fomo -c "insert into risk_reservation (id, mint, purpose, amount, created_at) values ('lost-intent', 'EGedTSu2zdFNT1k7phURksCpcwHNyxepLzSMYGApump', 'entry', 5, now()) on conflict do nothing"
-docker exec fomo-ci-reconcile node --input-type=module -e 'import { createPool, runReconcileOnce } from "@fomo/core"; const pool = createPool(process.env.DATABASE_URL); const report = await runReconcileOnce(pool, new Date()); process.stdout.write(JSON.stringify(report) + "\n"); await pool.end();'
-docker exec fomo-ci-reconcile node --input-type=module -e 'import { createPool, runReconcileOnce } from "@fomo/core"; const pool = createPool(process.env.DATABASE_URL); await runReconcileOnce(pool, new Date()); await pool.end();'
+echo "checkpoints before reconcile:"
+compose exec -T postgres psql -U fomo -d fomo -At -c "select intent_id || '|' || coalesce(outcome,'') || '|' || coalesce(chain_event_id,'') from execution_checkpoint order by intent_id"
+set +e
+reconcile_out=$(docker exec fomo-ci-reconcile node --input-type=module -e 'import { createPool, runReconcileOnce } from "@fomo/core"; const pool = createPool(process.env.DATABASE_URL); const first = await runReconcileOnce(pool, new Date()); const second = await runReconcileOnce(pool, new Date()); const seen = await pool.query("select intent_id, outcome, chain_event_id from execution_checkpoint order by 1"); const cash = await pool.query("select intent_id, kind, chain_event_id from cash_entry order by 1, 2"); const who = await pool.query("select current_user"); process.stdout.write(JSON.stringify({ first, second, who: who.rows, checkpoints: seen.rows, cash: cash.rows }) + "\n"); process.exit(0);' 2>&1)
+reconcile_status=$?
+set -e
+echo "$reconcile_out"
+echo "reconcile exec status ${reconcile_status}"
+if test "$reconcile_status" != "0"; then
+  docker logs fomo-ci-reconcile 2>&1 | tail -n 40 >&2 || true
+  exit 1
+fi
 corrections=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from cash_entry where intent_id = 'partial-intent' and kind = 'correction'")
 fees=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from cash_entry where intent_id = 'fee-intent' and kind = 'fee'")
-test "$corrections" = "1"
-test "$fees" = "1"
+echo "corrections=${corrections} fees=${fees}"
+if test "$corrections" != "1" || test "$fees" != "1"; then
+  docker logs fomo-ci-reconcile 2>&1 | tail -n 40 >&2 || true
+  exit 1
+fi
 fills=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from cash_entry where intent_id = 'fee-intent' and kind = 'fill'")
 test "$fills" = "0"
 lost=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from risk_reservation where id = 'lost-intent'")
