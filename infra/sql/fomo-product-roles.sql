@@ -126,7 +126,8 @@ GRANT SELECT, INSERT, UPDATE ON TABLE
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE
   risk_authorization, risk_reservation, risk_control
   FROM fomo_exec;
-GRANT SELECT ON TABLE risk_control, risk_reservation, risk_authorization, replay_observation
+GRANT SELECT ON TABLE
+  risk_control, risk_reservation, risk_authorization, replay_observation, execution_receipt
   TO fomo_exec;
 
 -- fomo_auth issues one authorization and does not delete it.

@@ -566,6 +566,13 @@ fi
 buys_workers=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
 test "$buys_workers" = "$buys_before"
 docker rm -f fomo-ci-executor-b >/dev/null
+compose exec -T postgres psql -U fomo -d fomo -c "insert into execution_receipt (chain_event_id, intent_id, outcome, confirmed_out, fee, recorded_at) values ('receipt-sig', 'receipt-intent', 'confirmed', 9, 2, now()) on conflict do nothing"
+docker exec fomo-ci-reconcile node --input-type=module -e 'import { createPool, runReconcileOnce } from "@fomo/core"; const pool = createPool(process.env.DATABASE_URL); await runReconcileOnce(pool, new Date()); await runReconcileOnce(pool, new Date()); process.exit(0);'
+receipt_fills=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*)::text || '|' || trunc(amount)::text from cash_entry where intent_id = 'receipt-intent' and kind = 'fill' and quantity_kind = 'confirmed' group by trunc(amount)")
+receipt_fees=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*)::text || '|' || trunc(amount)::text from cash_entry where intent_id = 'receipt-intent' and kind = 'fee' and quantity_kind = 'confirmed' group by trunc(amount)")
+echo "receipt fill ${receipt_fills} fee ${receipt_fees}"
+test "$receipt_fills" = "1|9"
+test "$receipt_fees" = "1|2"
 compose exec -T postgres psql -U fomo -d fomo <<'SQL'
 insert into replay_observation (id, observed_at, kind, quoted, simulated, confirmed) values
   ('replay-admit', '2026-02-01T00:00:00Z', 'admission', null, null, null),

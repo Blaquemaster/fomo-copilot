@@ -102,6 +102,21 @@ export class ExecutionBook {
         submittedAt: null,
       });
     }
+    if (input.side === "sell" && input.coverage.sell === "unavailable") {
+      const position = this.orders.find(
+        (order) => order.mint === input.mint && order.side === "buy" && order.reserved > 0,
+      );
+      if (position) {
+        return this.record({
+          ...input,
+          state: "exit_pending",
+          reserved: position.reserved,
+          reason: "blocked_exit",
+          signature: null,
+          submittedAt: null,
+        });
+      }
+    }
     if (input.coverage.buy === "unavailable" || input.coverage.sell === "unavailable") {
       return this.record({
         ...input,

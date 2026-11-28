@@ -39,14 +39,77 @@ export const CAPTURED_SWAP_V2 = {
   postGraduationInnerAmm: "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
 } as const;
 
+export const OUTER_PUMP_ROUTER_REASON = "outer_pump_router_unsupported" as const;
+
 export const UNSUPPORTED_ROUTES = [
   {
     id: "pump-router",
     program: CAPTURED_SWAP_V2.pumpRouter,
-    reason:
-      "absent from the four captured Swap V2 orders; an outer Pump-router transaction is not a Jupiter route",
+    reason: OUTER_PUMP_ROUTER_REASON,
+    detail:
+      "Swap V2 can return a transaction from another routing engine. An outer Pump-router transaction is not one of the tested Jupiter route or route_v2 forms, so it stays rejected.",
   },
 ] as const;
+
+const JUPITER_PROGRAM = SUPPORTED_ROUTES[0].program;
+
+/** Supported means a tested Jupiter outer instruction, not every Pump transaction. */
+export function stageCoverage(input: {
+  stage: "trench" | "near_graduation" | "post_graduation" | "second_wave";
+  buyOuterProgram: string | null;
+  sellOuterProgram: string | null;
+}): {
+  stage: (typeof input)["stage"];
+  buy: "available" | "unavailable";
+  sell: "available" | "unavailable";
+  buyReason: string | null;
+  sellReason: string | null;
+} {
+  const side = (
+    program: string | null,
+  ): { state: "available" | "unavailable"; reason: string | null } => {
+    if (program === JUPITER_PROGRAM) return { state: "available", reason: null };
+    if (program === CAPTURED_SWAP_V2.pumpRouter) {
+      return { state: "unavailable", reason: OUTER_PUMP_ROUTER_REASON };
+    }
+    return { state: "unavailable", reason: program === null ? null : "program_not_allowed" };
+  };
+  const buy = side(input.buyOuterProgram);
+  const sell = side(input.sellOuterProgram);
+  return {
+    stage: input.stage,
+    buy: buy.state,
+    sell: sell.state,
+    buyReason: buy.reason,
+    sellReason: sell.reason,
+  };
+}
+
+/** An open position with no supported sell stays on the books. */
+export function blockedExit(input: { hasPosition: boolean; sellReason: string | null }): {
+  report: "blocked_exit" | "none";
+  reason: string | null;
+  releaseReservation: false;
+  worthless: false;
+  retainInventory: boolean;
+} {
+  if (input.hasPosition && input.sellReason !== null) {
+    return {
+      report: "blocked_exit",
+      reason: input.sellReason,
+      releaseReservation: false,
+      worthless: false,
+      retainInventory: true,
+    };
+  }
+  return {
+    report: "none",
+    reason: null,
+    releaseReservation: false,
+    worthless: false,
+    retainInventory: input.hasPosition,
+  };
+}
 
 export function routeSupport(instruction: string): (typeof SUPPORTED_ROUTES)[number] | null {
   return SUPPORTED_ROUTES.find((route) => route.instruction === instruction) ?? null;

@@ -913,6 +913,14 @@ create table if not exists replay_observation (
   simulated double precision,
   confirmed double precision
 );
+create table if not exists execution_receipt (
+  chain_event_id text primary key,
+  intent_id text not null,
+  outcome text not null,
+  confirmed_out double precision,
+  fee double precision not null,
+  recorded_at timestamptz not null
+);
 create table if not exists execution_checkpoint (
   intent_id text not null,
   stage text not null,

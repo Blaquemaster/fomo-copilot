@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   appendLeg,
+  applyReceipt,
   emptyQuantities,
   expiredLeaseReleases,
   haltKeepsSubmitted,
@@ -16,7 +17,10 @@ import { parseParsedNotification } from "../ingest/decode.js";
 import {
   CAPTURED_SWAP_V2,
   authorizedPayment,
+  blockedExit,
+  OUTER_PUMP_ROUTER_REASON,
   routeSupport,
+  stageCoverage,
   SUPPORTED_ROUTES,
   UNSUPPORTED_ROUTES,
 } from "./supportedRoutes.js";
@@ -94,10 +98,93 @@ describe("swap v2 route list", () => {
     expect(routeSupport("route_v2")?.orderUrl).toContain("/swap/v2/order");
     expect(routeSupport("swap")).toBeNull();
     expect(UNSUPPORTED_ROUTES[0]?.program).toBe(CAPTURED_SWAP_V2.pumpRouter);
+    expect(UNSUPPORTED_ROUTES[0]?.reason).toBe(OUTER_PUMP_ROUTER_REASON);
     expect(CAPTURED_SWAP_V2.pumpRouterPresent).toBe(false);
     expect(CAPTURED_SWAP_V2.bondingCurveInnerAmm).toBe(
       "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
     );
+  });
+
+  it("keeps an unsupported Pump-router sell as a blocked exit", () => {
+    const jupiter = SUPPORTED_ROUTES[0]?.program ?? "";
+    const trench = stageCoverage({
+      stage: "trench",
+      buyOuterProgram: jupiter,
+      sellOuterProgram: CAPTURED_SWAP_V2.pumpRouter,
+    });
+    const graduated = stageCoverage({
+      stage: "post_graduation",
+      buyOuterProgram: jupiter,
+      sellOuterProgram: jupiter,
+    });
+    expect(trench.buy).toBe("available");
+    expect(trench.sell).toBe("unavailable");
+    expect(trench.sellReason).toBe(OUTER_PUMP_ROUTER_REASON);
+    expect(graduated.buy).toBe("available");
+    expect(graduated.sell).toBe("available");
+    const held = blockedExit({ hasPosition: true, sellReason: trench.sellReason });
+    expect(held).toEqual({
+      report: "blocked_exit",
+      reason: OUTER_PUMP_ROUTER_REASON,
+      releaseReservation: false,
+      worthless: false,
+      retainInventory: true,
+    });
+  });
+
+  it("books one confirmed fill after a lost response and a repeated receipt", () => {
+    const lost = applyReceipt([], {
+      intentId: "intent-1",
+      chainEventId: "sig-1",
+      outcome: "ambiguous",
+      confirmedOut: 9,
+      fee: 2,
+    });
+    expect(lost.releaseReservation).toBe(false);
+    expect(lost.legs).toEqual([]);
+    const first = applyReceipt(lost.legs, {
+      intentId: "intent-1",
+      chainEventId: "sig-1",
+      outcome: "confirmed",
+      confirmedOut: 9,
+      fee: 2,
+    });
+    const again = applyReceipt(first.legs, {
+      intentId: "intent-1",
+      chainEventId: "sig-1",
+      outcome: "confirmed",
+      confirmedOut: 9,
+      fee: 2,
+    });
+    const fills = again.legs.filter((leg) => leg.leg === "fill");
+    const fees = again.legs.filter((leg) => leg.leg === "fee");
+    expect(fills).toEqual([
+      {
+        intentId: "intent-1",
+        chainEventId: "sig-1",
+        leg: "fill",
+        amount: 9,
+        quantityKind: "confirmed",
+      },
+    ]);
+    expect(fees).toEqual([
+      {
+        intentId: "intent-1",
+        chainEventId: "sig-1",
+        leg: "fee",
+        amount: 2,
+        quantityKind: "confirmed",
+      },
+    ]);
+    const failed = applyReceipt([], {
+      intentId: "intent-2",
+      chainEventId: "sig-2",
+      outcome: "rejected",
+      confirmedOut: null,
+      fee: 1,
+    });
+    expect(failed.legs.map((leg) => leg.leg)).toEqual(["fee"]);
+    expect(failed.releaseReservation).toBe(true);
   });
 
   it("allows the wallet and the quoted fee account, and rejects another destination", () => {

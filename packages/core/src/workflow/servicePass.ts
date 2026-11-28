@@ -529,6 +529,38 @@ export async function runReconcileOnce(pool: pg.Pool, now: Date): Promise<Servic
   const feeOnly = await pool.query<{ intent_id: string; chain_event_id: string | null }>(
     `select intent_id, chain_event_id from execution_checkpoint where outcome = 'fee_only'`,
   );
+  const receipts = await pool.query<{
+    intent_id: string;
+    chain_event_id: string;
+    outcome: string;
+    confirmed_out: number | null;
+    fee: number;
+  }>(`select intent_id, chain_event_id, outcome, confirmed_out, fee from execution_receipt`);
+  for (const receipt of receipts.rows) {
+    if (receipt.outcome === "ambiguous") continue;
+    if (receipt.fee > 0) {
+      await writeLeg(pool, {
+        runId: receipt.intent_id,
+        intentId: receipt.intent_id,
+        chainEventId: receipt.chain_event_id,
+        kind: "fee",
+        amount: receipt.fee,
+        quantityKind: "confirmed",
+        now,
+      });
+    }
+    if (receipt.outcome === "confirmed" && receipt.confirmed_out !== null) {
+      await writeLeg(pool, {
+        runId: receipt.intent_id,
+        intentId: receipt.intent_id,
+        chainEventId: receipt.chain_event_id,
+        kind: "fill",
+        amount: receipt.confirmed_out,
+        quantityKind: "confirmed",
+        now,
+      });
+    }
+  }
   for (const fee of feeOnly.rows) {
     if (!fee.chain_event_id) continue;
     await writeLeg(pool, {

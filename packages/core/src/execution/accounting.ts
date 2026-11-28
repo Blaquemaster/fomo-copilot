@@ -64,6 +64,51 @@ export function haltKeepsSubmitted(input: { signed: boolean; submitted: boolean 
   };
 }
 
+/**
+ * One confirmed receipt writes one fill and its fee. A repeated delivery does not
+ * add another fill. A lost response writes nothing and does not release the reservation.
+ * A rejected transaction can still record the fee that was actually paid.
+ */
+export function applyReceipt(
+  legs: readonly AccountingLeg[],
+  receipt: {
+    intentId: string;
+    chainEventId: string;
+    outcome: "confirmed" | "ambiguous" | "rejected";
+    confirmedOut: number | null;
+    fee: number;
+  },
+): { legs: AccountingLeg[]; releaseReservation: boolean } {
+  if (receipt.outcome === "ambiguous") {
+    return { legs: [...legs], releaseReservation: false };
+  }
+  let next = [...legs];
+  if (receipt.fee > 0) {
+    const fee = appendLeg(next, {
+      intentId: receipt.intentId,
+      chainEventId: receipt.chainEventId,
+      leg: "fee",
+      amount: receipt.fee,
+      quantityKind: "confirmed",
+    });
+    if (fee.ok) next = fee.legs;
+  }
+  if (receipt.outcome === "confirmed" && receipt.confirmedOut !== null) {
+    const fill = appendLeg(next, {
+      intentId: receipt.intentId,
+      chainEventId: receipt.chainEventId,
+      leg: "fill",
+      amount: receipt.confirmedOut,
+      quantityKind: "confirmed",
+    });
+    if (fill.ok) next = fill.legs;
+  }
+  return {
+    legs: next,
+    releaseReservation: receipt.outcome === "confirmed" || receipt.outcome === "rejected",
+  };
+}
+
 /** An expired lease does not clear a reservation that is still uncertain. */
 export function expiredLeaseReleases(input: {
   outcome: "confirmed" | "rejected" | "ambiguous" | "expired";
