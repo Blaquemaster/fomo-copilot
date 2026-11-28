@@ -323,6 +323,20 @@ test "$fill" = "confirmed_out=null:no_fill"
 echo "$times" | grep -q 'solana-2026-11-28'
 cash=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from cash_entry where kind = 'attempt' and run_id like 'exec:candidate:%'")
 test "$cash" = "1"
+legs=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select kind || '|' || coalesce(chain_event_id,'') || '|' || coalesce(quantity_kind,'') || '|' || count(*)::text from cash_entry where intent_id like 'exec:candidate:%' group by kind, chain_event_id, quantity_kind order by kind")
+echo "$legs" | grep -qx 'attempt||quoted|1'
+fee_line=$(echo "$legs" | grep '^fee|')
+fill_line=$(echo "$legs" | grep '^fill|')
+fee_chain=${fee_line#fee|}
+fee_chain=${fee_chain%%|*}
+fill_chain=${fill_line#fill|}
+fill_chain=${fill_chain%%|*}
+test -n "$fee_chain"
+test "$fee_chain" = "$fill_chain"
+echo "$fee_line" | grep -q '|simulated|1'
+echo "$fill_line" | grep -q '|simulated|1'
+confirmed=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from cash_entry where intent_id like 'exec:candidate:%' and quantity_kind = 'confirmed'")
+test "$confirmed" = "0"
 sleep 2
 intents_again=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:candidate:%'")
 test "$intents_again" = "1"

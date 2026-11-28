@@ -207,7 +207,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: deterministic replay of a decision and its result, including duplicate delivery.
 - Status: build-complete.
-- Evidence: CI checks the candidate buy intent stays one. `appendLeg` keeps intent identity and chain-event identity apart, allows a fee and a fill on one chain event, and refuses a second fill for that event. A signature alone is not the accounting key.
+- Evidence: The executor writes an attempt with no chain event, then a fee and a fill that share the signed message as the chain event. It inserts each leg twice. CI checks each count stays 1, the fee and fill share one chain event, and none of those rows are `confirmed`. A simulated fill is not a chain fill.
 - What exists: the executor loop skips an event that already has an execution step. Ingest replay remains in `apps/ingestor/src/replay.ts`.
 - Remaining work: none for the duplicate decision. Ingest replay is unchanged.
 - Dependency: ACC-001.

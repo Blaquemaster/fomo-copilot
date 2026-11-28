@@ -14,6 +14,7 @@ import { maySubmitToNetwork } from "./contract.js";
 import { submitToLocalDouble } from "./localSubmit.js";
 import { parseParsedNotification } from "../ingest/decode.js";
 import {
+  CAPTURED_SWAP_V2,
   authorizedPayment,
   routeSupport,
   SUPPORTED_ROUTES,
@@ -92,7 +93,11 @@ describe("swap v2 route list", () => {
     }
     expect(routeSupport("route_v2")?.orderUrl).toContain("/swap/v2/order");
     expect(routeSupport("swap")).toBeNull();
-    expect(UNSUPPORTED_ROUTES[0]?.program).toBe("6Vo3245eszAb5wuqEMw8mGdbfRUdKbHhDHP5LcaGuTAB");
+    expect(UNSUPPORTED_ROUTES[0]?.program).toBe(CAPTURED_SWAP_V2.pumpRouter);
+    expect(CAPTURED_SWAP_V2.pumpRouterPresent).toBe(false);
+    expect(CAPTURED_SWAP_V2.bondingCurveInnerAmm).toBe(
+      "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+    );
   });
 
   it("allows the wallet and the quoted fee account, and rejects another destination", () => {

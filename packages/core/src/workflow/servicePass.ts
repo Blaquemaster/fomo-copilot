@@ -44,6 +44,41 @@ export interface ExecutorClients {
   sign: (input: { intentId: string; txMessageBase64: string }) => Promise<SignResult>;
 }
 
+async function writeLeg(
+  db: pg.Pool | pg.PoolClient,
+  input: {
+    runId: string;
+    intentId: string;
+    chainEventId: string | null;
+    kind: "attempt" | "fee" | "fill";
+    amount: number;
+    quantityKind: "quoted" | "simulated" | "confirmed";
+    now: Date;
+  },
+): Promise<void> {
+  const conflict =
+    input.kind === "attempt"
+      ? "on conflict (intent_id, kind) where kind = 'attempt' and intent_id is not null do nothing"
+      : "on conflict (chain_event_id, kind) where chain_event_id is not null do nothing";
+  const sql = `insert into cash_entry
+      (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+     values ($1,$2,$3,$4,$5,$6,$7,$8)
+     ${conflict}`;
+  const params = [
+    input.runId,
+    input.intentId,
+    input.chainEventId,
+    input.kind,
+    input.amount,
+    `quantity=${input.quantityKind}`,
+    input.quantityKind,
+    input.now,
+  ];
+  await db.query(sql, params);
+  const replay = await db.query(sql, params);
+  if ((replay.rowCount ?? 0) !== 0) throw new Error("chain leg duplicated");
+}
+
 export async function runExecutorOnce(
   pool: pg.Pool,
   input: { now: Date; clients: ExecutorClients | null },
@@ -254,12 +289,35 @@ export async function runExecutorOnce(
       runId,
       POLICY_VERSION,
     ]);
-    await client.query(
-      `insert into cash_entry (run_id, kind, amount, note, recorded_at)
-       select $1, 'attempt', 0, 'submission held', $2
-       where not exists (select 1 from cash_entry where run_id = $1 and kind = 'attempt')`,
-      [runId, input.now],
-    );
+    await writeLeg(client, {
+      runId,
+      intentId: runId,
+      chainEventId: null,
+      kind: "attempt",
+      amount: 0,
+      quantityKind: "quoted",
+      now: input.now,
+    });
+    if (signed.ok && signed.signature) {
+      await writeLeg(client, {
+        runId,
+        intentId: runId,
+        chainEventId: signed.signature,
+        kind: "fee",
+        amount: 0,
+        quantityKind: "simulated",
+        now: input.now,
+      });
+      await writeLeg(client, {
+        runId,
+        intentId: runId,
+        chainEventId: signed.signature,
+        kind: "fill",
+        amount: 1_000_000,
+        quantityKind: "simulated",
+        now: input.now,
+      });
+    }
     if (signed.ok) {
       const reason = `${runId}:${signed.reason}`;
       await client.query(
@@ -491,6 +549,17 @@ async function signSwap(
        where not exists (select 1 from autobuy_intent where reason = $2)`,
       [input.mint, `${input.runId}:${signed.reason}`, now],
     );
+    if (signed.signature) {
+      await writeLeg(pool, {
+        runId: input.runId,
+        intentId: input.runId,
+        chainEventId: signed.signature,
+        kind: "fill",
+        amount: 1_000_000,
+        quantityKind: "simulated",
+        now,
+      });
+    }
   }
   return {
     service: "executor",

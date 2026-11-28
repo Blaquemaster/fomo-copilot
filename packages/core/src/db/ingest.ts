@@ -898,6 +898,13 @@ create table if not exists cash_entry (
   note text not null,
   recorded_at timestamptz not null
 );
+alter table cash_entry add column if not exists intent_id text;
+alter table cash_entry add column if not exists chain_event_id text;
+alter table cash_entry add column if not exists quantity_kind text;
+create unique index if not exists cash_entry_intent_attempt_idx
+  on cash_entry (intent_id, kind) where kind = 'attempt' and intent_id is not null;
+create unique index if not exists cash_entry_chain_leg_idx
+  on cash_entry (chain_event_id, kind) where chain_event_id is not null;
 create table if not exists workflow_step (
   run_id text not null,
   step text not null,
