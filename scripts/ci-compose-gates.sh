@@ -423,6 +423,73 @@ const missing = await fetch("http://127.0.0.1:8787/api/view");
 if (missing.status !== 401) throw new Error("dashboard allowed an anonymous view");
 JS
 )"
+echo "failure, isolation, and restart checks"
+docker exec fomo-ci-executor printenv > /tmp/fomo-exec-env.txt
+grep -q '^SIGNER_TOKEN=' /tmp/fomo-exec-env.txt
+if grep -q 'fomo-test-signer-2026-11-28-seed' /tmp/fomo-exec-env.txt; then
+  echo "executor can read the signer seed" >&2
+  exit 1
+fi
+docker exec fomo-ci-signer printenv > /tmp/fomo-signer-env.txt
+if grep -q '^DATABASE_URL=' /tmp/fomo-signer-env.txt; then
+  echo "signer has a database login" >&2
+  exit 1
+fi
+docker exec fomo-ci-executor node --input-type=module -e 'const response = await fetch("http://127.0.0.1:8790/sign"); if (response.status !== 401) throw new Error(String(response.status));'
+denied_policy=$(compose exec -T postgres psql -U fomo_exec -d fomo -At -c "update risk_control set mode = 'signing_halt'" 2>&1 || true)
+echo "$denied_policy" | grep -q 'permission denied'
+buys_before=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
+compose exec -T postgres psql -U fomo -d fomo -c "notify fomo_admission, 'not-a-real-mint'"
+compose exec -T postgres psql -U fomo -d fomo -c "update risk_control set mode = 'signing_halt', bankroll = 10"
+compose exec -T postgres psql -U fomo -d fomo -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), 'EGedTSu2zdFNT1k7phURksCpcwHNyxepLzSMYGApump', 'post_graduation', 'wallet', 'pass', 'second-worker', false, false, now())"
+sleep 2
+buys_after=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
+test "$buys_before" = "$buys_after"
+consumed_kept=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from risk_authorization where consumed_at is not null")
+test "$consumed_kept" = "2"
+compose exec -T postgres psql -U fomo -d fomo -c "insert into execution_checkpoint (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at) values ('partial-intent', 'signed', 'executor', 'chain-partial', 'partial', now()), ('fee-intent', 'submitted', 'executor', 'chain-fee', 'fee_only', now()), ('lost-intent', 'submitted', 'executor', 'chain-lost', 'ambiguous', now()) on conflict do nothing"
+compose exec -T postgres psql -U fomo -d fomo -c "insert into risk_reservation (id, mint, purpose, amount, created_at) values ('lost-intent', 'EGedTSu2zdFNT1k7phURksCpcwHNyxepLzSMYGApump', 'entry', 5, now()) on conflict do nothing"
+for _ in $(seq 1 15); do
+  corrections=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from cash_entry where intent_id = 'partial-intent' and kind = 'correction'")
+  fees=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from cash_entry where intent_id = 'fee-intent' and kind = 'fee'")
+  if test "$corrections" = "1" && test "$fees" = "1"; then
+    break
+  fi
+  sleep 1
+done
+test "$corrections" = "1"
+test "$fees" = "1"
+fills=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from cash_entry where intent_id = 'fee-intent' and kind = 'fill'")
+test "$fills" = "0"
+lost=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from risk_reservation where id = 'lost-intent'")
+test "$lost" = "1"
+docker update --restart unless-stopped fomo-ci-executor >/dev/null
+docker kill fomo-ci-executor >/dev/null
+for _ in $(seq 1 20); do
+  if test "$(docker inspect -f '{{.State.Running}}' fomo-ci-executor)" = "true"; then
+    break
+  fi
+  sleep 1
+done
+test "$(docker inspect -f '{{.State.Running}}' fomo-ci-executor)" = "true"
+buys_restart=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
+test "$buys_restart" = "$buys_before"
+image=$(compose images -q screener)
+docker run -d --name fomo-ci-executor-b --network container:fomo-ci-executor --entrypoint node \
+  -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
+  -e SIGNER_URL=http://127.0.0.1:8790 \
+  -e AUTHORIZER_URL=http://127.0.0.1:8791 \
+  -e SIGNER_TOKEN=ci-signer-token \
+  -e AUTHORIZER_TOKEN=ci-authorizer-token \
+  -e SIGNER_PUBLIC_KEY=99Fj2XCzfnUfeVwUJsirvcuNpiMw7HKe54nu4zsPye9j \
+  -e AUTOBUY_MODE=dry_run \
+  -e WORKER_ID=worker-b \
+  "$image" apps/ingestor/dist/serviceLoop.js executor
+sleep 2
+buys_workers=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
+test "$buys_workers" = "$buys_before"
+docker rm -f fomo-ci-executor-b >/dev/null
+compose exec -T postgres psql -U fomo -d fomo -c "update risk_control set mode = 'open', bankroll = 20"
 docker stop fomo-ci-executor fomo-ci-signer fomo-ci-authorizer fomo-ci-reconcile fomo-ci-history fomo-ci-social fomo-ci-creator fomo-ci-wallet fomo-ci-evaluate fomo-ci-dashboard >/dev/null
 docker rm -f fomo-ci-executor fomo-ci-signer fomo-ci-authorizer fomo-ci-reconcile fomo-ci-history fomo-ci-social fomo-ci-creator fomo-ci-wallet fomo-ci-evaluate fomo-ci-dashboard >/dev/null
 
@@ -1021,5 +1088,58 @@ test "$tree_code" -ne 0
 echo "abort when a deploy is already queued"
 bash scripts/pre-merge-deploy-check.sh
 bash scripts/verify-release-pins.sh
+
+echo "deploy account cannot rewrite the schema baseline"
+set +e
+sudo -u fomo-deploy bash -c "echo blocked >> '$root/infra/db/production-baseline.txt'" >/tmp/fomo-deploy-write.txt 2>&1
+write_code=$?
+set -e
+test "$write_code" -ne 0
+sudo -u fomo-deploy env PATH="$PATH" node scripts/check-deploy-triggers.mjs
+sudo -u fomo-deploy bash scripts/halt-on-schema-drift.sh --applied infra/db/production-baseline.txt
+
+echo "isolated staging rehearsal on a throwaway database"
+stage_env=$(mktemp)
+cat >"$stage_env" <<'EOF'
+POSTGRES_USER=fomo
+POSTGRES_PASSWORD=password1
+POSTGRES_DB=fomo
+DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo
+INGEST_ROLE_PASSWORD=password1
+INGEST_DATABASE_URL=postgres://fomo_ingest:password1@postgres:5432/fomo
+HELIUS_API_KEY=ci-fake-helius
+EOF
+docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml up -d postgres
+for _ in $(seq 1 30); do
+  if docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml exec -T postgres pg_isready -U fomo -d fomo; then
+    break
+  fi
+  sleep 1
+done
+stage_net=$(docker inspect -f '{{range $name, $net := .NetworkSettings.Networks}}{{$name}}{{end}}' fomo-stage-postgres-1)
+docker run --rm --network "$stage_net" \
+  -e DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo \
+  -e POSTGRES_USER=fomo \
+  -e POSTGRES_PASSWORD=password1 \
+  -e POSTGRES_DB=fomo \
+  -e HELIUS_API_KEY=ci-fake-helius \
+  --entrypoint node "$image" apps/ingestor/dist/migrate.js
+docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml exec -T postgres \
+  psql -v ON_ERROR_STOP=1 -v role_password=password1 -v dbname=fomo -U fomo -d fomo -f - \
+  < infra/sql/fomo-product-roles.sql
+docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml exec -T postgres \
+  psql -U fomo -d fomo -c "insert into raw_events (signature, event_index, slot, program_id, event_kind, mint, payload, byte_length, received_at) values ('stage-marker', 0, 1, 'prog', 'pump_create', 'mint-stage', '{}', 2, now())"
+docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml exec -T postgres \
+  pg_dump -U fomo -d fomo --data-only -t raw_events > /tmp/fomo-stage.sql
+docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml exec -T postgres \
+  psql -U fomo -d fomo -c "delete from raw_events where signature = 'stage-marker'"
+docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml exec -T postgres \
+  psql -v ON_ERROR_STOP=1 -U fomo -d fomo -f - < /tmp/fomo-stage.sql
+stage_rows=$(docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml exec -T postgres \
+  psql -U fomo -d fomo -At -c "select count(*) from raw_events where signature = 'stage-marker'")
+test "$stage_rows" = "1"
+docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml down -v
+rm -f "$stage_env" /tmp/fomo-stage.sql
+echo "production backup rehearsal outstanding: no sanitized backup was provided"
 
 echo "compose gates passed"

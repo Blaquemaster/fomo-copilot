@@ -50,7 +50,7 @@ async function writeLeg(
     runId: string;
     intentId: string;
     chainEventId: string | null;
-    kind: "attempt" | "fee" | "fill";
+    kind: "attempt" | "fee" | "fill" | "correction";
     amount: number;
     quantityKind: "quoted" | "simulated" | "confirmed";
     now: Date;
@@ -298,6 +298,13 @@ export async function runExecutorOnce(
       quantityKind: "quoted",
       now: input.now,
     });
+    await client.query(
+      `insert into execution_checkpoint
+         (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
+       values ($1,'signed',$2,$3,'none',$4)
+       on conflict (intent_id, stage) do nothing`,
+      [runId, "executor", signed.ok ? signed.signature : null, input.now],
+    );
     if (signed.ok && signed.signature) {
       await writeLeg(client, {
         runId,
@@ -371,6 +378,36 @@ export async function runReconcileOnce(pool: pg.Pool, now: Date): Promise<Servic
      on conflict (run_id, step) do update set state = 'held', detail = 'submission_boundary_held', recorded_at = excluded.recorded_at`,
     [row.run_id, row.mint, now],
   );
+  const partial = await pool.query<{ intent_id: string; chain_event_id: string | null }>(
+    `select intent_id, chain_event_id from execution_checkpoint where outcome = 'partial'`,
+  );
+  for (const correction of partial.rows) {
+    if (!correction.chain_event_id) continue;
+    await writeLeg(pool, {
+      runId: correction.intent_id,
+      intentId: correction.intent_id,
+      chainEventId: correction.chain_event_id,
+      kind: "correction",
+      amount: 1,
+      quantityKind: "simulated",
+      now,
+    });
+  }
+  const feeOnly = await pool.query<{ intent_id: string; chain_event_id: string | null }>(
+    `select intent_id, chain_event_id from execution_checkpoint where outcome = 'fee_only'`,
+  );
+  for (const fee of feeOnly.rows) {
+    if (!fee.chain_event_id) continue;
+    await writeLeg(pool, {
+      runId: fee.intent_id,
+      intentId: fee.intent_id,
+      chainEventId: fee.chain_event_id,
+      kind: "fee",
+      amount: 1,
+      quantityKind: "simulated",
+      now,
+    });
+  }
   return {
     service: "reconcile",
     state: "held",

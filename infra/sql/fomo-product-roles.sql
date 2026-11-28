@@ -120,7 +120,8 @@ REVOKE UPDATE, DELETE, TRUNCATE ON TABLE
   autobuy_intent, phasec_execution, phasec_quote_attempt, phasec_quote_failure, raw_events
   FROM fomo_exec;
 GRANT SELECT, INSERT, UPDATE ON TABLE
-  workflow_step, completion_decision, cash_entry, owner_position, owner_service
+  workflow_step, completion_decision, cash_entry, owner_position, owner_service,
+  execution_checkpoint
   TO fomo_exec;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE
   risk_authorization, risk_reservation, risk_control
