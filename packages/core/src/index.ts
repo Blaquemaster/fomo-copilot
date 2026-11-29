@@ -295,6 +295,7 @@ export {
   recordParkedStrategies,
   recordUnknownScreen,
   recoverDurable,
+  startupControlMode,
   runCreatorOnce,
   runEvaluationOnce,
   runExecutorOnce,

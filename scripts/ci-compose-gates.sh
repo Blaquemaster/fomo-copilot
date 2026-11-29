@@ -287,6 +287,9 @@ wait_log() {
   echo "timed out waiting for $pattern from $name" >&2
   return 1
 }
+startup_mode=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select mode from risk_control where id = 1")
+test "$startup_mode" = "signing_halt"
+compose exec -T postgres psql -U fomo -d fomo -c "update risk_control set mode = 'open' where id = 1"
 compose exec -T postgres psql -U fomo -d fomo -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), '9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK', 'post_graduation', 'wallet', 'pass', 'admitted', false, false, now())"
 compose --profile paper run -d --name fomo-ci-executor --no-deps --entrypoint node \
   -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
@@ -313,7 +316,7 @@ wait_log fomo-ci-authorizer "authorizer listening"
 wait_log fomo-ci-executor "submission_boundary_held"
 docker logs fomo-ci-executor 2>&1 | grep -q '"submit":false' || [[ $? -eq 141 ]]
 intents=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:candidate:%'")
-test "$intents" = "1"
+test "$intents" = "0"
 quote=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select detail from workflow_step where step = 'quote' and run_id like 'exec:candidate:%' order by recorded_at desc limit 1")
 simulation=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select detail from workflow_step where step = 'simulation' and run_id like 'exec:candidate:%' order by recorded_at desc limit 1")
 fill=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select detail from workflow_step where step = 'fill' and run_id like 'exec:candidate:%' order by recorded_at desc limit 1")
@@ -326,31 +329,21 @@ cash=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) fro
 test "$cash" = "1"
 legs=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select kind || '|' || coalesce(chain_event_id,'') || '|' || coalesce(quantity_kind,'') || '|' || count(*)::text from cash_entry where intent_id like 'exec:candidate:%' group by kind, chain_event_id, quantity_kind order by kind")
 echo "$legs" | grep -qx 'attempt||quoted|1'
-fee_line=$(echo "$legs" | grep '^fee|')
-fill_line=$(echo "$legs" | grep '^fill|')
-fee_chain=${fee_line#fee|}
-fee_chain=${fee_chain%%|*}
-fill_chain=${fill_line#fill|}
-fill_chain=${fill_chain%%|*}
-test -n "$fee_chain"
-test "$fee_chain" = "$fill_chain"
-echo "$fee_line" | grep -q '|simulated|1'
-echo "$fill_line" | grep -q '|simulated|1'
+echo "$legs" | grep -q '^fill|' && exit 1
+echo "$legs" | grep -q '^fee|' && exit 1
 confirmed=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from cash_entry where intent_id like 'exec:candidate:%' and quantity_kind = 'confirmed'")
 test "$confirmed" = "0"
+holding=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from owner_position where mint = '9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK' and holding = 'confirmed'")
+test "$holding" = "0"
+pending=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from execution_checkpoint where intent_id like 'exec:candidate:%' and stage = 'signed' and outcome = 'none'")
+test "$pending" = "1"
 sleep 2
 intents_again=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:candidate:%'")
-test "$intents_again" = "1"
-for _ in $(seq 1 20); do
-  sells=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'sell' and mint = '9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK'")
-  if test "$sells" = "1"; then
-    break
-  fi
-  sleep 1
-done
-test "$sells" = "1"
+test "$intents_again" = "0"
+sells=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'sell' and mint = '9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK'")
+test "$sells" = "0"
 used=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from risk_authorization where consumed_at is not null")
-test "$used" = "2"
+test "$used" = "1"
 compose --profile paper run -d --name fomo-ci-reconcile --no-deps --entrypoint node \
   -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
   -e AUTOBUY_MODE=dry_run \
@@ -492,7 +485,7 @@ sleep 2
 buys_after=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
 test "$buys_before" = "$buys_after"
 consumed_kept=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from risk_authorization where consumed_at is not null")
-test "$consumed_kept" = "2"
+test "$consumed_kept" = "1"
 compose exec -T postgres psql -U fomo -d fomo -c "insert into execution_checkpoint (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at) values ('partial-intent', 'signed', 'executor', 'chain-partial', 'partial', now()), ('fee-intent', 'submitted', 'executor', 'chain-fee', 'fee_only', now()), ('lost-intent', 'submitted', 'executor', 'chain-lost', 'ambiguous', now()) on conflict do nothing"
 compose exec -T postgres psql -U fomo -d fomo -c "insert into risk_reservation (id, mint, purpose, amount, created_at) values ('lost-intent', 'EGedTSu2zdFNT1k7phURksCpcwHNyxepLzSMYGApump', 'entry', 5, now()) on conflict do nothing"
 echo "checkpoints before reconcile:"

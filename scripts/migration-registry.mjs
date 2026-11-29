@@ -33,7 +33,7 @@ const required = [
 const tail = ids.slice(ids.indexOf("031_run_identity"));
 if (tail.join(",") !== required.join(",")) {
   process.stderr.write(
-    "sequence stopped: migrations 031 through 035 are missing or out of order\n",
+    "sequence stopped: migrations 031 through 036 are missing or out of order\n",
   );
   process.exit(1);
 }

@@ -3,6 +3,7 @@ import {
   runCreatorOnce,
   runEvaluationOnce,
   recoverDurable,
+  startupControlMode,
   runExecutorOnce,
   runHistoryOnce,
   runReconcileOnce,
@@ -72,6 +73,12 @@ if (listener) {
       listener.release(error);
     }
   });
+}
+if (kind === "executor") {
+  const mode = await startupControlMode(pool);
+  process.stdout.write(
+    `${JSON.stringify({ service: "executor", state: "startup", mode, submit: false })}\n`,
+  );
 }
 try {
   while (!abort.signal.aborted) {

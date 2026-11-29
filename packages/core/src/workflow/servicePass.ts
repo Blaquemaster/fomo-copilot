@@ -104,6 +104,7 @@ export async function runExecutorOnce(
     };
   }
   const mode = await readControlMode(pool);
+  const workerId = process.env["WORKER_ID"] ?? "executor";
   const openExit = await pool.query<{ mint: string }>(
     `select mint from owner_position p
      where p.holding = 'confirmed'
@@ -114,6 +115,11 @@ export async function runExecutorOnce(
        and not exists (
          select 1 from execution_park k
          where k.mint = p.mint and k.retry_at > $1
+       )
+       and not exists (
+         select 1 from execution_checkpoint c
+         where c.intent_id = 'exit:' || p.mint
+           and c.stage in ('signed', 'submitted', 'ambiguous')
        )
      order by observed_at asc
      limit 1`,
@@ -141,8 +147,23 @@ export async function runExecutorOnce(
          select 1 from workflow_step w
          where w.mint = c.mint and w.step = 'execution'
        )
+       and not exists (
+         select 1 from execution_checkpoint k
+         where k.intent_id = 'exec:candidate:' || c.id::text
+           and k.stage = 'reserved'
+           and k.worker_id is not null
+           and k.worker_id <> $1
+       )
+       and (
+         $2 <> 'signing_halt'
+         or not exists (
+           select 1 from workflow_step w
+           where w.mint = c.mint and w.step = 'opportunity' and w.detail = 'signing_halt'
+         )
+       )
      order by pass_at asc
      limit 1`,
+    [workerId, mode],
   );
   const row = found.rows[0];
   if (!row || finishedMints.has(row.mint)) {
@@ -171,7 +192,6 @@ export async function runExecutorOnce(
       latencyMs: null,
     };
   }
-  const workerId = process.env["WORKER_ID"] ?? "executor";
   const runId = `exec:candidate:${row.signature}`;
   await pool.query(
     `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
@@ -407,6 +427,11 @@ const STAGES = new Set<CheckpointStage>([
 ]);
 const OUTCOMES = new Set(["none", "ambiguous", "confirmed", "rejected", "partial", "fee_only"]);
 
+/** The process reads its control before signing. A failed read stays halted. */
+export async function startupControlMode(pool: pg.Pool): Promise<RiskMode> {
+  return readControlMode(pool);
+}
+
 async function readControlMode(pool: pg.Pool): Promise<RiskMode> {
   try {
     const control = await pool.query<{ mode: string }>(
@@ -465,8 +490,16 @@ export async function recordFillInventory(
     `insert into owner_position (mint, reserved, observed_at, holding, quantity)
      values ($1,0,$2,$3,$4)
      on conflict (mint) do update
-       set holding = excluded.holding,
-           quantity = excluded.quantity,
+       set holding = case
+             when owner_position.holding = 'confirmed' and excluded.holding <> 'confirmed'
+               then owner_position.holding
+             else excluded.holding
+           end,
+           quantity = case
+             when owner_position.holding = 'confirmed' and excluded.holding <> 'confirmed'
+               then owner_position.quantity
+             else excluded.quantity
+           end,
            observed_at = excluded.observed_at`,
     [input.mint, input.now, input.kind, input.quantity],
   );
