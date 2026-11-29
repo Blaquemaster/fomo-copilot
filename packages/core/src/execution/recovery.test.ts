@@ -47,6 +47,18 @@ describe("recovery", () => {
     });
     expect(expired.admitNewEntry).toBe(false);
     expect(expired.keepSignature).toBe(true);
+    expect(expired.submitReplacement).toBe(false);
+    const refused = recoverExecution({
+      stage: "failed",
+      mode: "open",
+      outcome: "rejected",
+      authorizationExpired: false,
+      alreadySigned: false,
+      alreadySubmitted: false,
+    });
+    expect(refused.releaseReservation).toBe(true);
+    expect(refused.submitReplacement).toBe(false);
+    expect(refused.keepSignature).toBe(false);
     const paused = recoverExecution({
       stage: "reserved",
       mode: "entries_paused",

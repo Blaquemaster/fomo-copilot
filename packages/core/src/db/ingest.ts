@@ -1255,9 +1255,13 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         reason text not null,
         retry_when text not null,
         retry_at timestamptz,
-        recorded_at timestamptz not null
+        recorded_at timestamptz not null,
+        resolved_at timestamptz
       )
     `);
+    await client.query(
+      "alter table execution_park add column if not exists resolved_at timestamptz",
+    );
     await client.query(
       "alter table owner_position add column if not exists holding text not null default 'none'",
     );
@@ -1270,7 +1274,6 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       where id = 1
         and mode = 'open'
         and not exists (select 1 from execution_receipt)
-        and not exists (select 1 from autobuy_intent)
     `);
     await client.query(`
       do $$

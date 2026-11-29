@@ -66,7 +66,10 @@ const fail = (message) => {
 };
 if (doc.repository !== repository) fail("artifact is for a different repository");
 if (String(doc.runId) !== runId) fail("artifact is from a different run");
-if (doc.artifactId !== "pending-upload" && String(doc.artifactId) !== artifactId) {
+if (doc.artifactId === "pending-upload") fail("artifact id is a placeholder");
+const provenance = `run:${doc.runId}:attempt:${doc.runAttempt}:archive:${doc.ociArchiveSha256}`;
+if (doc.provenance !== provenance) fail("artifact provenance does not match the handoff fields");
+if (String(doc.artifactId) !== artifactId && doc.artifactId !== provenance) {
   fail("artifact id does not match");
 }
 if (doc.ociArchiveSha256 !== checksum) fail("OCI archive checksum does not match");

@@ -102,3 +102,4 @@ jobs:
             release-oci.tar
             release-digest.json
             release-handoff.json
+            release-migrations.json

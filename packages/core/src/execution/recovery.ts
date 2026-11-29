@@ -1,7 +1,7 @@
 import type { RiskMode } from "./ledger.js";
 
 export type CheckpointStage =
-  "reserved" | "authorized" | "signed" | "submitted" | "confirmed" | "ambiguous";
+  "reserved" | "authorized" | "signed" | "submitted" | "confirmed" | "ambiguous" | "failed";
 
 export interface RecoveryDecision {
   releaseReservation: boolean;
@@ -26,16 +26,25 @@ export function recoverExecution(input: {
 }): RecoveryDecision {
   const halt = input.mode === "signing_halt";
   const entriesClosed = input.mode === "entries_paused" || input.mode === "exits_only" || halt;
+  const failed = input.stage === "failed" || input.outcome === "rejected";
   const uncertain =
-    input.outcome === "ambiguous" || input.stage === "ambiguous" || input.stage === "submitted";
-  const releaseReservation = input.outcome === "rejected" || input.outcome === "confirmed";
+    !failed &&
+    (input.outcome === "ambiguous" || input.stage === "ambiguous" || input.stage === "submitted");
+  const signedKept = input.alreadySigned && input.stage === "signed";
+  const releaseReservation =
+    input.outcome === "rejected" || input.outcome === "confirmed" || failed;
   return {
-    releaseReservation: releaseReservation && !uncertain,
+    releaseReservation: failed || (releaseReservation && !uncertain),
     submitReplacement:
-      !uncertain && !input.alreadySubmitted && !halt && input.outcome !== "partial",
-    keepSignature: input.alreadySigned,
-    keepSubmission: input.alreadySubmitted,
-    admitNewEntry: !entriesClosed && !input.authorizationExpired,
+      !failed &&
+      !signedKept &&
+      !uncertain &&
+      !input.alreadySubmitted &&
+      !halt &&
+      input.outcome !== "partial",
+    keepSignature: input.alreadySigned && !failed,
+    keepSubmission: input.alreadySubmitted && !failed,
+    admitNewEntry: !failed && !entriesClosed && !input.authorizationExpired,
   };
 }
 

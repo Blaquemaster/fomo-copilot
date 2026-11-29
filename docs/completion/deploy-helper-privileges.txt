@@ -1,0 +1,19 @@
+Constrained deploy helper, distinct from the export-only fomo-export-helper.
+
+sudoers:
+fomo-deploy ALL=(root) NOPASSWD: /usr/local/lib/fomo/fomo-deploy-helper
+
+The helper accepts exactly one argument, and only these commands:
+rehearse
+backup
+promote
+install-rollback
+preflight
+report
+diagnostic-status
+diagnostic-start
+diagnostic-stop
+migrate
+
+Export sudoers stay separate:
+fomo-deploy ALL=(root) NOPASSWD: /usr/local/sbin/fomo-export-helper health, /usr/local/sbin/fomo-export-helper create-role, /usr/local/sbin/fomo-export-helper export-bundle, /usr/local/sbin/fomo-export-helper remove-role

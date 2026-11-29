@@ -114,7 +114,7 @@ export async function runExecutorOnce(
        )
        and not exists (
          select 1 from execution_park k
-         where k.mint = p.mint and k.retry_at > $1
+         where k.mint = p.mint and k.resolved_at is null
        )
        and not exists (
          select 1 from execution_checkpoint c
@@ -123,7 +123,6 @@ export async function runExecutorOnce(
        )
      order by observed_at asc
      limit 1`,
-    [input.now],
   );
   const exitMint = openExit.rows[0]?.mint;
   if (exitMint && mode !== "signing_halt") {
@@ -138,8 +137,13 @@ export async function runExecutorOnce(
   if (exitMint && mode === "signing_halt") {
     await parkBlocked(pool, exitMint, "signing_halt", "control_leaves_signing_halt", input.now);
   }
-  const found = await pool.query<{ mint: string; signature: string; received_at: Date }>(
-    `select mint, id::text as signature, pass_at as received_at
+  const found = await pool.query<{
+    mint: string;
+    signature: string;
+    received_at: Date;
+    stage: string;
+  }>(
+    `select mint, id::text as signature, pass_at as received_at, stage
      from phasec_candidate c
      where verdict = 'pass'
        and recorded_only = false
@@ -233,6 +237,13 @@ export async function runExecutorOnce(
       [runId, row.mint, state, input.now],
     );
     await pool.query("delete from risk_reservation where id = $1", [runId]);
+    await pool.query(
+      `insert into execution_checkpoint
+         (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
+       values ($1,'failed','executor',null,'rejected',$2)
+       on conflict (intent_id, stage) do nothing`,
+      [runId, input.now],
+    );
     return {
       service: "executor",
       state,
@@ -253,12 +264,17 @@ export async function runExecutorOnce(
     fresh: true,
   });
   const allowed = positionWriteAllowed(policy);
-  const stage = stageAdmission("post_graduation", size.state === "ready" && allowed.written);
+  const candidateStage = row.stage === "second_wave" ? "second_wave" : "post_graduation";
+  const stage = stageAdmission(candidateStage, size.state === "ready" && allowed.written);
   const admission = allowed.written
     ? admitOne({
         signals: [
-          { mint: row.mint, stage: "post_graduation", owner: "primary", amount: 5 },
-          { mint: row.mint, stage: "second_wave", owner: "second", amount: 5 },
+          {
+            mint: row.mint,
+            stage: candidateStage,
+            owner: candidateStage === "second_wave" ? "second" : "primary",
+            amount: 5,
+          },
         ],
         bankroll: 20,
         exitReserve: 5,
@@ -329,12 +345,12 @@ export async function runExecutorOnce(
       `${times.chainAt}|${times.observedAt}|${times.decisionAt}|${times.parserVersion}`,
     ],
     ["late_event", late ? "ready" : "unavailable", "backfill_after_decision"],
-    ["stage", stage.readiness, stage.open ? "post_graduation" : "not_opened"],
+    ["stage", stage.readiness, candidateStage],
     ["decision", allowed.written ? "ready" : "unavailable", POLICY_VERSION],
     [
       "admission",
       admission?.admitted ? "ready" : "unavailable",
-      admission?.rejected[0]?.reason ?? "none",
+      admission?.admitted?.signal.stage ?? admission?.rejected[0]?.reason ?? "none",
     ],
     [
       "quote",
@@ -392,9 +408,15 @@ export async function runExecutorOnce(
     await client.query(
       `insert into execution_checkpoint
          (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
-       values ($1,'signed',$2,$3,'none',$4)
+       values ($1,$2,'executor',$3,$4,$5)
        on conflict (intent_id, stage) do nothing`,
-      [runId, "executor", signed.ok ? signed.signature : null, input.now],
+      [
+        runId,
+        signed.ok ? "signed" : "failed",
+        signed.ok ? signed.signature : null,
+        signed.ok ? "none" : "rejected",
+        input.now,
+      ],
     );
     if (!signed.ok) {
       await client.query("delete from risk_reservation where id = $1", [runId]);
@@ -424,6 +446,7 @@ const STAGES = new Set<CheckpointStage>([
   "submitted",
   "confirmed",
   "ambiguous",
+  "failed",
 ]);
 const OUTCOMES = new Set(["none", "ambiguous", "confirmed", "rejected", "partial", "fee_only"]);
 
@@ -455,8 +478,19 @@ async function parkBlocked(
      values ($1,$2,$3,$4,$5,$6)
      on conflict (intent_id) do update
        set reason = excluded.reason, retry_when = excluded.retry_when,
-           retry_at = excluded.retry_at, recorded_at = excluded.recorded_at`,
+           retry_at = excluded.retry_at, recorded_at = excluded.recorded_at
+       where execution_park.resolved_at is null`,
     [`park:${mint}`, mint, reason, retryWhen, new Date(now.getTime() + 60_000), now],
+  );
+}
+
+/** Keeps the historical block and stops it from scheduling another attempt. */
+export async function resolvePark(pool: pg.Pool, mint: string, now: Date): Promise<void> {
+  await pool.query(
+    `update execution_park
+     set resolved_at = $2
+     where mint = $1 and resolved_at is null`,
+    [mint, now],
   );
 }
 
@@ -503,6 +537,16 @@ export async function recordFillInventory(
            observed_at = excluded.observed_at`,
     [input.mint, input.now, input.kind, input.quantity],
   );
+  const stage = await pool.query<{ detail: string }>(
+    `select detail from workflow_step where mint = $1 and step = 'stage' order by recorded_at desc limit 1`,
+    [input.mint],
+  );
+  await pool.query(
+    `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+     values ($1,'accounting',$2,'recorded',$3,$4)
+     on conflict (run_id, step) do update set detail = excluded.detail, recorded_at = excluded.recorded_at`,
+    [input.runId, input.mint, stage.rows[0]?.detail ?? input.kind, input.now],
+  );
   return "recorded";
 }
 
@@ -527,7 +571,19 @@ export async function recoverDurable(pool: pg.Pool, now: Date): Promise<void> {
     stage: string;
     outcome: string | null;
     chain_event_id: string | null;
-  }>("select intent_id, stage, outcome, chain_event_id from execution_checkpoint");
+  }>(
+    `select intent_id, stage, outcome, chain_event_id from execution_checkpoint
+     order by case stage
+       when 'reserved' then 1
+       when 'authorized' then 2
+       when 'signed' then 3
+       when 'submitted' then 4
+       when 'ambiguous' then 5
+       when 'confirmed' then 6
+       when 'failed' then 7
+       else 0
+     end`,
+  );
   for (const row of checkpoints.rows) {
     if (!STAGES.has(row.stage as CheckpointStage)) continue;
     const stage = row.stage as CheckpointStage;
@@ -543,7 +599,8 @@ export async function recoverDurable(pool: pg.Pool, now: Date): Promise<void> {
     await pool.query(
       `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
        values ($1,'recovery','recovery',$2,$3,$4)
-       on conflict (run_id, step) do nothing`,
+       on conflict (run_id, step) do update
+         set state = excluded.state, detail = excluded.detail, recorded_at = excluded.recorded_at`,
       [
         `recovery:${row.intent_id}`,
         decision.releaseReservation ? "release" : "kept",
@@ -655,6 +712,18 @@ export async function runReconcileOnce(pool: pg.Pool, now: Date): Promise<Servic
       });
     }
   }
+  await pool.query(
+    `delete from risk_reservation r
+     where exists (
+       select 1 from cash_entry c
+       where c.intent_id = r.id and c.kind = 'fill' and c.quantity_kind = 'simulated'
+     )
+     and not exists (
+       select 1 from execution_checkpoint k
+       where k.intent_id = r.id
+         and (k.stage in ('submitted', 'ambiguous') or k.outcome = 'ambiguous')
+     )`,
+  );
   for (const fee of feeOnly.rows) {
     if (!fee.chain_event_id) continue;
     await writeLeg(pool, {
@@ -984,10 +1053,11 @@ async function signSwap(
     await pool.query("delete from risk_reservation where id = $1", [input.runId]);
   } else {
     await pool.query(
-      `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
-       values ($1,'signed','executor','none',$2)
+      `insert into execution_checkpoint
+         (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
+       values ($1,'signed','executor',$2,'none',$3)
        on conflict (intent_id, stage) do nothing`,
-      [input.runId, now],
+      [input.runId, signed.signature, now],
     );
   }
   return {

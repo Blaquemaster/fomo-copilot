@@ -20,7 +20,7 @@
     "scripts/fomo-deploy-helper": "b275a6a3df62758d4bf91934372584eb0cb56bbb500cd5f64808604b0f5f35ec",
     "scripts/cutover-report.sh": "857f3483bec8bcb8bdd963d7d3379d011a306d285a73dbedc68429e4015e1f38",
     "scripts/copy-tested-oci.sh": "ab2ba48b4a3defcf59acc63cd0f7f69c1094017d2e105818017ceecbe300a456",
-    "scripts/verify-release-handoff.sh": "079438cd67714b16ab9a30afbeea08ea76b8762eef01f3fb4c10ba5164bcfdd7",
+    "scripts/verify-release-handoff.sh": "af81acb4a5535a409ce78232684b4144cc48acbed4a71f6d811cf679c740458d",
     "scripts/check-deploy-triggers.mjs": "eb889547028abc31faf175430ba47d35f3903022cd652fb3642e593bdbad01f7",
     "scripts/hold-deploy-workflow.sh": "1d2c588ec01ca309ce23955bc629452bb857f83b70edc600e403628cac2fce82",
     "scripts/check-merged-tree.sh": "8170b1b0998fc9deb66e6f86a8e02940d654b396bb00bec9eb3b948c8d6c11d0",

@@ -59,6 +59,11 @@ export function evaluationRunner(input: {
   };
 }
 
+/** The frozen comparison is the post-graduation arm. Second wave stays outside it. */
+export function inFrozenComparison(stage: string): boolean {
+  return stage === "post_graduation";
+}
+
 export function primaryReport(rows: readonly PrimaryRow[]): {
   comparison: typeof PRIMARY_COMPARISON;
   enrolled: number;

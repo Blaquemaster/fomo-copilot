@@ -1047,11 +1047,16 @@ copy_log=$(bash scripts/copy-tested-oci.sh \
   --scheme http)
 echo "$copy_log"
 echo "$copy_log" | grep -q "digest unchanged ${recorded_digest}"
+artifact_id=$(node --input-type=module -e "import {readFileSync} from 'node:fs'; const doc = JSON.parse(readFileSync(process.argv[1], 'utf8')); if (doc.artifactId === 'pending-upload') process.exit(1); process.stdout.write(doc.artifactId)" "$root/release-handoff.json")
+node scripts/verify-release-metadata.mjs --preserve-rel007 \
+  --digest "$root/release-digest.json" \
+  --registry "$root/release-migrations.json" \
+  --handoff "$root/release-handoff.json"
 bash scripts/verify-release-handoff.sh \
   --archive "$root/release-oci.tar" \
   --handoff "$root/release-handoff.json" \
   --run-id "${GITHUB_RUN_ID:-local}" \
-  --artifact-id pending-upload
+  --artifact-id "$artifact_id"
 tampered=$(mktemp)
 printf 'altered' >"$tampered"
 set +e
@@ -1059,7 +1064,7 @@ tamper_log=$(bash scripts/verify-release-handoff.sh \
   --archive "$tampered" \
   --handoff "$root/release-handoff.json" \
   --run-id "${GITHUB_RUN_ID:-local}" \
-  --artifact-id pending-upload 2>&1)
+  --artifact-id "$artifact_id" 2>&1)
 tamper_code=$?
 set -e
 test "$tamper_code" -ne 0
@@ -1069,13 +1074,13 @@ wrong_log=$(bash scripts/verify-release-handoff.sh \
   --archive "$root/release-oci.tar" \
   --handoff "$root/release-handoff.json" \
   --run-id 1 \
-  --artifact-id pending-upload 2>&1)
+  --artifact-id "$artifact_id" 2>&1)
 wrong_code=$?
 missing_handoff=$(bash scripts/verify-release-handoff.sh \
   --archive "$root/release-oci.tar" \
   --handoff "$root/release-oci.tar.missing" \
   --run-id "${GITHUB_RUN_ID:-local}" \
-  --artifact-id pending-upload 2>&1)
+  --artifact-id "$artifact_id" 2>&1)
 missing_handoff_code=$?
 set -e
 test "$wrong_code" -ne 0

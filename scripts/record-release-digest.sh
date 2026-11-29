@@ -38,6 +38,7 @@ base_sha=$(git rev-parse --verify --quiet origin/main || true)
 checksum=$(sha256sum "$oci" | awk '{print $1}')
 schema_through=$(node scripts/migration-registry.mjs --last | tr -d '[:space:]')
 test -n "$schema_through"
+node scripts/migration-registry.mjs >"$root/release-migrations.json"
 printf '%s\n' "{\"commit\":\"$commit\",\"ingestorImage\":\"$ref\",\"registryDigest\":\"$registry\",\"localImageId\":\"$local_id\",\"ociArchive\":\"release-oci.tar\",\"schemaThrough\":\"$schema_through\",\"fallback\":\"forward-fix-only\",\"pushed\":false}" >"$out"
 node --input-type=module - "$root/release-handoff.json" "$commit" "$tree" "${base_sha:-}" "$registry" "$local_id" "$checksum" <<'JS'
 import { writeFileSync } from "node:fs";
@@ -56,7 +57,11 @@ writeFileSync(
       runAttempt: process.env.GITHUB_RUN_ATTEMPT ?? "0",
       sourceCommit: commit,
       artifactName: "release-oci",
-      artifactId: process.env.RELEASE_ARTIFACT_ID ?? "pending-upload",
+      artifactId:
+        process.env.RELEASE_ARTIFACT_ID && process.env.RELEASE_ARTIFACT_ID !== "pending-upload"
+          ? process.env.RELEASE_ARTIFACT_ID
+          : `run:${process.env.GITHUB_RUN_ID ?? "local"}:attempt:${process.env.GITHUB_RUN_ATTEMPT ?? "0"}:archive:${checksum}`,
+      provenance: `run:${process.env.GITHUB_RUN_ID ?? "local"}:attempt:${process.env.GITHUB_RUN_ATTEMPT ?? "0"}:archive:${checksum}`,
       ociArchiveSha256: checksum,
       registryDigest,
       localImageId,

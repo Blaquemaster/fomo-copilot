@@ -7,12 +7,15 @@ import type pg from "pg";
 
 import { readRiskMode } from "./ledger.js";
 import { issueAuthorization } from "./authorizer.js";
+import { inFrozenComparison } from "../evaluation/primary.js";
 import { mihaoObservation, secondWaveSignal } from "../phasec/secondWave.js";
 import { createPool, migrate } from "../index.js";
 import {
   recordFillInventory,
   recoverDurable,
+  resolvePark,
   runExecutorOnce,
+  runReconcileOnce,
   startupControlMode,
   type ExecutorClients,
 } from "../workflow/servicePass.js";
@@ -142,6 +145,42 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
         ?.mode,
     ).toBe("signing_halt");
     expect(await startupControlMode(pool)).toBe("signing_halt");
+    await pool.query("update risk_control set mode = 'open' where id = 1");
+    await pool.query(
+      `insert into autobuy_intent (kind, mint, arm, stage, size_usd, reason, simulated, created_at)
+       select 'buy', 'legacy-mint', 'primary', 'post_graduation', 1, 'legacy-' || g, 'historical', now()
+       from generate_series(1, 90) g`,
+    );
+    await migrate(pool);
+    expect(
+      (await pool.query<{ mode: string }>("select mode from risk_control where id = 1")).rows[0]
+        ?.mode,
+    ).toBe("signing_halt");
+    expect(
+      Number(
+        (
+          await pool.query<{ n: string }>(
+            "select count(*)::text as n from autobuy_intent where reason like 'legacy-%'",
+          )
+        ).rows[0]?.n,
+      ),
+    ).toBe(90);
+    await pool.query("update risk_control set mode = 'open' where id = 1");
+    await pool.query(
+      `insert into execution_receipt (chain_event_id, intent_id, outcome, confirmed_out, fee, recorded_at)
+       values ('legacy-receipt', 'legacy-intent', 'confirmed', 1, 0, now())`,
+    );
+    await migrate(pool);
+    expect(
+      (await pool.query<{ mode: string }>("select mode from risk_control where id = 1")).rows[0]
+        ?.mode,
+    ).toBe("open");
+    await pool.query("delete from execution_receipt where chain_event_id = 'legacy-receipt'");
+    await migrate(pool);
+    expect(
+      (await pool.query<{ mode: string }>("select mode from risk_control where id = 1")).rows[0]
+        ?.mode,
+    ).toBe("signing_halt");
 
     const now = new Date("2026-11-29T17:00:00.000Z");
     const signCalls: string[] = [];
@@ -204,6 +243,22 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
     expect(await sells(pool, TEST_SIGNER_WALLET)).toBe(0);
     expect(await fills(pool)).toBe(0);
     expect(await reservations(pool, TEST_SIGNER_WALLET)).toBe(0);
+    const refusedCheckpoint = await pool.query<{ stage: string; outcome: string }>(
+      "select stage, outcome from execution_checkpoint where intent_id = $1 order by stage",
+      [`exec:candidate:${refusedId}`],
+    );
+    expect(refusedCheckpoint.rows.some((row) => row.stage === "signed")).toBe(false);
+    expect(refusedCheckpoint.rows).toContainEqual({ stage: "failed", outcome: "rejected" });
+    await recoverDurable(pool, new Date(now.getTime() + 3500));
+    expect(await reservations(pool, TEST_SIGNER_WALLET)).toBe(0);
+    expect(await holdings(pool, TEST_SIGNER_WALLET)).toEqual([]);
+    const refusedRecovery = await pool.query<{ detail: string }>(
+      "select detail from workflow_step where run_id = $1 and step = 'recovery'",
+      [`recovery:exec:candidate:${refusedId}`],
+    );
+    expect(refusedRecovery.rows[0]?.detail).toContain("release=true");
+    expect(refusedRecovery.rows[0]?.detail).toContain("replace=false");
+    expect(refusedRecovery.rows[0]?.detail).toContain("keepSignature=false");
 
     const failMint = TOKEN_PROGRAM_ID;
     const failId = await candidate(pool, failMint, new Date(now.getTime() + 4000));
@@ -324,6 +379,28 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
     expect(park.rows[0]).toEqual({ reason: "exit_blocked", retry_when: "block_cleared" });
     expect(await sells(pool, blockedMint)).toBe(0);
     expect(await reservations(pool, blockedMint)).toBe(0);
+    await resolvePark(pool, blockedMint, new Date(now.getTime() + 6500));
+    const resolvedPark = await pool.query<{ reason: string; resolved: boolean }>(
+      "select reason, resolved_at is not null as resolved from execution_park where mint = $1",
+      [blockedMint],
+    );
+    expect(resolvedPark.rows[0]).toEqual({ reason: "exit_blocked", resolved: true });
+    await pool.query("update execution_park set retry_at = $2 where mint = $1", [
+      blockedMint,
+      new Date(0),
+    ]);
+    expect(
+      (
+        await pool.query("select 1 from execution_park where mint = $1 and resolved_at is null", [
+          blockedMint,
+        ])
+      ).rows,
+    ).toEqual([]);
+    await pool.query(
+      `insert into autobuy_intent (kind, mint, arm, stage, size_usd, quote_price, reason, simulated, created_at)
+       values ('sell', $1, 'primary', 'post_graduation', 5, null, 'park-resolved', 'confirmed', $2)`,
+      [blockedMint, now],
+    );
     await candidate(pool, eligibleMint, new Date(now.getTime() + 7000));
     const progressed = await runExecutorOnce(pool, {
       now: new Date(now.getTime() + 7000),
@@ -331,6 +408,42 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
     });
     expect(progressed.mint).toBe(eligibleMint);
     expect(signCalls.filter((id) => id === `exit:${blockedMint}`)).toHaveLength(1);
+    const exitMint = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+    await pool.query(
+      `insert into owner_position (mint, reserved, observed_at, holding, quantity)
+       values ($1, 0, $2, 'confirmed', 1)`,
+      [exitMint, now],
+    );
+    const exitSigned = await runExecutorOnce(pool, {
+      now: new Date(now.getTime() + 7500),
+      clients: {
+        ...executor,
+        sign: async (input) => {
+          signCalls.push(input.intentId);
+          return { ok: true, signature: "exit-sig-kept", reason: "signed", submit: false };
+        },
+      },
+    });
+    expect(exitSigned.mint).toBe(exitMint);
+    expect(exitSigned.submit).toBe(false);
+    const exitCheckpoint = await pool.query<{ chain_event_id: string; outcome: string }>(
+      "select chain_event_id, outcome from execution_checkpoint where intent_id = $1 and stage = 'signed'",
+      [`exit:${exitMint}`],
+    );
+    expect(exitCheckpoint.rows[0]).toEqual({ chain_event_id: "exit-sig-kept", outcome: "none" });
+    const exitCalls = signCalls.filter((id) => id === `exit:${exitMint}`).length;
+    await runExecutorOnce(pool, {
+      now: new Date(now.getTime() + 7600),
+      clients: executor,
+    });
+    expect(signCalls.filter((id) => id === `exit:${exitMint}`)).toHaveLength(exitCalls);
+    await recoverDurable(pool, new Date(now.getTime() + 7700));
+    const exitRecovery = await pool.query<{ detail: string }>(
+      "select detail from workflow_step where run_id = $1 and step = 'recovery'",
+      [`recovery:exit:${exitMint}`],
+    );
+    expect(exitRecovery.rows[0]?.detail).toContain("replace=false");
+    expect(exitRecovery.rows[0]?.detail).toContain("keepSignature=true");
 
     const raceMint = "ComputeBudget111111111111111111111111111111";
     const raceId = await candidate(pool, raceMint, new Date(now.getTime() + 8000));
@@ -368,6 +481,13 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
       [waveMint],
     );
     expect(admitted.rows[0]?.state).toBe("ready");
+    const waveStage = await pool.query<{ detail: string }>(
+      "select detail from workflow_step where mint = $1 and step = 'stage'",
+      [waveMint],
+    );
+    expect(waveStage.rows[0]?.detail).toBe("second_wave");
+    expect(inFrozenComparison("second_wave")).toBe(false);
+    expect(inFrozenComparison("post_graduation")).toBe(true);
     expect(
       await recordFillInventory(pool, {
         mint: waveMint,
@@ -383,7 +503,45 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
     );
     expect(waveLeg.rows[0]).toEqual({ quantity_kind: "simulated", amount: "3" });
     expect(await position(pool, waveMint)).toEqual({ holding: "simulated", quantity: "3" });
+    const accounted = await pool.query<{ detail: string }>(
+      "select detail from workflow_step where run_id = 'exec:candidate:wave' and step = 'accounting'",
+    );
+    expect(accounted.rows[0]?.detail).toBe("second_wave");
+    await pool.query(
+      "insert into risk_reservation (id, mint, purpose, amount, created_at) values ('exec:candidate:wave',$1,'entry',5,$2)",
+      [waveMint, waveNow],
+    );
+    await pool.query(
+      `insert into risk_reservation (id, mint, purpose, amount, created_at)
+       values ('uncertain-wave',$1,'entry',5,$2)`,
+      [waveMint, waveNow],
+    );
+    await pool.query(
+      `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
+       values ('uncertain-wave','submitted','executor','ambiguous',$1)`,
+      [waveNow],
+    );
+    await runReconcileOnce(pool, waveNow);
+    expect(await reservations(pool, waveMint)).toBe(1);
+    const settled = await pool.query(
+      "select 1 from risk_reservation where id = 'exec:candidate:wave'",
+    );
+    expect(settled.rows).toEqual([]);
+    const uncertain = await pool.query(
+      "select 1 from risk_reservation where id = 'uncertain-wave'",
+    );
+    expect(uncertain.rows).toHaveLength(1);
+    expect(await position(pool, waveMint)).toEqual({ holding: "simulated", quantity: "3" });
     expect(await sells(pool, waveMint)).toBe(0);
+    expect(
+      Number(
+        (
+          await pool.query<{ n: string }>(
+            "select count(*)::text as n from autobuy_intent where reason like 'legacy-%'",
+          )
+        ).rows[0]?.n,
+      ),
+    ).toBe(90);
   });
 });
 

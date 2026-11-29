@@ -34,10 +34,7 @@ if (image.join(",") !== source.join(",")) {
 }
 ' "$image_ids" "$source_ids"
 
-node scripts/verify-release-metadata.mjs \
-  --digest /tmp/rel-007/release-digest.json \
-  --corrected docs/completion/rel-007-v2.json \
-  --superseded docs/completion/rel-007-v1.json
+node scripts/verify-release-metadata.mjs --preserve-rel007
 
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres <<SQL
 drop database if exists ${database};
