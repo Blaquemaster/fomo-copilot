@@ -20,22 +20,21 @@ run_reject() {
   local expect=$1
   shift
   set +e
-  if [[ "$(id -u)" -eq 0 ]]; then
-    out=$(sudo -u nobody "$@" 2>&1)
-  else
-    out=$("$@" 2>&1)
-  fi
+  out=$("$@" 2>&1)
   code=$?
   set -e
   [[ "$code" -ne 0 ]] || fail "command succeeded: $*"
   echo "$out" | grep -q "$expect" || fail "missing [$expect] in: $out"
 }
 
-run_reject "exactly one fixed command" bash "$helper" health extra
-run_reject "exactly one fixed command" bash "$helper"
-run_reject "not one of the privileged operations" bash "$helper" bash
-run_reject "not one of the privileged operations" bash "$helper" "health;select 1"
-run_reject "the helper runs as root through sudo" bash "$helper" health
+if [[ "$(id -u)" -ne 0 ]]; then
+  run_reject "exactly one fixed command" bash "$helper" health extra
+  run_reject "exactly one fixed command" bash "$helper"
+  run_reject "not one of the privileged operations" bash "$helper" bash
+  run_reject "not one of the privileged operations" bash "$helper" "health;select 1"
+  run_reject "the helper runs as root through sudo" bash "$helper" health
+  exec sudo -n bash "$0" "$@"
+fi
 
 fixture=$(mktemp -d /tmp/fomo-export-fixture.XXXXXX)
 chmod 700 "$fixture"
