@@ -97,6 +97,7 @@ export const PERMISSION_MAP = [
       "risk_control",
       "risk_authorization",
       "execution_checkpoint",
+      "execution_park",
       "replay_observation",
     ],
     writes: [
@@ -107,6 +108,7 @@ export const PERMISSION_MAP = [
       "owner_service",
       "autobuy_intent",
       "execution_checkpoint",
+      "execution_park",
     ],
   },
   {

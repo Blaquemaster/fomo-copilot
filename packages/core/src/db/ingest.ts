@@ -1272,6 +1272,15 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         and not exists (select 1 from execution_receipt)
         and not exists (select 1 from autobuy_intent)
     `);
+    await client.query(`
+      do $$
+      begin
+        if exists (select 1 from pg_roles where rolname = 'fomo_exec') then
+          execute 'grant select, insert, update on table execution_park to fomo_exec';
+          execute 'grant delete on table risk_reservation to fomo_exec';
+        end if;
+      end $$
+    `);
     await client.query(
       `update ingest_recall_audit a
        set skipped = true,

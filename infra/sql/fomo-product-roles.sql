@@ -121,11 +121,12 @@ REVOKE UPDATE, DELETE, TRUNCATE ON TABLE
   FROM fomo_exec;
 GRANT SELECT, INSERT, UPDATE ON TABLE
   workflow_step, completion_decision, cash_entry, owner_position, owner_service,
-  execution_checkpoint
+  execution_checkpoint, execution_park
   TO fomo_exec;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE
   risk_authorization, risk_reservation, risk_control
   FROM fomo_exec;
+GRANT DELETE ON TABLE risk_reservation TO fomo_exec;
 GRANT SELECT ON TABLE
   risk_control, risk_reservation, risk_authorization, replay_observation, execution_receipt
   TO fomo_exec;
