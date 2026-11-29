@@ -243,7 +243,10 @@ case "$command" in
       fi
       exit "$code"
     }
-    trap finish_export EXIT INT TERM PIPE
+    trap finish_export EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 141' PIPE
     timeout -k "${grace}" --foreground -s TERM "$deadline" \
       "$docker_bin" exec -i \
       -e PGPASSWORD="$password" \

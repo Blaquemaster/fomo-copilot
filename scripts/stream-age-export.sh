@@ -43,6 +43,9 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 141' PIPE
 
 set -o pipefail
 if [[ -n "${FOMO_EXPORT_SSH:-}" ]]; then

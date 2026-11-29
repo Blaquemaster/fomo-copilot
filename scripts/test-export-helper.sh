@@ -614,19 +614,86 @@ set -e
 [[ "$cleanup_code" -ne 0 ]] || fail "failed session cleanup was reported as success"
 grep -q 'cleanup is unresolved' /tmp/fomo-export-cleanup.txt || fail "cleanup failure was not reported"
 echo "cleanup_unresolved=nonzero"
+grep -q "trap finish_export EXIT" "$helper"
+grep -q "trap 'exit 130' INT" "$helper"
+grep -q "trap 'exit 143' TERM" "$helper"
+grep -q "trap 'exit 141' PIPE" "$helper"
 secret=$(tr -d '\n' </etc/fomo/export-role.password)
-docker exec -d -e PGPASSWORD="$secret" fomo-export-snapshot \
-  psql -h 127.0.0.1 -U fomo_export -d fomo -c "BEGIN; SELECT pg_sleep(60);"
-sleep 1
-/usr/local/sbin/fomo-export-helper export-bundle >/tmp/fomo-export-interrupt.bin 2>/tmp/fomo-export-interrupt.txt &
-interrupt_pid=$!
-sleep 1
-kill -TERM "$interrupt_pid" 2>/dev/null || true
-wait "$interrupt_pid" 2>/dev/null || true
-sleep 1
-sessions=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo -c "SELECT count(*) FROM pg_stat_activity WHERE usename = 'fomo_export'")
-[[ "$sessions" == "0" ]] || fail "interrupt left fomo_export sessions ($sessions)"
+signal_exit() {
+  local sig=$1 expect=$2
+  docker exec -d -e PGPASSWORD="$secret" fomo-export-snapshot \
+    psql -h 127.0.0.1 -U fomo_export -d fomo -c "BEGIN; SELECT pg_sleep(60);" >/dev/null
+  python3 - "$sig" "$expect" <<'PY'
+import os, signal, subprocess, sys, time
+sig = int(sys.argv[1])
+expect = int(sys.argv[2])
+proc = subprocess.Popen(
+    ["/usr/local/sbin/fomo-export-helper", "export-bundle"],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+time.sleep(0.5)
+os.kill(proc.pid, sig)
+code = proc.wait()
+if code != expect:
+    sys.stderr.write(f"signal {sig} exit was {code}\n")
+    sys.exit(1)
+PY
+  sessions=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo -c "SELECT count(*) FROM pg_stat_activity WHERE usename = 'fomo_export'")
+  [[ "$sessions" == "0" ]] || fail "signal ${sig} left fomo_export sessions ($sessions)"
+}
+signal_exit 15 143
+echo "interrupt_exit=143"
 echo "interrupt_cleanup=sessions_0"
+signal_exit 2 130
+echo "interrupt_exit=130"
+signal_exit 13 141
+echo "interrupt_exit=141"
+[[ "$wrong_code" -ne 0 && "$wrong_code" -ne 143 ]] || fail "ordinary failure looked like a signal"
+[[ "$cleanup_code" -ne 0 ]] || fail "cleanup failure looked successful"
+age_bin=$(mktemp -d)
+cat >"$age_bin/pg_dump" <<'EOF'
+#!/bin/bash
+printf 'partial-archive-bytes'
+sleep 60
+EOF
+cat >"$age_bin/age" <<'EOF'
+#!/bin/bash
+out=""
+args=("$@")
+i=0
+while [[ $i -lt ${#args[@]} ]]; do
+  if [[ "${args[$i]}" == "--output" ]]; then
+    out=${args[$((i + 1))]}
+  fi
+  i=$((i + 1))
+done
+[[ -n "$out" ]] || exit 1
+cat >"$out"
+sleep 60
+EOF
+chmod 755 "$age_bin/pg_dump" "$age_bin/age"
+partial_age=/tmp/fomo-interrupt-partial.age
+rm -f "$partial_age"
+PATH="$age_bin:$PATH" FOMO_EXPORT_RECIPIENT=age1testrecipient \
+  bash "$repo/scripts/stream-age-export.sh" --mode full \
+  --url 'postgres://fomo:fixture@127.0.0.1:9/fomo' --dest "$partial_age" &
+age_pid=$!
+for _ in $(seq 1 30); do
+  [[ -s "$partial_age" ]] && break
+  sleep 0.1
+done
+[[ -s "$partial_age" ]] || fail "partial age archive was not created"
+kill -TERM "$age_pid"
+set +e
+wait "$age_pid"
+age_code=$?
+set -e
+[[ "$age_code" -eq 143 ]] || fail "interrupted age export exit was ${age_code}"
+[[ ! -e "$partial_age" ]] || fail "partial age archive remained"
+rm -rf "$age_bin"
+echo "partial_archive_removed=yes"
 unset secret
 before_concurrent=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo -c "SELECT count(*) FROM raw_events")
 writer=$(mktemp)
