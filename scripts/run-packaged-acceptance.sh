@@ -69,8 +69,8 @@ run() {
 run apps/ingestor/dist/migrate.js
 count=$(sudo -u postgres psql -d "$database" -At -c "select count(*) from schema_migrations")
 last=$(sudo -u postgres psql -d "$database" -At -c "select id from schema_migrations order by id desc limit 1")
-test "$count" = "35"
-test "$last" = "035_market_evidence"
+test "$count" = "36"
+test "$last" = "036_startup_halt"
 
 behavior=$(sudo docker run --rm -i --network host --entrypoint node "${env_args[@]}" "$image" --input-type=module < scripts/packaged-behavior.mjs)
 echo "$behavior" | grep -q '"wave":"breakout"'
@@ -137,7 +137,7 @@ const base = {
 };
 const services = [
   ["ingestor", ["node", "apps/ingestor/dist/main.js"], "fomo_ingest", "database and Helius; no signer seed", "configuration error without those secrets"],
-  ["migrate", ["node", "apps/ingestor/dist/migrate.js"], "database owner", "database owner password", "35 migrations ending at 035_market_evidence"],
+  ["migrate", ["node", "apps/ingestor/dist/migrate.js"], "database owner", "database owner password", "36 migrations ending at 036_startup_halt"],
   ["executor", ["node", "apps/ingestor/dist/serviceLoop.js", "executor"], "fomo_exec", "SIGNER_URL and AUTHORIZER_URL; no signer seed", "refused without signer and authorizer urls"],
   ["authorizer", ["node", "apps/ingestor/dist/authorizer.js"], "fomo_auth", "AUTHORIZER_TOKEN and database", "refused without its token"],
   ["signer", ["node", "apps/ingestor/dist/signer.js"], "no database login", "SIGNER_MODE=test and SIGNER_TOKEN", "refused unless SIGNER_MODE is test"],

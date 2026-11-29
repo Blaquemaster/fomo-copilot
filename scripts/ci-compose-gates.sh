@@ -136,6 +136,7 @@ empty_manifest=$(mktemp)
 compose exec -T postgres psql -U fomo -d fomo -At -c "select id from schema_migrations order by id" >"$schema_file"
 grep -q "031_run_identity" "$schema_file"
 grep -q "035_market_evidence" "$schema_file"
+grep -q "036_startup_halt" "$schema_file"
 cat >"$manifest_file" <<EOF
 {
   "affectedServices": ["screener", "alerter", "outcomes", "shadow"],
