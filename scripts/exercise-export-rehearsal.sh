@@ -151,21 +151,14 @@ psql_admin -d fomo_export_src -c "alter database fomo_export_src owner to fomo_s
 psql_admin -d fomo_export_restore -c "create table rehearsal_instance (name text primary key, disposable boolean not null); insert into rehearsal_instance values ('fomo_export_restore', true); grant select on rehearsal_instance to fomo_staging"
 psql_admin -d fomo_export_src -c "create table rehearsal_instance (name text primary key, disposable boolean not null); insert into rehearsal_instance values ('fomo_export_src', true); grant select on rehearsal_instance to fomo_staging"
 export FOMO_STAGING_URL="postgres://fomo_staging:staging-only@127.0.0.1:5432/fomo_export_restore"
-export FOMO_EXPORT_PASSPHRASE="rehearsal-passphrase"
-enc=/tmp/fomo-export-exercise.dump.enc
-rm -f "$enc"
-bash scripts/encrypt-export.sh "$dump" "$enc"
-openssl enc -d -aes-256-cbc -pbkdf2 -salt -pass env:FOMO_EXPORT_PASSPHRASE -in "$enc" -out /tmp/fomo-export-exercise.roundtrip >/dev/null
-test -s /tmp/fomo-export-exercise.roundtrip
-rm -f /tmp/fomo-export-exercise.roundtrip
+rm -f "$dump"
 bash scripts/cleanup-export.sh --verified --instance fomo_export_restore
 psql_admin -d postgres -c "do \$\$ begin if not exists (select 1 from pg_roles where rolname = 'fomo_rehearsal_admin') then create role fomo_rehearsal_admin login password 'staging-only' superuser; end if; end \$\$;"
 export FOMO_ADMIN_URL="postgres://fomo_rehearsal_admin:staging-only@127.0.0.1:5432/fomo_export_src"
 bash scripts/remove-export-role.sh --confirm remove-fomo-export --database fomo_export_src
 export FOMO_STAGING_URL="postgres://fomo_staging:staging-only@127.0.0.1:5432/fomo_export_src"
-bash scripts/cleanup-export.sh --verified --dump "$enc" --instance fomo_export_src
+bash scripts/cleanup-export.sh --verified --instance fomo_export_src
 test ! -f "$dump"
-test ! -f "$enc"
 if psql_admin -d postgres -At -c "select 1 from pg_database where datname = 'fomo_export_src'" | grep -q 1; then
   echo "sequence stopped: unsanitized database remained" >&2
   exit 1

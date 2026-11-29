@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
-# Encrypt an export archive and remove the plaintext. The passphrase stays in the environment.
+# Encrypt stdin with age. Prefer scripts/stream-age-export.sh so pg_dump never touches a file.
 set -euo pipefail
 
-plain=${1:-}
-dest=${2:-}
-if [[ -z "${FOMO_EXPORT_PASSPHRASE:-}" ]]; then
-  echo "sequence stopped: export passphrase was not provided" >&2
+root=$(cd "$(dirname "$0")/.." && pwd)
+dest=${1:-}
+if [[ -z "${FOMO_EXPORT_RECIPIENT:-}" || -z "$dest" ]]; then
+  echo "sequence stopped: recipient and destination are required" >&2
   exit 1
 fi
-if [[ -z "$plain" || -z "$dest" || "$dest" != *.enc || "$dest" != /* ]]; then
-  echo "sequence stopped: encrypted archive path is invalid" >&2
+if [[ "$dest" != /* || "$dest" == "$root"* || "$dest" != *.age ]]; then
+  echo "sequence stopped: destination must be an age archive outside the repository" >&2
   exit 1
 fi
-openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:FOMO_EXPORT_PASSPHRASE -in "$plain" -out "$dest"
-rm -f "$plain"
-echo "encrypted export archive written"
+if ! command -v age >/dev/null 2>&1; then
+  echo "sequence stopped: age is not installed" >&2
+  exit 1
+fi
+umask 077
+age --recipient "$FOMO_EXPORT_RECIPIENT" --output "$dest"
+echo "age archive written"

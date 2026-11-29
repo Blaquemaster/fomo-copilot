@@ -4,7 +4,7 @@ Operator: Arvin, from his computer, on 28 November 2026. He connects with his ex
 
 Database role: `fomo_export`, created by the administrator with `infra/sql/fomo-export-role.sql` and removed with `infra/sql/fomo-export-role-remove.sql`. It is not a superuser and it cannot write. There is no existing role with read access to every application table, so this temporary role is the export role. `fomo-deploy-helper backup` is not this export: that command dumps the whole database as the owner.
 
-Storage: an encrypted `.enc` archive on Arvin's computer, outside this repository. `scripts/encrypt-export.sh` uses AES-256-CBC with a passphrase that stays in `FOMO_EXPORT_PASSPHRASE`. The plaintext is removed. The archive is not committed, uploaded as a CI artifact, or pasted into chat. No new paid storage is used.
+Storage: an `age` archive on Arvin's computer, outside this repository. `scripts/stream-age-export.sh` pipes `pg_dump` or the filtered copy into `age` with `FOMO_EXPORT_RECIPIENT`. The private identity stays off the droplet and out of this repository. `set -o pipefail` makes a dump, SSH, or encryption failure abort the export and remove a partial archive. `scripts/decrypt-export.sh` decrypts the whole archive to a mode `0600` staging file before `pg_restore`. Tooling revision `2026-11-29.1`. The ciphertext checksum and run id are recorded after each export. The archive is not committed, uploaded as a CI artifact, or pasted into chat. No new paid storage is used.
 
 Retention: delete the raw archive and the unsanitized database once sanitization is verified, and within 72 hours of the export. Delete the sanitized rehearsal dataset within 7 days unless Arvin extends it. `scripts/cleanup-export.sh --verified` performs that deletion and refuses the database name `fomo`.
 
@@ -41,6 +41,13 @@ The predicate is `scripts/export-raw-events.sql`, function `export_raw_event_ids
 
 Cleanup uses `FOMO_STAGING_URL` as `fomo_staging` and drops only the named disposable instance. `scripts/remove-export-role.sh` is the separate role-removal step. It only removes `fomo_export`.
 
-## Throwaway result
+## Throwaway age rehearsal
 
-`scripts/exercise-export-rehearsal.sh` runs this manifest against local PostgreSQL 16. It does not accept a remote host.
+`scripts/exercise-age-export.sh` ran on local PostgreSQL 16 as `fomo_staging`. It did not create `fomo_export` and did not use root. The private identity was created under `/tmp` and removed. It is not in this repository.
+
+- run id: `throwaway-20261129T054539Z`
+- tooling revision: `2026-11-29.1`
+- age: `v1.3.2`
+- ciphertext sha256: `e95d148b092eeaac1c9ffddc1260da15d374950c836bc892380a2c5e885b5e9e`
+
+A valid archive restored one row. A wrong key, an altered archive, and a truncated archive were rejected before `pg_restore`. A missing database, a refused SSH connection, and a bad recipient each exited nonzero and left no plaintext.

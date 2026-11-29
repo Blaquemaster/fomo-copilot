@@ -58,8 +58,8 @@ if [[ "$marker" != "t" ]]; then
   exit 1
 fi
 if [[ -n "$dump" ]]; then
-  if [[ "$dump" != /* || "$dump" == "$root"* || "$dump" != *.enc ]]; then
-    echo "sequence stopped: encrypted archive must stay outside the repository" >&2
+  if [[ "$dump" != /* || "$dump" == "$root"* || "$dump" != *.age ]]; then
+    echo "sequence stopped: age archive must stay outside the repository" >&2
     exit 1
   fi
   rm -f "$dump"
