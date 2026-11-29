@@ -1279,6 +1279,10 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'grant select, insert, update on table execution_park to fomo_exec';
           execute 'grant delete on table risk_reservation to fomo_exec';
         end if;
+        if exists (select 1 from pg_roles where rolname = 'fomo_export') then
+          execute 'grant select on table execution_park to fomo_export';
+          execute 'revoke insert, update, delete, truncate on table execution_park from fomo_export';
+        end if;
       end $$
     `);
     await client.query(

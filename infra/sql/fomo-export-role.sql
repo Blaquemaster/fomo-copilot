@@ -85,6 +85,7 @@ DECLARE
     'replay_observation',
     'execution_receipt',
     'execution_checkpoint',
+    'execution_park',
     'workflow_step',
     'diagnostic_spend',
     'diagnostic_spend_event'
