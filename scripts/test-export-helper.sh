@@ -580,6 +580,7 @@ last_migration=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo_empty
 [[ "$last_migration" == "036_startup_halt" ]] || fail "restored migration did not reach 036 ($last_migration)"
 echo "empty_restore=ok"
 echo "migration=${last_migration}"
+docker exec fomo-export-snapshot psql -U fomo -d postgres -c "DROP DATABASE IF EXISTS fomo_empty" >/dev/null
 docker exec fomo-export-snapshot rm -f /tmp/schema.dump /tmp/data.dump
 fresh=$(/usr/local/sbin/fomo-export-helper health)
 echo "$fresh" | grep -q 'fresh=yes'
