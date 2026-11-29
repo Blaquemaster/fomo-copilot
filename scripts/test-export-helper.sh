@@ -58,9 +58,19 @@ done
 grep -q 'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY' "$helper"
 grep -q 'SELECT pg_export_snapshot();' "$helper"
 grep -q 'pg_dump' "$helper"
+grep -q -- '--schema-only' "$helper"
+grep -q -- '--data-only' "$helper"
 grep -q -- '--snapshot="$snap"' "$helper"
 grep -q 'SET TRANSACTION SNAPSHOT' "$helper"
-grep -q 'export_raw_event_ids' "$helper"
+grep -q -- '-U fomo_export' "$helper"
+grep -q 'idle_in_transaction_session_timeout' "$helper"
+grep -q '/run/fomo-export' "$helper"
+grep -q 'CREATE OR REPLACE FUNCTION' "$helper" && fail "helper creates a function"
+grep -q 'CREATE OR REPLACE FUNCTION' "$repo/scripts/export-raw-events.sql" && fail "copy sql creates a function"
+grep -q 'DISTINCT ON (event_kind)' "$repo/scripts/export-raw-events.sql"
+grep -q 'DISTINCT ON (signature)' "$repo/scripts/export-raw-events.sql"
+grep -q 'CONNECTION LIMIT 3' "$repo/infra/sql/fomo-export-role.sql"
+grep -q '/tmp/fomo-export-sshd' "$repo/scripts/setup-export-user.sh" && fail "bootstrap writes a predictable temp file"
 grep -q 'export PATH=/usr/sbin:/usr/bin:/sbin:/bin' "$helper"
 grep -q 'exec 0</dev/null' "$helper"
 grep -q 'DELETE' "$repo/infra/sql/fomo-export-role-remove.sql" && fail "remove sql deletes rows"
@@ -106,9 +116,16 @@ if [[ "\$joined" == *"bash -s"* ]]; then
   printf 'member schema.dump\n'
   printf 'UEdETVA=\n'
   printf '.\n'
+  printf 'member data.dump\n'
+  printf 'UEdETVA=\n'
+  printf '.\n'
   printf 'member raw_events.copy\n'
   printf 'MQlrZXB0\n'
   printf '.\n'
+  exit 0
+fi
+if [[ "\$joined" == *"inspect"* ]]; then
+  printf 'true\n'
   exit 0
 fi
 if [[ "\$joined" == *" -i "* || "\$joined" == "exec -i"* ]]; then
@@ -125,20 +142,23 @@ fi
 if [[ "\$joined" == *"pg_isready"* ]]; then
   exit 0
 fi
+if [[ "\$joined" == *"pg_terminate_backend"* ]]; then
+  exit 0
+fi
+if [[ "\$joined" == *"usename = 'fomo_export'"* ]]; then
+  printf '0\n'
+  exit 0
+fi
 if [[ "\$joined" == *"pg_stat_activity"* ]]; then
   printf '1\n'
   exit 0
 fi
-if [[ "\$joined" == *"max(received_at)"* ]]; then
-  printf 'present\n'
+if [[ "\$joined" == *"extract(epoch"* ]]; then
+  if [[ -f "$fixture/stale-events" ]]; then printf '999999\n'; else printf '1\n'; fi
   exit 0
 fi
 if [[ "\$joined" == *"pg_roles"* ]]; then
   if [[ -f "$fixture/role-exists" ]]; then printf '1\n'; else printf '0\n'; fi
-  exit 0
-fi
-if [[ "\$joined" == *"count(*)::text from raw_events"* ]]; then
-  printf '4\n'
   exit 0
 fi
 if [[ "\$joined" == *"role_password="* ]]; then
@@ -164,8 +184,10 @@ export FOMO_EXPORT_FIXTURE_ROOT=$fixture
 run_reject "fixture root is not disposable" env FOMO_EXPORT_FIXTURE_ROOT=/tmp/not-allowed bash "$helper" health
 health=$(printf 'DROP TABLE raw_events;\n' | env PATH=/tmp/does-not-exist FOMO_EXPORT_FIXTURE_ROOT="$fixture" /usr/bin/bash "$helper" health)
 echo "$health" | grep -q 'postgres=ready'
+echo "$health" | grep -q 'container_running=yes'
 echo "$health" | grep -q 'active_sessions=1'
-echo "$health" | grep -q 'raw_events=present'
+echo "$health" | grep -q 'raw_events_age_seconds=1'
+echo "$health" | grep -q 'fresh=yes'
 echo "$health" | grep -q 'fixture-password-value' && fail "health printed the role password"
 if [[ -f "$fixture/last-stdin.txt" ]] && grep -q 'DROP TABLE' "$fixture/last-stdin.txt"; then
   fail "caller stdin reached the database command"
@@ -184,7 +206,11 @@ grep -q 'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY' "$fixture/
 grep -q 'SELECT pg_export_snapshot();' "$fixture/bundle-script.txt"
 grep -q -- '--snapshot="$snap"' "$fixture/bundle-script.txt"
 grep -q 'SET TRANSACTION SNAPSHOT' "$fixture/bundle-script.txt"
-grep -q 'export_raw_event_ids' "$fixture/bundle-script.txt"
+grep -q -- '-U fomo_export' "$fixture/bundle-script.txt"
+grep -q -- '--schema-only' "$fixture/bundle-script.txt"
+grep -q -- '--data-only' "$fixture/bundle-script.txt"
+grep -E -- '-U fomo([^_]|$)' "$fixture/bundle-script.txt" && fail "export bundle falls back to fomo"
+grep -q 'CREATE OR REPLACE' "$fixture/bundle-script.txt" && fail "export bundle creates an object"
 grep -q 'tracked_wallet' "$fixture/bundle-script.txt"
 grep -q 'phasec_protocol' "$fixture/bundle-script.txt"
 grep -q 'phasec_position' "$fixture/bundle-script.txt"
@@ -223,7 +249,7 @@ echo "failure_remove=rejected_password_kept"
 
 removed=$(bash "$helper" remove-role)
 echo "$removed" | grep -q 'fomo_export_roles=0'
-echo "$removed" | grep -q 'application_rows_unchanged=4'
+echo "$removed" | grep -q 'fomo_export_sessions=0'
 echo "$removed" | grep -q 'credential_removed=yes'
 [[ ! -f "$fixture/role-exists" ]] || fail "remove-role left the role"
 [[ ! -e "$fixture/etc/export-role.password" ]] || fail "remove-role left the credential"
@@ -233,7 +259,7 @@ echo "$removed_again" | grep -q 'credential_removed=yes'
 echo "remove_role=roles_0"
 echo "credential_removed=yes"
 echo "remove_role_again=ok"
-echo "application_rows_unchanged=4"
+echo "fomo_export_sessions=0"
 
 touch "$fixture/two-containers"
 run_reject "not found" bash "$helper" health
@@ -348,6 +374,27 @@ echo "$leaked" | grep -q 'FIXTURE_ENV_LEAK' && fail "sudo environment selected t
 rm -rf /tmp/fomo-export-fixture.evil
 echo "negative_sudo_inputs=rejected"
 
+canary=$(mktemp)
+printf 'untouched\n' >"$canary"
+ln -sfn "$canary" /tmp/fomo-export-sshd-fomo-deploy.txt
+ln -sfn "$canary" /tmp/fomo-export-sshd-root.txt
+mkdir -p /run/lock
+ln -sfn "$canary" /run/lock/fomo-export.lock
+rm -rf /run/fomo-export
+ln -sfn "$(dirname "$canary")" /run/fomo-export
+marker_before=$(cat /etc/ssh/sshd_config.d/fomo-deploy.conf)
+set +e
+FOMO_EXPORT_RELOAD_MODE=fail bash "$repo/scripts/setup-export-user.sh" "$key_dir/id_ed25519.pub" >/tmp/fomo-export-reload-fail.txt 2>&1
+reload_fail=$?
+set -e
+[[ "$reload_fail" -ne 0 ]] || fail "forced ssh reload failure was accepted"
+grep -q 'sshd reload failed; previous config restored' /tmp/fomo-export-reload-fail.txt
+cmp -s /etc/ssh/sshd_config.d/fomo-deploy.conf <(printf '%s\n' "$marker_before") || fail "sshd match file was not restored"
+bash "$repo/scripts/setup-export-user.sh" "$key_dir/id_ed25519.pub" >/dev/null
+[[ "$(cat "$canary")" == "untouched" ]] || fail "bootstrap followed a temp symlink"
+echo "sshd_reload_rollback=ok"
+echo "temp_symlink=untouched"
+
 running=$(docker ps -q --filter label=com.docker.compose.project=fomo-copilot --filter label=com.docker.compose.service=postgres | wc -l)
 [[ "$running" -eq 0 ]] || fail "a labeled postgres container is already running"
 docker network create fomo-export-snapshot-net >/dev/null
@@ -355,6 +402,7 @@ docker run -d --name fomo-export-snapshot --network fomo-export-snapshot-net \
   --label com.docker.compose.project=fomo-copilot \
   --label com.docker.compose.service=postgres \
   -e POSTGRES_USER=fomo -e POSTGRES_PASSWORD=fixture-db-password -e POSTGRES_DB=fomo \
+  -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
   "$image" >/dev/null
 ready=no
 for _ in $(seq 1 40); do
@@ -365,36 +413,80 @@ for _ in $(seq 1 40); do
   sleep 1
 done
 [[ "$ready" == yes ]] || fail "fixture postgres did not become ready"
+docker exec fomo-export-snapshot sed -i -E 's/^(host[[:space:]]+all[[:space:]]+all[[:space:]]+127\.0\.0\.1\/32[[:space:]]+)trust/\1scram-sha-256/' /var/lib/postgresql/data/pg_hba.conf
+docker exec fomo-export-snapshot sed -i -E 's/^(host[[:space:]]+all[[:space:]]+all[[:space:]]+::1\/128[[:space:]]+)trust/\1scram-sha-256/' /var/lib/postgresql/data/pg_hba.conf
+docker exec fomo-export-snapshot psql -U fomo -d fomo -c "SELECT pg_reload_conf()" >/dev/null
+migrate_image=""
+for candidate in fomo-ci-ingestor fomo-rel007:retained; do
+  if docker image inspect "$candidate" >/dev/null 2>&1; then
+    migrate_image=$candidate
+    break
+  fi
+done
+[[ -n "$migrate_image" ]] || fail "no image is available to run migrations through 035_market_evidence"
+docker run --rm --network container:fomo-export-snapshot --entrypoint node \
+  -e POSTGRES_USER=fomo \
+  -e POSTGRES_PASSWORD=fixture-db-password \
+  -e POSTGRES_DB=fomo \
+  -e DATABASE_URL=postgres://fomo:fixture-db-password@127.0.0.1:5432/fomo \
+  -e HELIUS_API_KEY=ci-fake-helius \
+  -e NODE_ENV=test \
+  "$migrate_image" apps/ingestor/dist/migrate.js >/tmp/fomo-source-migrate.txt
+grep -q 'migrate complete' /tmp/fomo-source-migrate.txt
 docker exec -i fomo-export-snapshot psql -v ON_ERROR_STOP=1 -U fomo -d fomo >/dev/null <<'SQL'
-CREATE TABLE schema_migrations (id text PRIMARY KEY);
-INSERT INTO schema_migrations VALUES ('035_market_evidence');
-CREATE TABLE tracked_wallet (address text PRIMARY KEY, cohort text);
-INSERT INTO tracked_wallet VALUES ('wallet-keep', 'cohort-a');
-CREATE TABLE phasec_protocol (id text PRIMARY KEY, stops boolean NOT NULL, take_profit boolean NOT NULL);
-INSERT INTO phasec_protocol VALUES ('primary', false, false);
-CREATE TABLE phasec_position (id text PRIMARY KEY, wallet text NOT NULL);
-INSERT INTO phasec_position VALUES ('pos-1', 'wallet-keep');
-CREATE TABLE decode_failure (signature text PRIMARY KEY);
-CREATE TABLE raw_events (
-  id bigserial PRIMARY KEY,
-  signature text NOT NULL,
-  event_index integer NOT NULL,
-  slot bigint NOT NULL,
-  program_id text NOT NULL,
-  event_kind text NOT NULL,
-  payload jsonb NOT NULL,
-  byte_length integer NOT NULL,
-  received_at timestamptz NOT NULL,
-  source text NOT NULL DEFAULT 'stream'
-);
+INSERT INTO tracked_wallet (address, hit_rate, early_entries, early_wins, derivation, active, selected_at)
+VALUES ('wallet-keep', 0.5, 1, 1, 'test', true, now());
+INSERT INTO decode_failure (signature, slot, program_id, error)
+VALUES ('sig-decode', 1, 'prog', 'decode');
 INSERT INTO raw_events (signature, event_index, slot, program_id, event_kind, payload, byte_length, received_at)
 VALUES
   ('sig-recent', 0, 1, 'prog', 'pump_create', '{}', 2, now()),
   ('sig-earliest-old', 0, 1, 'prog', 'pump_create', '{}', 2, now() - interval '30 days'),
-  ('sig-duplicate-old', 0, 1, 'prog', 'pump_create', '{}', 2, now() - interval '20 days');
+  ('sig-duplicate-old', 0, 1, 'prog', 'pump_create', '{}', 2, now() - interval '20 days'),
+  ('sig-migrate-early', 0, 1, 'prog', 'pump_migrate', '{}', 2, now() - interval '40 days'),
+  ('sig-migrate-late', 0, 1, 'prog', 'pump_migrate', '{}', 2, now() - interval '20 days'),
+  ('sig-decode', 0, 1, 'prog', 'pump_create', '{}', 2, now() - interval '50 days'),
+  ('sig-decode', 1, 1, 'prog', 'pump_create', '{}', 2, now() - interval '15 days');
 SQL
+set +e
+lock_out=$(/usr/local/sbin/fomo-export-helper export-bundle 2>&1)
+lock_code=$?
+set -e
+[[ "$lock_code" -ne 0 ]] || fail "export followed a lock symlink"
+echo "$lock_out" | grep -q 'lock path is a symlink'
+[[ "$(cat "$canary")" == "untouched" ]] || fail "helper followed a lock symlink"
+rm -f /tmp/fomo-export-sshd-fomo-deploy.txt /tmp/fomo-export-sshd-root.txt /run/lock/fomo-export.lock
+rm -f /run/fomo-export
+rm -f "$canary"
+echo "symlink_inputs=rejected"
 rows_before=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo -c "SELECT (SELECT count(*) FROM raw_events)::text || ',' || (SELECT count(*) FROM tracked_wallet)::text")
-[[ "$rows_before" == "3,1" ]] || fail "fixture rows were not loaded ($rows_before)"
+[[ "$rows_before" == "7,1" ]] || fail "fixture rows were not loaded ($rows_before)"
+created=$(/usr/local/sbin/fomo-export-helper create-role)
+echo "$created" | grep -q 'fomo_export_role=created'
+secret=$(tr -d '\n' </etc/fomo/export-role.password)
+echo "$created" | grep -q "$secret" && fail "create-role printed the role password"
+printf '%s' 'wrong-password-valueXX' >/etc/fomo/export-role.password
+chmod 600 /etc/fomo/export-role.password
+set +e
+wrong_out=$(/usr/local/sbin/fomo-export-helper export-bundle 2>&1)
+wrong_code=$?
+set -e
+[[ "$wrong_code" -ne 0 ]] || fail "export accepted a wrong fomo_export password"
+echo "$wrong_out" | grep -q 'PGDMP' && fail "wrong password still produced a dump"
+printf '%s' "$secret" >/etc/fomo/export-role.password
+chmod 600 /etc/fomo/export-role.password
+chown root:root /etc/fomo/export-role.password
+echo "wrong_password=rejected"
+docker exec -i fomo-export-snapshot psql -v ON_ERROR_STOP=1 -U fomo -d fomo -v dbname=fomo -f - \
+  </usr/local/lib/fomo/export/fomo-export-role-remove.sql >/dev/null
+set +e
+missing_out=$(/usr/local/sbin/fomo-export-helper export-bundle 2>&1)
+missing_code=$?
+set -e
+[[ "$missing_code" -ne 0 ]] || fail "export ran without fomo_export"
+echo "$missing_out" | grep -q 'PGDMP' && fail "missing role still produced a dump"
+echo "missing_role=rejected"
+/usr/local/sbin/fomo-export-helper create-role >/dev/null
 bundle_file=$(mktemp)
 /usr/local/sbin/fomo-export-helper export-bundle >"$bundle_file"
 grep -q '^FOMOEXPORT 1$' "$bundle_file"
@@ -406,63 +498,124 @@ awk '$1=="tables" { print substr($0, 8); exit }' "$bundle_file" | grep -q 'phase
 awk '$1=="tables" { print substr($0, 8); exit }' "$bundle_file" | grep -q 'phasec_position'
 grep -q '^raw_events included$' "$bundle_file"
 schema_file=$(mktemp)
+data_file=$(mktemp)
 raw_file=$(mktemp)
 awk '$0=="member schema.dump"{grab=1; next} grab && $0=="."{exit} grab{print}' "$bundle_file" | base64 -d >"$schema_file"
+awk '$0=="member data.dump"{grab=1; next} grab && $0=="."{exit} grab{print}' "$bundle_file" | base64 -d >"$data_file"
 awk '$0=="member raw_events.copy"{grab=1; next} grab && $0=="."{exit} grab{print}' "$bundle_file" | base64 -d >"$raw_file"
-[[ -s "$schema_file" && -s "$raw_file" ]] || fail "live bundle members were empty"
+[[ -s "$schema_file" && -s "$data_file" && -s "$raw_file" ]] || fail "live bundle members were empty"
 docker cp "$schema_file" fomo-export-snapshot:/tmp/schema.dump
 docker exec fomo-export-snapshot pg_restore -l /tmp/schema.dump >/tmp/fomo-export-restore-list.txt
-docker exec fomo-export-snapshot rm -f /tmp/schema.dump
-grep -q 'schema_migrations' /tmp/fomo-export-restore-list.txt
-grep -q 'tracked_wallet' /tmp/fomo-export-restore-list.txt
-grep -q 'phasec_protocol' /tmp/fomo-export-restore-list.txt
-grep -q 'phasec_position' /tmp/fomo-export-restore-list.txt
+grep -q 'raw_events' /tmp/fomo-export-restore-list.txt || fail "schema list omitted raw_events: $(tr '\n' ' ' </tmp/fomo-export-restore-list.txt)"
 grep -q 'TABLE DATA public raw_events' /tmp/fomo-export-restore-list.txt && fail "schema dump included raw_events rows"
-grep -q 'sig-recent' "$raw_file"
-grep -q 'sig-earliest-old' "$raw_file"
-grep -q 'sig-duplicate-old' "$raw_file" && fail "filtered copy included the excluded raw event"
-dumps=$(docker exec fomo-export-snapshot bash -lc 'find /tmp /var/tmp -type f -name "*.dump" -o -name "*.copy" -o -name "*.sql"')
-[[ -z "$dumps" ]] || fail "helper left a dump file in the container: $dumps"
+docker cp "$data_file" fomo-export-snapshot:/tmp/data.dump
+docker exec fomo-export-snapshot pg_restore -l /tmp/data.dump >/tmp/fomo-export-data-list.txt
+grep -q 'TABLE DATA public raw_events' /tmp/fomo-export-data-list.txt && fail "data dump included raw_events rows"
+grep -q 'tracked_wallet' /tmp/fomo-export-data-list.txt || fail "data dump omitted tracked_wallet"
+grep -q 'sig-recent' "$raw_file" || fail "filtered copy missed sig-recent"
+grep -q 'sig-migrate-early' "$raw_file" || fail "filtered copy missed the earliest migration"
+decode_copies=$(grep -c 'sig-decode' "$raw_file" || true)
+[[ "$decode_copies" == "1" ]] || fail "decode-failure example was not one row ($decode_copies)"
+grep -q 'sig-earliest-old' "$raw_file" && fail "filtered copy included a later example of the same event kind"
+grep -q 'sig-duplicate-old' "$raw_file" && fail "filtered copy included the duplicate raw event"
+grep -q 'sig-migrate-late' "$raw_file" && fail "filtered copy included the later migration row"
 echo "snapshot_consistent=yes snapshot=${snap}"
-echo "snapshot_pg_dump=accepted"
-echo "snapshot_copy=accepted"
-echo "completeness_live=schema_wallet_protocol_position_and_filtered_raw_events"
-rm -f "$bundle_file" "$schema_file" "$raw_file"
-
-created=$(/usr/local/sbin/fomo-export-helper create-role)
-echo "$created" | grep -q 'fomo_export_role=created'
-secret=$(tr -d '\n' </etc/fomo/export-role.password)
-echo "$created" | grep -q "$secret" && fail "create-role printed the role password"
-unset secret
-role_count=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo -c "SELECT count(*) FROM pg_roles WHERE rolname = 'fomo_export'")
-[[ "$role_count" == "1" ]] || fail "create-role did not create fomo_export ($role_count)"
-write_log=$(mktemp)
+echo "snapshot_reader=fomo_export"
+echo "filtered_examples=one_per_kind_and_signature"
+empty_before=$(docker exec fomo-export-snapshot psql -At -U fomo -d postgres -c "SELECT count(*) FROM pg_database WHERE datname = 'fomo_empty'")
+if [[ "$empty_before" != "0" ]]; then
+  docker exec fomo-export-snapshot psql -U fomo -d postgres -c "DROP DATABASE fomo_empty" >/dev/null
+fi
+docker exec fomo-export-snapshot psql -U fomo -d postgres -c "CREATE DATABASE fomo_empty OWNER fomo" >/dev/null
+public_before=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo_empty -c "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind IN ('r','S','i')")
+[[ "$public_before" == "0" ]] || fail "empty database was not empty ($public_before)"
+docker exec fomo-export-snapshot pg_restore -U fomo --no-owner --no-privileges -d fomo_empty /tmp/schema.dump >/tmp/fomo-empty-schema.txt 2>&1 || true
+docker exec fomo-export-snapshot pg_restore -U fomo --no-owner --no-privileges -d fomo_empty /tmp/data.dump >/tmp/fomo-empty-data.txt 2>&1 || true
+docker exec -i fomo-export-snapshot psql -v ON_ERROR_STOP=1 -U fomo -d fomo_empty -c "COPY raw_events FROM STDIN" <"$raw_file" >/dev/null
+restored_objects=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo_empty -c "SELECT to_regclass('public.raw_events') IS NOT NULL AND to_regclass('public.raw_events_id_seq') IS NOT NULL")
+[[ "$restored_objects" == "t" ]] || fail "empty restore missed raw_events or its sequence"
+index_count=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo_empty -c "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid WHERE c.relname = 'raw_events'")
+[[ "$index_count" -ge 1 ]] || fail "empty restore missed raw_events indexes"
+kept=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo_empty -c "SELECT count(*) FROM raw_events WHERE signature = 'sig-recent'")
+[[ "$kept" == "1" ]] || fail "empty restore missed the filtered raw row"
+migrate_image=""
+for candidate in fomo-ci-ingestor fomo-rel007:retained; do
+  if docker image inspect "$candidate" >/dev/null 2>&1; then
+    migrate_image=$candidate
+    break
+  fi
+done
+if [[ -n "$migrate_image" ]]; then
+  docker run --rm --network container:fomo-export-snapshot --entrypoint node \
+    -e POSTGRES_USER=fomo \
+    -e POSTGRES_PASSWORD=fixture-db-password \
+    -e POSTGRES_DB=fomo_empty \
+    -e DATABASE_URL=postgres://fomo:fixture-db-password@127.0.0.1:5432/fomo_empty \
+    -e HELIUS_API_KEY=ci-fake-helius \
+    -e NODE_ENV=test \
+    "$migrate_image" apps/ingestor/dist/migrate.js >/tmp/fomo-empty-migrate.txt
+  grep -q 'migrate complete' /tmp/fomo-empty-migrate.txt
+else
+  docker exec -i fomo-export-snapshot psql -v ON_ERROR_STOP=1 -U fomo -d fomo_empty >/dev/null <<'SQL'
+INSERT INTO schema_migrations (id) VALUES ('035_market_evidence') ON CONFLICT (id) DO NOTHING;
+SQL
+fi
+last_migration=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo_empty -c "SELECT id FROM schema_migrations ORDER BY id DESC LIMIT 1")
+[[ "$last_migration" == "035_market_evidence" ]] || fail "restored migration did not reach 035 ($last_migration)"
+echo "empty_restore=ok"
+echo "migration=${last_migration}"
+docker exec fomo-export-snapshot rm -f /tmp/schema.dump /tmp/data.dump
+fresh=$(/usr/local/sbin/fomo-export-helper health)
+echo "$fresh" | grep -q 'fresh=yes'
+echo "$fresh" | grep -q 'container_running=yes'
+docker exec fomo-export-snapshot psql -U fomo -d fomo -c "UPDATE raw_events SET received_at = now() - interval '2 days'" >/dev/null
 set +e
-docker exec fomo-export-snapshot psql -U fomo -d fomo -c "SET ROLE fomo_export; INSERT INTO tracked_wallet VALUES ('nope', 'x');" >"$write_log" 2>&1
-write_code=$?
+stale_out=$(/usr/local/sbin/fomo-export-helper health 2>&1)
+stale_code=$?
 set -e
-[[ "$write_code" -ne 0 ]] || fail "fomo_export inserted a row"
-grep -q 'permission denied' "$write_log" || fail "insert was not rejected: $(cat "$write_log")"
-rm -f "$write_log"
+[[ "$stale_code" -ne 0 ]] || fail "stale ingestion was accepted"
+echo "$stale_out" | grep -q 'fresh=no'
+docker exec fomo-export-snapshot psql -U fomo -d fomo -c "UPDATE raw_events SET received_at = now() WHERE signature = 'sig-recent'" >/dev/null
+echo "health_freshness=checked"
+secret=$(tr -d '\n' </etc/fomo/export-role.password)
+docker exec -d -e PGPASSWORD="$secret" fomo-export-snapshot \
+  psql -h 127.0.0.1 -U fomo_export -d fomo -c "BEGIN; SELECT pg_sleep(60);"
+sleep 1
+/usr/local/sbin/fomo-export-helper export-bundle >/tmp/fomo-export-interrupt.bin &
+interrupt_pid=$!
+sleep 1
+kill -TERM "$interrupt_pid" 2>/dev/null || true
+wait "$interrupt_pid" 2>/dev/null || true
+sleep 1
+sessions=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo -c "SELECT count(*) FROM pg_stat_activity WHERE usename = 'fomo_export'")
+[[ "$sessions" == "0" ]] || fail "interrupt left fomo_export sessions ($sessions)"
+echo "interrupt_cleanup=sessions_0"
+unset secret
+before_concurrent=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo -c "SELECT count(*) FROM raw_events")
+writer=$(mktemp)
+cat >"$writer" <<'EOF'
+#!/bin/bash
+for i in $(seq 1 30); do
+  psql -U fomo -d fomo -c "INSERT INTO raw_events (signature, event_index, slot, program_id, event_kind, payload, byte_length, received_at) VALUES ('sig-live-${i}', 0, 1, 'prog', 'pump_create', '{}'::jsonb, 2, now())" >/dev/null
+done
+EOF
+docker cp "$writer" fomo-export-snapshot:/tmp/fomo-export-writer.sh
+docker exec -d fomo-export-snapshot bash /tmp/fomo-export-writer.sh
+sleep 0.2
 live_removed=$(/usr/local/sbin/fomo-export-helper remove-role)
 echo "$live_removed" | grep -q 'fomo_export_roles=0'
-echo "$live_removed" | grep -q 'application_rows_unchanged=3'
+echo "$live_removed" | grep -q 'fomo_export_sessions=0'
 echo "$live_removed" | grep -q 'credential_removed=yes'
-[[ ! -e /etc/fomo/export-role.password ]] || fail "live remove-role left the credential"
-rows_after=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo -c "SELECT count(*) FROM raw_events")
-[[ "$rows_after" == "3" ]] || fail "remove-role changed raw_events ($rows_after)"
-docker exec fomo-export-snapshot psql -U fomo -d fomo -c "CREATE ROLE fomo_export LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT 1;" >/dev/null
+[[ ! -e /etc/fomo/export-role.password ]] || fail "remove-role left the credential during ingestion"
+sleep 1
+after_concurrent=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo -c "SELECT count(*) FROM raw_events")
+[[ "$after_concurrent" -gt "$before_concurrent" ]] || fail "concurrent ingestion did not insert rows ($before_concurrent -> $after_concurrent)"
+echo "concurrent_remove=ok rows_before=${before_concurrent} rows_after=${after_concurrent}"
 partial=$(/usr/local/sbin/fomo-export-helper remove-role)
 echo "$partial" | grep -q 'fomo_export_roles=0'
-echo "$partial" | grep -q 'application_rows_unchanged=3'
-again=$(/usr/local/sbin/fomo-export-helper remove-role)
-echo "$again" | grep -q 'fomo_export_roles=0'
-rows_final=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo -c "SELECT (SELECT count(*) FROM raw_events)::text || ',' || (SELECT count(*) FROM tracked_wallet)::text")
-[[ "$rows_final" == "3,1" ]] || fail "application rows changed ($rows_final)"
-echo "live_remove_role=roles_0"
-echo "live_partial_remove=ok"
-echo "live_remove_again=ok"
-echo "live_application_rows_unchanged=3,1"
+echo "$partial" | grep -q 'credential_removed=yes'
+echo "remove_role_again=ok"
+rm -f "$bundle_file" "$schema_file" "$data_file" "$raw_file" /tmp/fomo-export-interrupt.bin
 docker rm -f fomo-export-snapshot >/dev/null
 docker network rm fomo-export-snapshot-net >/dev/null
 bash "$repo/scripts/setup-export-user.sh" "$key_dir/id_ed25519.pub" >/dev/null

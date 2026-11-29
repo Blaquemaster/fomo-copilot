@@ -24,10 +24,10 @@ Clock is the export start time.
 
 - Every row with `received_at` in the last 7 days.
 - Older examples, one earliest row for each distinct `event_kind`, `program_id`, `source`, and `payload->>'parserVersion'`.
-- Older rows whose `event_kind` is `pump_migrate`, `launchlab_migrate`, or `dbc_migration_damm_v2`.
-- Older rows whose `signature` appears in `decode_failure`.
+- One older example for each migration `event_kind`: `pump_migrate`, `launchlab_migrate`, and `dbc_migration_damm_v2`.
+- One older example for each `decode_failure` signature.
 
-The predicate is `scripts/export-raw-events.sql`, function `export_raw_event_ids(clock)`.
+The predicate is the single `COPY` statement in `scripts/export-raw-events.sql`. It creates no function or view. Older migration rows are one earliest row per `event_kind`. Older decode-failure rows are one earliest row per signature.
 
 ## Exclusions
 
@@ -47,7 +47,7 @@ Cleanup uses `FOMO_STAGING_URL` as `fomo_staging` and drops only the named dispo
 
 `fomo-deploy ALL=(root) NOPASSWD: /usr/local/sbin/fomo-export-helper health, /usr/local/sbin/fomo-export-helper create-role, /usr/local/sbin/fomo-export-helper export-bundle, /usr/local/sbin/fomo-export-helper remove-role`
 
-`export-bundle` opens one `REPEATABLE READ READ ONLY` transaction, calls `pg_export_snapshot()`, and streams a text bundle to stdout. `pg_dump --snapshot` of the manifest tables and the filtered `raw_events` `COPY` both use that snapshot while the transaction stays open. The bundle is `FOMOEXPORT 1`, the snapshot id, the clock, the included tables, then base64 members `schema.dump` and `raw_events.copy`. No dump file is written. `remove-role` drops only `fomo_export`, succeeds when the role is already gone, and removes `/etc/fomo/export-role.password`. This has not been run on production.
+`export-bundle` reads only as `fomo_export`. It opens one `REPEATABLE READ READ ONLY` transaction, calls `pg_export_snapshot()`, and streams a schema-only dump, a data-only dump of the other manifest tables, and the filtered `raw_events` copy from that snapshot. `remove-role` terminates `fomo_export` sessions, drops only that role, and removes `/etc/fomo/export-role.password`. This has not been run on production.
 
 ## Throwaway age rehearsal
 

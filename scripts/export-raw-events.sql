@@ -1,48 +1,54 @@
--- Rows eligible for the scoped export. Recent history plus one older example
--- for each venue, parser source, parser version, migration kind, and decode failure.
--- This statement does not remove rows.
-
-create or replace function export_raw_event_ids(clock timestamptz)
-returns setof bigint
-language sql
-stable
-as $$
-  select id from raw_events
-  where received_at >= clock - interval '7 days'
-  union
-  (
-    select distinct on (event_kind) id
-    from raw_events
-    where received_at < clock - interval '7 days'
-    order by event_kind, received_at asc, id asc
+-- Filtered raw_events copy. Read-only. This file creates no function, view, or table.
+-- :clock is the snapshot transaction time, passed by psql -v clock=...
+COPY (
+  SELECT * FROM raw_events
+  WHERE id IN (
+    SELECT id FROM raw_events
+    WHERE received_at >= timestamptz :'clock' - interval '7 days'
+    UNION
+    (
+      SELECT DISTINCT ON (event_kind) id
+      FROM raw_events
+      WHERE received_at < timestamptz :'clock' - interval '7 days'
+      ORDER BY event_kind, received_at ASC, id ASC
+    )
+    UNION
+    (
+      SELECT DISTINCT ON (program_id) id
+      FROM raw_events
+      WHERE received_at < timestamptz :'clock' - interval '7 days'
+      ORDER BY program_id, received_at ASC, id ASC
+    )
+    UNION
+    (
+      SELECT DISTINCT ON (source) id
+      FROM raw_events
+      WHERE received_at < timestamptz :'clock' - interval '7 days'
+      ORDER BY source, received_at ASC, id ASC
+    )
+    UNION
+    (
+      SELECT DISTINCT ON (payload->>'parserVersion') id
+      FROM raw_events
+      WHERE received_at < timestamptz :'clock' - interval '7 days'
+        AND payload ? 'parserVersion'
+      ORDER BY payload->>'parserVersion', received_at ASC, id ASC
+    )
+    UNION
+    (
+      SELECT DISTINCT ON (event_kind) id
+      FROM raw_events
+      WHERE received_at < timestamptz :'clock' - interval '7 days'
+        AND event_kind IN ('pump_migrate', 'launchlab_migrate', 'dbc_migration_damm_v2')
+      ORDER BY event_kind, received_at ASC, id ASC
+    )
+    UNION
+    (
+      SELECT DISTINCT ON (signature) id
+      FROM raw_events
+      WHERE received_at < timestamptz :'clock' - interval '7 days'
+        AND signature IN (SELECT signature FROM decode_failure)
+      ORDER BY signature, received_at ASC, id ASC
+    )
   )
-  union
-  (
-    select distinct on (program_id) id
-    from raw_events
-    where received_at < clock - interval '7 days'
-    order by program_id, received_at asc, id asc
-  )
-  union
-  (
-    select distinct on (source) id
-    from raw_events
-    where received_at < clock - interval '7 days'
-    order by source, received_at asc, id asc
-  )
-  union
-  (
-    select distinct on (payload->>'parserVersion') id
-    from raw_events
-    where received_at < clock - interval '7 days'
-      and payload ? 'parserVersion'
-    order by payload->>'parserVersion', received_at asc, id asc
-  )
-  union
-  select id from raw_events
-  where received_at < clock - interval '7 days'
-    and (
-      event_kind in ('pump_migrate', 'launchlab_migrate', 'dbc_migration_damm_v2')
-      or signature in (select signature from decode_failure)
-    );
-$$;
+) TO STDOUT;

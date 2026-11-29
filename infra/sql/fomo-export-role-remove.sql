@@ -3,6 +3,11 @@
 
 SET client_min_messages TO warning;
 
+SELECT pg_terminate_backend(pid)
+FROM pg_stat_activity
+WHERE usename = 'fomo_export'
+  AND pid <> pg_backend_pid();
+
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fomo_export') THEN

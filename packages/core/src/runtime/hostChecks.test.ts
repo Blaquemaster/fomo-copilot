@@ -495,6 +495,13 @@ describe("production backup rehearsal", () => {
     expect(exportBootstrap).not.toContain("fomo-deploy-helper");
     expect(exportBootstrap).not.toContain("NOPASSWD: ALL");
     expect(deployBootstrap).not.toContain("fomo-export-helper");
+    expect(readFileSync(path.join(root, "infra/sql/fomo-export-role.sql"), "utf8")).toContain(
+      "CONNECTION LIMIT 3",
+    );
+    expect(readFileSync(path.join(root, "scripts/export-raw-events.sql"), "utf8")).not.toContain(
+      "create or replace function",
+    );
+    expect(exportBootstrap).not.toContain("/tmp/fomo-export-sshd");
     expect(() =>
       execFileSync("bash", [exportHelper, "health", "select 1"], { encoding: "utf8" }),
     ).toThrow(/exactly one fixed command/);

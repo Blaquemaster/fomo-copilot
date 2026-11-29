@@ -4,7 +4,7 @@
 -- Remove it with infra/sql/fomo-export-role-remove.sql after the export.
 
 CREATE ROLE fomo_export LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
-  CONNECTION LIMIT 1 PASSWORD :'role_password';
+  CONNECTION LIMIT 3 PASSWORD :'role_password';
 GRANT CONNECT ON DATABASE :"dbname" TO fomo_export;
 GRANT USAGE ON SCHEMA public TO fomo_export;
 

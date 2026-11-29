@@ -57,7 +57,6 @@ if [[ "$who" != "fomo_export" ]]; then
   echo "sequence stopped: export must use the fomo_export role" >&2
   exit 1
 fi
-psql "$FOMO_EXPORT_URL" -v ON_ERROR_STOP=1 -f "$root/scripts/export-raw-events.sql"
 schema_dest="${dest%.age}.schema.age"
 raw_dest="${dest%.age}.raw-events.age"
 bash "$root/scripts/stream-age-export.sh" --mode schema --url "$FOMO_EXPORT_URL" --dest "$schema_dest"

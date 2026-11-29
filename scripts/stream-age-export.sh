@@ -63,7 +63,7 @@ if [[ -n "${FOMO_EXPORT_SSH:-}" ]]; then
     raw)
       ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
         -p "$ssh_port" "$FOMO_EXPORT_SSH" \
-        psql "$url" -v ON_ERROR_STOP=1 -c "copy (select * from raw_events where id in (select export_raw_event_ids(now()))) to stdout" \
+        psql "$url" -v ON_ERROR_STOP=1 -v clock="$(date -u +'%Y-%m-%d %H:%M:%S+00')" -f /usr/local/lib/fomo/export/export-raw-events.sql \
         | age --recipient "$FOMO_EXPORT_RECIPIENT" --output "$dest"
       ;;
     *)
@@ -82,8 +82,8 @@ else
         | age --recipient "$FOMO_EXPORT_RECIPIENT" --output "$dest"
       ;;
     raw)
-      psql "$url" -v ON_ERROR_STOP=1 -c \
-        "copy (select * from raw_events where id in (select export_raw_event_ids(now()))) to stdout" \
+      psql "$url" -v ON_ERROR_STOP=1 -v clock="$(date -u +'%Y-%m-%d %H:%M:%S+00')" \
+        -f "$root/scripts/export-raw-events.sql" \
         | age --recipient "$FOMO_EXPORT_RECIPIENT" --output "$dest"
       ;;
     *)

@@ -57,31 +57,62 @@ install -d -m 755 -o root -g root /run/sshd
 if ! compgen -G '/etc/ssh/ssh_host_*_key' >/dev/null; then
   ssh-keygen -A
 fi
+sshd_match=/etc/ssh/sshd_config.d/fomo-deploy.conf
+if [[ -L "$sshd_match" ]]; then
+  echo "sshd match file is a symlink; refusing" >&2
+  exit 1
+fi
+previous_match=""
+if [[ -f "$sshd_match" ]]; then
+  previous_match=$(cat "$sshd_match")
+fi
+restore_sshd_match() {
+  if [[ -n "$previous_match" ]]; then
+    printf '%s\n' "$previous_match" >"$sshd_match"
+  else
+    rm -f "$sshd_match"
+  fi
+}
 sshd -t
-root_password_before=$(sshd -T -C user=root | awk 'tolower($1)=="passwordauthentication" { print $2; exit }')
-root_permit_before=$(sshd -T -C user=root | awk 'tolower($1)=="permitrootlogin" { print $2; exit }')
-cat >/etc/ssh/sshd_config.d/fomo-deploy.conf <<'EOF'
-Match User fomo-deploy
-    PasswordAuthentication no
-    KbdInteractiveAuthentication no
-EOF
-sshd -t
-sshd -T -C user=fomo-deploy >/tmp/fomo-export-sshd-fomo-deploy.txt
-sshd -T -C user=root >/tmp/fomo-export-sshd-root.txt
-deploy_password=$(awk 'tolower($1)=="passwordauthentication" { print $2; exit }' /tmp/fomo-export-sshd-fomo-deploy.txt)
-root_password_after=$(awk 'tolower($1)=="passwordauthentication" { print $2; exit }' /tmp/fomo-export-sshd-root.txt)
-root_permit_after=$(awk 'tolower($1)=="permitrootlogin" { print $2; exit }' /tmp/fomo-export-sshd-root.txt)
-rm -f /tmp/fomo-export-sshd-fomo-deploy.txt /tmp/fomo-export-sshd-root.txt
+root_before=$(sshd -T -C user=root)
+root_password_before=$(printf '%s\n' "$root_before" | awk 'tolower($1)=="passwordauthentication" { print $2; exit }')
+root_permit_before=$(printf '%s\n' "$root_before" | awk 'tolower($1)=="permitrootlogin" { print $2; exit }')
+printf '%s\n' "Match User fomo-deploy" "    PasswordAuthentication no" "    KbdInteractiveAuthentication no" >"$sshd_match"
+if ! sshd -t; then
+  restore_sshd_match
+  echo "sshd config rejected; previous config restored" >&2
+  exit 1
+fi
+deploy_dump=$(sshd -T -C user=fomo-deploy)
+root_after=$(sshd -T -C user=root)
+deploy_password=$(printf '%s\n' "$deploy_dump" | awk 'tolower($1)=="passwordauthentication" { print $2; exit }')
+root_password_after=$(printf '%s\n' "$root_after" | awk 'tolower($1)=="passwordauthentication" { print $2; exit }')
+root_permit_after=$(printf '%s\n' "$root_after" | awk 'tolower($1)=="permitrootlogin" { print $2; exit }')
 [[ "$deploy_password" == "no" ]] || {
+  restore_sshd_match
   echo "sshd password authentication for fomo-deploy is not disabled" >&2
   exit 1
 }
 [[ "$root_password_before" == "$root_password_after" && "$root_permit_before" == "$root_permit_after" ]] || {
+  restore_sshd_match
   echo "sshd settings for root changed; refusing" >&2
   exit 1
 }
-if [[ -z "${GITHUB_ACTIONS:-}" ]] && command -v systemctl >/dev/null 2>&1; then
-  systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+if [[ "${FOMO_EXPORT_RELOAD_MODE:-}" == "fail" ]]; then
+  restore_sshd_match
+  echo "sshd reload failed; previous config restored" >&2
+  exit 1
+fi
+sshd_reload=not_applicable
+if [[ -d /run/systemd/system ]]; then
+  if ! systemctl reload ssh; then
+    if ! systemctl reload sshd; then
+      restore_sshd_match
+      echo "sshd reload failed; previous config restored" >&2
+      exit 1
+    fi
+  fi
+  sshd_reload=ok
 fi
 
 install -d -m 755 -o root -g root /usr/local/sbin /usr/local/lib/fomo /usr/local/lib/fomo/export /etc/fomo
@@ -127,6 +158,7 @@ echo "change password login locked"
 echo "change authorized_keys from the supplied public key"
 echo "change sshd Match User fomo-deploy PasswordAuthentication no"
 echo "sshd_config_ok=yes"
+echo "sshd_reload=${sshd_reload}"
 echo "sshd_fomo_deploy_passwordauthentication=${deploy_password}"
 echo "sshd_root_passwordauthentication=${root_password_after}"
 echo "sshd_root_permitrootlogin=${root_permit_after}"

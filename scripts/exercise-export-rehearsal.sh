@@ -98,7 +98,6 @@ values
   ('sig-ordinary-old', 0, 6, 'pump-program', 'pump_create', '{}', 2, '2026-07-01', 'stream'),
   ('sig-duplicate-old', 0, 7, 'pump-program', 'pump_create', '{}', 2, '2026-07-15', 'stream');
 SQL
-psql_admin -d fomo_export_src -f scripts/export-raw-events.sql
 psql_admin -v role_password=rehearsal-only -v dbname=fomo_export_src -d fomo_export_src \
   -f infra/sql/fomo-export-role.sql
 if psql_admin -d fomo_export_src -c "set role fomo_export; insert into raw_events (signature, event_index, slot, program_id, event_kind, payload, byte_length, received_at) values ('nope', 0, 1, 'p', 'k', '{}', 2, now())" >/tmp/fomo-export-write.txt 2>&1; then
@@ -106,11 +105,15 @@ if psql_admin -d fomo_export_src -c "set role fomo_export; insert into raw_event
   exit 1
 fi
 grep -q 'permission denied' /tmp/fomo-export-write.txt
-kept=$(psql_admin -d fomo_export_src -At -c "select count(*) from raw_events where id in (select export_raw_event_ids('2026-11-28 00:00:00+00'))")
-ordinary=$(psql_admin -d fomo_export_src -At -c "select count(*) from raw_events where signature = 'sig-duplicate-old' and id in (select export_raw_event_ids('2026-11-28 00:00:00+00'))")
+copy_out=$(mktemp)
+psql_admin -d fomo_export_src -v ON_ERROR_STOP=1 -v clock='2026-11-28 00:00:00+00' -f scripts/export-raw-events.sql >"$copy_out"
+kept=$(wc -l <"$copy_out" | tr -d ' ')
+grep -q 'sig-duplicate-old' "$copy_out" && ordinary=1 || ordinary=0
 test "$ordinary" = "0"
 test "$kept" -ge 4
-psql_admin -d fomo_export_src -c "create table raw_events_export as select * from raw_events where id in (select export_raw_event_ids('2026-11-28 00:00:00+00'))"
+psql_admin -d fomo_export_src -c "create table raw_events_export (like raw_events including all)"
+psql_admin -d fomo_export_src -c "copy raw_events_export from stdin" <"$copy_out"
+rm -f "$copy_out"
 
 psql_admin -d postgres -c "create database fomo_export_restore"
 sudo -u postgres pg_dump -Fc --no-owner --no-privileges -d fomo_export_src \
