@@ -638,7 +638,10 @@ time.sleep(0.5)
 if proc.poll() is not None:
     sys.stderr.write(f"signal {sig} already exited {proc.returncode}\n")
     sys.exit(1)
-os.killpg(proc.pid, sig)
+if sig == signal.SIGINT:
+    os.killpg(proc.pid, sig)
+else:
+    os.kill(proc.pid, sig)
 code = proc.wait(timeout=20)
 if code != expect:
     sys.stderr.write(f"signal {sig} exit was {code}\n")
