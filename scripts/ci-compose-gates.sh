@@ -311,7 +311,7 @@ docker run -d --name fomo-ci-signer --network container:fomo-ci-executor --entry
 wait_log fomo-ci-signer "signer listening"
 wait_log fomo-ci-authorizer "authorizer listening"
 wait_log fomo-ci-executor "submission_boundary_held"
-docker logs fomo-ci-executor 2>&1 | grep -q '"submit":false'
+docker logs fomo-ci-executor 2>&1 | grep -q '"submit":false' || [[ $? -eq 141 ]]
 intents=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:candidate:%'")
 test "$intents" = "1"
 quote=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select detail from workflow_step where step = 'quote' and run_id like 'exec:candidate:%' order by recorded_at desc limit 1")
@@ -810,7 +810,7 @@ cat /tmp/fomo-live-trace 2>/dev/null || true
 docker logs fomo-ci-ingestor-1 2>&1 || true
 test "$live_code" = "0"
 grep -q 'result=ok' /tmp/fomo-live-replacement.txt
-docker logs fomo-ci-ingestor-1 2>&1 | grep -q 'fomo_ingest'
+docker logs fomo-ci-ingestor-1 2>&1 | grep -q 'fomo_ingest' || [[ $? -eq 141 ]]
 venues=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select program_id || ':' || coalesce(mint,'') || ':' || coalesce(pool,'') from raw_events where signature in ('CiLiveEvent1111111111111111111111111111111111111111111111111111','CiLiveLaunchlab111111111111111111111111111111111111111111111111','CiLiveMeteora1111111111111111111111111111111111111111111111111') order by program_id")
 printf '%s\n' "$venues" | grep -q '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P:CiMockMint111111111111111111111111111111111:CiMockCurve11111111111111111111111111111111'
 printf '%s\n' "$venues" | grep -q 'LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj:CiLaunchMint11111111111111111111111111111111:CiLaunchPool11111111111111111111111111111111'
