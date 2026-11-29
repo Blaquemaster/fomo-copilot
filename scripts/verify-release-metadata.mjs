@@ -40,7 +40,8 @@ const handoffPath = arg("--handoff");
 if (!digestPath && !process.argv.includes("--preserve-rel007")) {
   fail("digest and registry, or --preserve-rel007, are required");
 }
-if (digestPath && !registryPath) fail("the packaged migration registry is required with the digest");
+if (digestPath && !registryPath)
+  fail("the packaged migration registry is required with the digest");
 if (!digestPath) process.exit(0);
 
 const digest = readJson(digestPath);

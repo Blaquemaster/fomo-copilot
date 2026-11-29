@@ -623,7 +623,7 @@ secret=$(tr -d '\n' </etc/fomo/export-role.password)
 signal_exit() {
   local sig=$1 expect=$2
   docker exec -d -e PGPASSWORD="$secret" fomo-export-snapshot \
-    psql -h 127.0.0.1 -U fomo_export -d fomo -c "BEGIN; SELECT pg_sleep(60);" >/dev/null
+    psql -h 127.0.0.1 -U fomo_export -d fomo -c "BEGIN; LOCK TABLE public.schema_migrations IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(60);" >/dev/null
   python3 - "$sig" "$expect" <<'PY'
 import os, signal, subprocess, sys, time
 sig = int(sys.argv[1])
