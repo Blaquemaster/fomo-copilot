@@ -209,6 +209,9 @@ grep -q 'SET TRANSACTION SNAPSHOT' "$fixture/bundle-script.txt"
 grep -q -- '-U fomo_export' "$fixture/bundle-script.txt"
 grep -q -- '--schema-only' "$fixture/bundle-script.txt"
 grep -q -- '--data-only' "$fixture/bundle-script.txt"
+grep -q -- '-t "public.' "$fixture/bundle-script.txt"
+grep -q 'timeout -k' "$fixture/bundle-script.txt" || grep -q 'timeout -k' "$helper"
+grep -q -- '--exclude-table=raw_events' "$fixture/bundle-script.txt" && fail "data dump is not limited to the manifest"
 grep -E -- '-U fomo([^_]|$)' "$fixture/bundle-script.txt" && fail "export bundle falls back to fomo"
 grep -q 'CREATE OR REPLACE' "$fixture/bundle-script.txt" && fail "export bundle creates an object"
 grep -q 'tracked_wallet' "$fixture/bundle-script.txt"
@@ -487,6 +490,7 @@ set -e
 echo "$missing_out" | grep -q 'PGDMP' && fail "missing role still produced a dump"
 echo "missing_role=rejected"
 /usr/local/sbin/fomo-export-helper create-role >/dev/null
+docker exec fomo-export-snapshot psql -v ON_ERROR_STOP=1 -U fomo -d fomo -c "CREATE TABLE export_unlisted (note text); INSERT INTO export_unlisted VALUES ('UNLISTED_SENTINEL_DO_NOT_EXPORT'); GRANT SELECT ON export_unlisted TO fomo_export;" >/dev/null
 bundle_file=$(mktemp)
 /usr/local/sbin/fomo-export-helper export-bundle >"$bundle_file"
 grep -q '^FOMOEXPORT 1$' "$bundle_file"
@@ -519,6 +523,18 @@ decode_copies=$(grep -c 'sig-decode' "$raw_file" || true)
 grep -q 'sig-earliest-old' "$raw_file" && fail "filtered copy included a later example of the same event kind"
 grep -q 'sig-duplicate-old' "$raw_file" && fail "filtered copy included the duplicate raw event"
 grep -q 'sig-migrate-late' "$raw_file" && fail "filtered copy included the later migration row"
+grep -a -q 'UNLISTED_SENTINEL_DO_NOT_EXPORT' "$bundle_file" "$schema_file" "$data_file" "$raw_file" && fail "unlisted sentinel was exported"
+docker cp "$data_file" fomo-export-snapshot:/tmp/data-allow.dump
+docker exec fomo-export-snapshot pg_restore -l /tmp/data-allow.dump >/tmp/fomo-export-allow-list.txt
+docker exec fomo-export-snapshot rm -f /tmp/data-allow.dump
+approved_tables=$(awk '$1=="tables" { print substr($0, 8); exit }' "$bundle_file")
+mapfile -t dumped_tables < <(awk '/TABLE DATA/ { for (i = 1; i <= NF; i++) if ($i == "public") print $(i + 1) }' /tmp/fomo-export-allow-list.txt)
+[[ "${#dumped_tables[@]}" -gt 0 ]] || fail "data dump listed no tables"
+for dumped in "${dumped_tables[@]}"; do
+  [[ "$dumped" != "raw_events" && "$dumped" != "export_unlisted" ]] || fail "data dump included ${dumped}"
+  [[ ",${approved_tables}," == *",${dumped},"* ]] || fail "data dump included unlisted table ${dumped}"
+done
+echo "allowlist_data=manifest_only"
 echo "snapshot_consistent=yes snapshot=${snap}"
 echo "snapshot_reader=fomo_export"
 echo "filtered_examples=one_per_kind_and_signature"
@@ -577,11 +593,32 @@ set -e
 echo "$stale_out" | grep -q 'fresh=no'
 docker exec fomo-export-snapshot psql -U fomo -d fomo -c "UPDATE raw_events SET received_at = now() WHERE signature = 'sig-recent'" >/dev/null
 echo "health_freshness=checked"
+stall_start=$(date +%s)
+set +e
+FOMO_EXPORT_DEADLINE=3 FOMO_EXPORT_KILL_GRACE=2 FOMO_EXPORT_STALL=ignore-term \
+  /usr/local/sbin/fomo-export-helper export-bundle >/tmp/fomo-export-stall.bin 2>/tmp/fomo-export-stall.txt
+stall_code=$?
+set -e
+stall_elapsed=$(( $(date +%s) - stall_start ))
+[[ "$stall_code" -ne 0 ]] || fail "stalled export succeeded"
+[[ "$stall_elapsed" -le 12 ]] || fail "stalled export ignored the kill grace (${stall_elapsed}s)"
+echo "stall_killed=yes elapsed=${stall_elapsed}"
+for _ in $(seq 1 30); do
+  docker exec fomo-export-snapshot pg_isready -U fomo -d fomo >/dev/null 2>&1 && break
+  sleep 0.5
+done
+set +e
+FOMO_EXPORT_CLEANUP_FAIL=terminate /usr/local/sbin/fomo-export-helper export-bundle >/tmp/fomo-export-cleanup.bin 2>/tmp/fomo-export-cleanup.txt
+cleanup_code=$?
+set -e
+[[ "$cleanup_code" -ne 0 ]] || fail "failed session cleanup was reported as success"
+grep -q 'cleanup is unresolved' /tmp/fomo-export-cleanup.txt || fail "cleanup failure was not reported"
+echo "cleanup_unresolved=nonzero"
 secret=$(tr -d '\n' </etc/fomo/export-role.password)
 docker exec -d -e PGPASSWORD="$secret" fomo-export-snapshot \
   psql -h 127.0.0.1 -U fomo_export -d fomo -c "BEGIN; SELECT pg_sleep(60);"
 sleep 1
-/usr/local/sbin/fomo-export-helper export-bundle >/tmp/fomo-export-interrupt.bin &
+/usr/local/sbin/fomo-export-helper export-bundle >/tmp/fomo-export-interrupt.bin 2>/tmp/fomo-export-interrupt.txt &
 interrupt_pid=$!
 sleep 1
 kill -TERM "$interrupt_pid" 2>/dev/null || true

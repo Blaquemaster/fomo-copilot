@@ -155,10 +155,26 @@ read_password() {
 }
 
 terminate_export_sessions() {
-  "$docker_bin" exec -i "$postgres_id" \
+  local status=0 sessions=""
+  if [[ "${FOMO_EXPORT_CLEANUP_FAIL:-}" == "terminate" ]]; then
+    echo "cleanup is unresolved" >&2
+    return 1
+  fi
+  timeout -k 10s 20s "$docker_bin" exec -i "$postgres_id" \
     psql -v ON_ERROR_STOP=1 -U fomo -d fomo -c \
     "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'fomo_export' AND pid <> pg_backend_pid();" \
-    >/dev/null 2>&1 || true
+    >/dev/null || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    echo "cleanup is unresolved" >&2
+    return 1
+  fi
+  sessions=$(timeout -k 10s 20s "$docker_bin" exec -i "$postgres_id" \
+    psql -v ON_ERROR_STOP=1 -U fomo -d fomo -At -c \
+    "SELECT count(*) FROM pg_stat_activity WHERE usename = 'fomo_export'") || status=$?
+  if [[ "$status" -ne 0 || "$sessions" != "0" ]]; then
+    echo "cleanup is unresolved" >&2
+    return 1
+  fi
 }
 
 case "$command" in
@@ -199,21 +215,50 @@ case "$command" in
     fi
     cleanup_export() {
       if [[ "$fixture" -eq 0 && -n "$copy_remote" ]]; then
-        "$docker_bin" exec "$postgres_id" rm -f "$copy_remote" >/dev/null 2>&1 || true
+        timeout -k 10s 20s "$docker_bin" exec "$postgres_id" rm -f "$copy_remote" >/dev/null 2>&1 || true
       fi
       terminate_export_sessions
     }
-    trap 'cleanup_export; exit 143' INT TERM PIPE
-    trap cleanup_export EXIT
-    timeout --foreground -s TERM 15m \
+    deadline=900
+    grace=10
+    if [[ "${FOMO_EXPORT_DEADLINE:-}" =~ ^[0-9]+$ && "$FOMO_EXPORT_DEADLINE" -ge 1 && "$FOMO_EXPORT_DEADLINE" -le 30 ]]; then
+      deadline=$FOMO_EXPORT_DEADLINE
+    fi
+    if [[ "${FOMO_EXPORT_KILL_GRACE:-}" =~ ^[0-9]+$ && "$FOMO_EXPORT_KILL_GRACE" -ge 1 && "$FOMO_EXPORT_KILL_GRACE" -le 30 ]]; then
+      grace=$FOMO_EXPORT_KILL_GRACE
+    fi
+    stall_env=()
+    if [[ "${FOMO_EXPORT_STALL:-}" == "ignore-term" && "$deadline" -le 30 ]]; then
+      stall_env+=(-e FOMO_EXPORT_STALL=ignore-term)
+    fi
+    finishing=0
+    finish_export() {
+      local code=$?
+      if [[ "$finishing" -eq 1 ]]; then
+        return
+      fi
+      finishing=1
+      if ! cleanup_export; then
+        exit 1
+      fi
+      exit "$code"
+    }
+    trap finish_export EXIT INT TERM PIPE
+    timeout -k "${grace}" --foreground -s TERM "$deadline" \
       "$docker_bin" exec -i \
       -e PGPASSWORD="$password" \
       -e FOMO_COPY_SQL="$copy_remote" \
       -e PGOPTIONS="-c lock_timeout=2s -c statement_timeout=15min -c idle_in_transaction_session_timeout=15min" \
+      "${stall_env[@]}" \
       "$postgres_id" \
-      bash -s <<'FOMO_BUNDLE' || reject "export bundle failed"
+      timeout -k "${grace}" -s TERM "$deadline" bash -s <<'FOMO_BUNDLE' || reject "export bundle failed"
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [[ "${FOMO_EXPORT_STALL:-}" == "ignore-term" ]]; then
+  trap '' TERM INT
+  sleep 300
+  exit 1
+fi
 [[ -n "${PGPASSWORD:-}" ]] || { echo "export password is missing" >&2; exit 1; }
 [[ -f "${FOMO_COPY_SQL:-}" && ! -L "$FOMO_COPY_SQL" ]] || { echo "pinned copy sql is missing" >&2; exit 1; }
 # manifest-dump-tables-begin
@@ -261,6 +306,20 @@ for name in $dump_tables; do
   included+="${included:+,}${name}"
 done
 [[ -n "$included" || "$raw_present" == yes ]] || { echo "manifest tables were not found" >&2; exit 1; }
+data_args=()
+for name in $dump_tables; do
+  [[ ",${present}," == *",${name},"* ]] || continue
+  data_args+=(-t "public.${name}")
+done
+printf '%s\n' "SELECT coalesce(string_agg(DISTINCT c.relname, ',' ORDER BY c.relname), '') FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace JOIN pg_depend d ON d.objid = c.oid AND d.deptype = 'a' JOIN pg_class t ON t.oid = d.refobjid JOIN pg_namespace nt ON nt.oid = t.relnamespace WHERE c.relkind = 'S' AND ns.nspname = 'public' AND nt.nspname = 'public' AND t.relname IN (${quoted});" >&"${HOLD[1]}"
+IFS= read -r -t 30 sequences <&"${HOLD[0]}" || { echo "sequence list failed" >&2; exit 1; }
+IFS=',' read -ra seq_names <<< "$sequences"
+for seq_name in "${seq_names[@]}"; do
+  [[ -z "$seq_name" ]] && continue
+  [[ "$seq_name" =~ ^[a-z_][a-z0-9_]*$ ]] || { echo "sequence name was rejected" >&2; exit 1; }
+  data_args+=(-t "public.${seq_name}")
+done
+[[ "${#data_args[@]}" -gt 0 ]] || { echo "manifest tables were not found" >&2; exit 1; }
 raw_state=absent
 [[ "$raw_present" == yes ]] && raw_state=included
 printf 'FOMOEXPORT 1\n'
@@ -272,7 +331,7 @@ printf 'member schema.dump\n'
 /usr/bin/pg_dump -h 127.0.0.1 -U fomo_export -d fomo --snapshot="$snap" --format=custom --schema-only --no-owner --no-privileges | /usr/bin/base64 -w 76
 printf '.\n'
 printf 'member data.dump\n'
-/usr/bin/pg_dump -h 127.0.0.1 -U fomo_export -d fomo --snapshot="$snap" --format=custom --data-only --no-owner --no-privileges --exclude-table=raw_events | /usr/bin/base64 -w 76
+/usr/bin/pg_dump -h 127.0.0.1 -U fomo_export -d fomo --snapshot="$snap" --format=custom --data-only --no-owner --no-privileges "${data_args[@]}" | /usr/bin/base64 -w 76
 printf '.\n'
 if [[ "$raw_present" == yes ]]; then
   printf 'member raw_events.copy\n'
