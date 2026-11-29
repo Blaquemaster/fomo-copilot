@@ -38,7 +38,9 @@ const fail = (message) => {
 };
 if (digest.schemaThrough === last) fail("digest metadata was expected to be the superseded value");
 if (digest.schemaThrough !== "031_run_identity") fail("superseded digest metadata changed");
-if (corrected.schemaThrough !== last) fail("corrected schema metadata does not match the registry");
+if (corrected.schemaThrough !== "035_market_evidence")
+  fail("REL-007 corrected record was overwritten");
+if (last !== "036_startup_halt") fail("registry does not end at the startup halt migration");
 if (corrected.registryDigest !== digest.registryDigest)
   fail("corrected record names a different image");
 if (corrected.ociArchiveSha256 === undefined)

@@ -4,7 +4,7 @@ import { collectCreatorRecords } from "../creator/collect.js";
 import { decideAt, type ReplayDecision, type ReplayFact } from "../evaluation/logicalReplay.js";
 import { executionEconomics } from "../execution/economics.js";
 import { claimWork, recoverExecution, type CheckpointStage } from "../execution/recovery.js";
-import type { RiskMode } from "../execution/ledger.js";
+import { readRiskMode, type RiskMode } from "../execution/ledger.js";
 import { decodeBase58 } from "../ingest/base58.js";
 import { TOKEN_PROGRAM_ID, WSOL_MINT } from "../execution/pda.js";
 import { buildDryRunSwap } from "../execution/swapReview.js";
@@ -103,16 +103,24 @@ export async function runExecutorOnce(
       latencyMs: null,
     };
   }
+  const mode = await readControlMode(pool);
   const openExit = await pool.query<{ mint: string }>(
     `select mint from owner_position p
-     where not exists (
-       select 1 from autobuy_intent i where i.mint = p.mint and i.kind = 'sell'
-     )
+     where p.holding = 'confirmed'
+       and p.quantity > 0
+       and not exists (
+         select 1 from autobuy_intent i where i.mint = p.mint and i.kind = 'sell'
+       )
+       and not exists (
+         select 1 from execution_park k
+         where k.mint = p.mint and k.retry_at > $1
+       )
      order by observed_at asc
      limit 1`,
+    [input.now],
   );
   const exitMint = openExit.rows[0]?.mint;
-  if (exitMint) {
+  if (exitMint && mode !== "signing_halt") {
     return signSwap(pool, input.clients, input.now, {
       mint: exitMint,
       purpose: "exit",
@@ -120,6 +128,9 @@ export async function runExecutorOnce(
       runId: `exit:${exitMint}`,
       reservationUsd: 0,
     });
+  }
+  if (exitMint && mode === "signing_halt") {
+    await parkBlocked(pool, exitMint, "signing_halt", "control_leaves_signing_halt", input.now);
   }
   const found = await pool.query<{ mint: string; signature: string; received_at: Date }>(
     `select mint, id::text as signature, pass_at as received_at
@@ -140,6 +151,22 @@ export async function runExecutorOnce(
       state: "idle",
       mint: null,
       policyVersion: null,
+      submit: false,
+      latencyMs: null,
+    };
+  }
+  if (mode === "signing_halt") {
+    await pool.query(
+      `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+       values ($1,'opportunity',$2,'recorded','signing_halt',$3)
+       on conflict (run_id, step) do update set state = excluded.state, detail = excluded.detail, recorded_at = excluded.recorded_at`,
+      [`opportunity:${row.mint}`, row.mint, input.now],
+    );
+    return {
+      service: "executor",
+      state: "signing_halt",
+      mint: row.mint,
+      policyVersion: POLICY_VERSION,
       submit: false,
       latencyMs: null,
     };
@@ -182,9 +209,10 @@ export async function runExecutorOnce(
     await pool.query(
       `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
        values ($1,'execution',$2,'refused',$3,$4)
-       on conflict (run_id, step) do nothing`,
+       on conflict (run_id, step) do update set state = 'refused', detail = excluded.detail, recorded_at = excluded.recorded_at`,
       [runId, row.mint, state, input.now],
     );
+    await pool.query("delete from risk_reservation where id = $1", [runId]);
     return {
       service: "executor",
       state,
@@ -348,41 +376,8 @@ export async function runExecutorOnce(
        on conflict (intent_id, stage) do nothing`,
       [runId, "executor", signed.ok ? signed.signature : null, input.now],
     );
-    if (signed.ok && signed.signature) {
-      await writeLeg(client, {
-        runId,
-        intentId: runId,
-        chainEventId: signed.signature,
-        kind: "fee",
-        amount: 0,
-        quantityKind: "simulated",
-        now: input.now,
-      });
-      await writeLeg(client, {
-        runId,
-        intentId: runId,
-        chainEventId: signed.signature,
-        kind: "fill",
-        amount: 1_000_000,
-        quantityKind: "simulated",
-        now: input.now,
-      });
-    }
-    if (signed.ok) {
-      const reason = `${runId}:${signed.reason}`;
-      await client.query(
-        `insert into autobuy_intent (kind, mint, arm, stage, size_usd, quote_price, reason, simulated, created_at)
-         select 'buy', $1, 'primary', 'post_graduation', 5, null, $2, 'simulated', $3
-         where not exists (select 1 from autobuy_intent where reason = $2)`,
-        [row.mint, reason, input.now],
-      );
-    }
-    if (admission?.admitted) {
-      await client.query(
-        `insert into owner_position (mint, reserved, observed_at) values ($1,$2,$3)
-         on conflict (mint) do update set reserved = excluded.reserved, observed_at = excluded.observed_at`,
-        [row.mint, admission.admitted.reserved, input.now],
-      );
+    if (!signed.ok) {
+      await client.query("delete from risk_reservation where id = $1", [runId]);
     }
     await client.query("commit");
   } catch (error) {
@@ -402,7 +397,6 @@ export async function runExecutorOnce(
   };
 }
 
-const MODES = new Set<RiskMode>(["open", "entries_paused", "exits_only", "signing_halt"]);
 const STAGES = new Set<CheckpointStage>([
   "reserved",
   "authorized",
@@ -413,8 +407,70 @@ const STAGES = new Set<CheckpointStage>([
 ]);
 const OUTCOMES = new Set(["none", "ambiguous", "confirmed", "rejected", "partial", "fee_only"]);
 
-function asMode(value: string | undefined): RiskMode {
-  return value !== undefined && MODES.has(value as RiskMode) ? (value as RiskMode) : "open";
+async function readControlMode(pool: pg.Pool): Promise<RiskMode> {
+  try {
+    const control = await pool.query<{ mode: string }>(
+      "select mode from risk_control where id = 1",
+    );
+    return readRiskMode(control.rows[0]?.mode);
+  } catch {
+    return "signing_halt";
+  }
+}
+
+async function parkBlocked(
+  pool: pg.Pool,
+  mint: string,
+  reason: string,
+  retryWhen: string,
+  now: Date,
+): Promise<void> {
+  await pool.query(
+    `insert into execution_park (intent_id, mint, reason, retry_when, retry_at, recorded_at)
+     values ($1,$2,$3,$4,$5,$6)
+     on conflict (intent_id) do update
+       set reason = excluded.reason, retry_when = excluded.retry_when,
+           retry_at = excluded.retry_at, recorded_at = excluded.recorded_at`,
+    [`park:${mint}`, mint, reason, retryWhen, new Date(now.getTime() + 60_000), now],
+  );
+}
+
+/** Confirmed and simulated holdings stay apart. A repeated receipt does not add quantity. */
+export async function recordFillInventory(
+  pool: pg.Pool,
+  input: {
+    mint: string;
+    runId: string;
+    chainEventId: string;
+    quantity: number;
+    kind: "simulated" | "confirmed";
+    now: Date;
+  },
+): Promise<"recorded" | "duplicate"> {
+  const existing = await pool.query(
+    `select 1 from cash_entry where chain_event_id = $1 and kind = 'fill'`,
+    [input.chainEventId],
+  );
+  if ((existing.rowCount ?? 0) > 0) return "duplicate";
+  await writeLeg(pool, {
+    runId: input.runId,
+    intentId: input.runId,
+    chainEventId: input.chainEventId,
+    kind: "fill",
+    amount: input.quantity,
+    quantityKind: input.kind,
+    now: input.now,
+  });
+  await pool.query(
+    `insert into owner_position (mint, reserved, observed_at, holding, quantity)
+     values ($1,0,$2,$3,$4)
+     on conflict (mint) do update
+       set holding = excluded.holding,
+           quantity = excluded.quantity,
+           observed_at = excluded.observed_at`,
+    [input.mint, input.now, input.kind, input.quantity],
+  );
+  return "recorded";
 }
 
 function asOutcome(
@@ -428,8 +484,7 @@ function asOutcome(
 
 /** Records the recovery decision and does not delete a reservation or a signature. */
 export async function recoverDurable(pool: pg.Pool, now: Date): Promise<void> {
-  const control = await pool.query<{ mode: string }>("select mode from risk_control where id = 1");
-  const mode = asMode(control.rows[0]?.mode);
+  const mode = await readControlMode(pool);
   const expired = await pool.query<{ intent_id: string }>(
     "select intent_id from risk_authorization where expires_at <= now()",
   );
@@ -891,24 +946,16 @@ async function signSwap(
       now,
     ],
   );
-  if (signed.ok) {
+  if (!signed.ok) {
+    await parkBlocked(pool, input.mint, signed.reason, "block_cleared", now);
+    await pool.query("delete from risk_reservation where id = $1", [input.runId]);
+  } else {
     await pool.query(
-      `insert into autobuy_intent (kind, mint, arm, stage, size_usd, quote_price, reason, simulated, created_at)
-       select 'sell', $1, 'primary', 'post_graduation', 5, null, $2, 'simulated', $3
-       where not exists (select 1 from autobuy_intent where reason = $2)`,
-      [input.mint, `${input.runId}:${signed.reason}`, now],
+      `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
+       values ($1,'signed','executor','none',$2)
+       on conflict (intent_id, stage) do nothing`,
+      [input.runId, now],
     );
-    if (signed.signature) {
-      await writeLeg(pool, {
-        runId: input.runId,
-        intentId: input.runId,
-        chainEventId: signed.signature,
-        kind: "fill",
-        amount: 1_000_000,
-        quantityKind: "simulated",
-        now,
-      });
-    }
   }
   return {
     service: "executor",

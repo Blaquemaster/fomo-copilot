@@ -3,7 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 
 import type pg from "pg";
 
-import type { RiskMode } from "./ledger.js";
+import { readRiskMode, type RiskMode } from "./ledger.js";
 import { hashMessage } from "./message.js";
 import { reviewSwapMessage, type SwapTerms } from "./swapReview.js";
 import type { LookupTableResolver } from "./envelope.js";
@@ -127,8 +127,16 @@ export async function authorizeIntent(
     resolver?: LookupTableResolver;
   },
 ): Promise<{ ok: true; txHash: string; expiresAt: number } | { ok: false; reason: string }> {
-  const control = await store.control();
+  let control: RiskControl | null;
+  try {
+    control = await store.control();
+  } catch {
+    return { ok: false, reason: "control_unreadable" };
+  }
   if (!control) return { ok: false, reason: "control_missing" };
+  if (control.mode !== readRiskMode(control.mode)) {
+    return { ok: false, reason: "signing_halt" };
+  }
   const reviewed = await reviewSwapMessage(
     input.txMessage,
     input.resolver ?? { load: () => Promise.resolve(null) },
@@ -209,28 +217,25 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
 export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationStore {
   return {
     async control() {
-      const result = await pool.query<{
-        mode: string;
-        bankroll: number;
-        exit_reserve: number;
-        max_fee: number;
-      }>("select mode, bankroll, exit_reserve, max_fee from risk_control where id = 1");
-      const row = result.rows[0];
-      if (!row) return null;
-      if (
-        row.mode !== "open" &&
-        row.mode !== "entries_paused" &&
-        row.mode !== "exits_only" &&
-        row.mode !== "signing_halt"
-      ) {
-        return null;
+      try {
+        const result = await pool.query<{
+          mode: string;
+          bankroll: number;
+          exit_reserve: number;
+          max_fee: number;
+        }>("select mode, bankroll, exit_reserve, max_fee from risk_control where id = 1");
+        const row = result.rows[0];
+        const mode = readRiskMode(row?.mode);
+        const explicit = row?.mode === mode;
+        return {
+          mode,
+          bankroll: explicit ? Number(row.bankroll) : 0,
+          exitReserve: explicit ? Number(row.exit_reserve) : 0,
+          maxFee: explicit ? Number(row.max_fee) : 0,
+        };
+      } catch {
+        return { mode: "signing_halt", bankroll: 0, exitReserve: 0, maxFee: 0 };
       }
-      return {
-        mode: row.mode,
-        bankroll: Number(row.bankroll),
-        exitReserve: Number(row.exit_reserve),
-        maxFee: Number(row.max_fee),
-      };
     },
     async reservedTotal() {
       const result = await pool.query<{ total: string }>(

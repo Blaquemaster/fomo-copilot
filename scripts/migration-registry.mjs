@@ -18,10 +18,8 @@ for (const match of source.slice(start).matchAll(/\["(0\d{2}_[a-z0-9_]+)"\]/g)) 
   seen.add(id);
   ids.push(id);
 }
-if (ids.length === 0 || ids.at(-1) !== "035_market_evidence") {
-  process.stderr.write(
-    "sequence stopped: migration registry does not end at 035_market_evidence\n",
-  );
+if (ids.length === 0 || ids.at(-1) !== "036_startup_halt") {
+  process.stderr.write("sequence stopped: migration registry does not end at 036_startup_halt\n");
   process.exit(1);
 }
 const required = [
@@ -30,6 +28,7 @@ const required = [
   "033_owner_records",
   "034_execution_records",
   "035_market_evidence",
+  "036_startup_halt",
 ];
 const tail = ids.slice(ids.indexOf("031_run_identity"));
 if (tail.join(",") !== required.join(",")) {

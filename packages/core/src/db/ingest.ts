@@ -1245,6 +1245,34 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       ["035_market_evidence"],
     );
     await client.query(
+      "insert into schema_migrations (id) values ($1) on conflict (id) do nothing",
+      ["036_startup_halt"],
+    );
+    await client.query(`
+      create table if not exists execution_park (
+        intent_id text primary key,
+        mint text not null,
+        reason text not null,
+        retry_when text not null,
+        retry_at timestamptz,
+        recorded_at timestamptz not null
+      )
+    `);
+    await client.query(
+      "alter table owner_position add column if not exists holding text not null default 'none'",
+    );
+    await client.query(
+      "alter table owner_position add column if not exists quantity double precision not null default 0",
+    );
+    await client.query(`
+      update risk_control
+      set mode = 'signing_halt'
+      where id = 1
+        and mode = 'open'
+        and not exists (select 1 from execution_receipt)
+        and not exists (select 1 from autobuy_intent)
+    `);
+    await client.query(
       `update ingest_recall_audit a
        set skipped = true,
            error_reason = 'before_coverage'

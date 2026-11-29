@@ -2,6 +2,15 @@ import { maySubmitToNetwork, type ExecutionCost } from "./contract.js";
 
 export type RiskMode = "open" | "entries_paused" | "exits_only" | "signing_halt";
 
+const RISK_MODES = new Set<RiskMode>(["open", "entries_paused", "exits_only", "signing_halt"]);
+
+/** A missing, invalid, or unreadable control is halted. It is never open. */
+export function readRiskMode(value: string | null | undefined): RiskMode {
+  return value !== undefined && value !== null && RISK_MODES.has(value as RiskMode)
+    ? (value as RiskMode)
+    : "signing_halt";
+}
+
 export interface Reservation {
   id: string;
   mint: string;
