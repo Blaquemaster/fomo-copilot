@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Root-owned export helper. fomo-deploy may sudo only the fixed subcommands.
+# It does not accept SQL, shell, container names, or extra arguments.
+# Export bytes go to stdout. No dump file is written.
+set -euo pipefail
+
+reject() {
+  echo "sequence stopped: $1" >&2
+  exit 1
+}
+
+if [[ $# -ne 1 ]]; then
+  reject "exactly one fixed command is accepted"
+fi
+command=$1
+case "$command" in
+  health | create-role | export-schema | export-raw | remove-role) ;;
+  *) reject "command is not one of the privileged operations" ;;
+esac
+
+if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+  unset FOMO_EXPORT_FIXTURE_ROOT
+fi
+
+fixture=0
+docker_bin=/usr/bin/docker
+manifest=/etc/fomo/export-helper.json
+password_file=/etc/fomo/export-role.password
+role_sql=/usr/local/lib/fomo/export/fomo-export-role.sql
+remove_sql=/usr/local/lib/fomo/export/fomo-export-role-remove.sql
+raw_sql=/usr/local/lib/fomo/export/export-raw-events.sql
+lock_file=/run/lock/fomo-export.lock
+
+if [[ -n "${FOMO_EXPORT_FIXTURE_ROOT:-}" ]]; then
+  case "$FOMO_EXPORT_FIXTURE_ROOT" in
+    /tmp/fomo-export-fixture.*) ;;
+    *) reject "fixture root is not disposable" ;;
+  esac
+  fixture=1
+  docker_bin=$FOMO_EXPORT_FIXTURE_ROOT/bin/docker
+  manifest=$FOMO_EXPORT_FIXTURE_ROOT/etc/export-helper.json
+  password_file=$FOMO_EXPORT_FIXTURE_ROOT/etc/export-role.password
+  role_sql=$FOMO_EXPORT_FIXTURE_ROOT/sql/fomo-export-role.sql
+  remove_sql=$FOMO_EXPORT_FIXTURE_ROOT/sql/fomo-export-role-remove.sql
+  raw_sql=$FOMO_EXPORT_FIXTURE_ROOT/sql/export-raw-events.sql
+  lock_file=$FOMO_EXPORT_FIXTURE_ROOT/export.lock
+fi
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  reject "the helper runs as root through sudo"
+fi
+if [[ "$fixture" -eq 0 && "$(readlink -f "$0")" != "/usr/local/sbin/fomo-export-helper" ]]; then
+  reject "the helper must be the installed root copy"
+fi
+
+unset DOCKER_HOST DOCKER_CONTEXT COMPOSE_FILE COMPOSE_PROJECT_NAME
+export DOCKER_CONTEXT=default
+
+root_owned() {
+  local file=$1
+  local mode_max=$2
+  [[ -f "$file" ]] || reject "missing $file"
+  local owner mode
+  owner=$(stat -c '%U:%G' "$file")
+  mode=$(stat -c '%a' "$file")
+  [[ "$owner" == "root:root" ]] || reject "$file is not root-owned"
+  [[ "$mode" == "$mode_max" ]] || reject "$file mode is not $mode_max"
+}
+
+root_owned "$manifest" 644
+grep -q '"composeProject": "fomo-copilot"' "$manifest" || reject "manifest project is not fomo-copilot"
+grep -q '"postgresService": "postgres"' "$manifest" || reject "manifest service is not postgres"
+grep -q '"database": "fomo"' "$manifest" || reject "manifest database is not fomo"
+grep -q '"role": "fomo_export"' "$manifest" || reject "manifest role is not fomo_export"
+
+mapfile -t postgres_ids < <("$docker_bin" ps -q \
+  --filter label=com.docker.compose.project=fomo-copilot \
+  --filter label=com.docker.compose.service=postgres)
+[[ "${#postgres_ids[@]}" -eq 1 ]] || reject "the fixed postgres container was not found"
+postgres_id=${postgres_ids[0]}
+[[ "$postgres_id" =~ ^[0-9a-f]{12,64}$ ]] || reject "the fixed postgres container was not found"
+
+psql_exec() {
+  "$docker_bin" exec -i \
+    -e PGOPTIONS="-c lock_timeout=2s -c statement_timeout=15min" \
+    "$postgres_id" \
+    psql -v ON_ERROR_STOP=1 -U fomo -d fomo "$@"
+}
+
+lock() {
+  mkdir -p "$(dirname "$lock_file")"
+  exec 9>"$lock_file"
+  flock -n 9 || reject "an export worker is already running"
+}
+
+case "$command" in
+  health)
+    "$docker_bin" exec "$postgres_id" pg_isready -U fomo -d fomo >/dev/null
+    active=$(psql_exec -At -c "select count(*) from pg_stat_activity where state = 'active'")
+    [[ "$active" =~ ^[0-9]+$ ]] || reject "ingestion health query failed"
+    events=$(psql_exec -At -c "select case when to_regclass('public.raw_events') is null then 'absent' when (select max(received_at) from raw_events) is null then 'empty' else 'present' end")
+    [[ "$events" == "absent" || "$events" == "empty" || "$events" == "present" ]] || reject "ingestion health query failed"
+    echo "postgres=ready"
+    echo "active_sessions=${active}"
+    echo "raw_events=${events}"
+    ;;
+  create-role)
+    lock
+    root_owned "$password_file" 600
+    root_owned "$role_sql" 644
+    password=$(tr -d '\n' <"$password_file")
+    [[ "$password" =~ ^[A-Za-z0-9+/=_-]{16,128}$ ]] || reject "export role password is not a single token"
+    psql_exec -v role_password="$password" -v dbname=fomo -f - <"$role_sql" >/dev/null
+    echo "fomo_export_role=created"
+    ;;
+  export-schema)
+    lock
+    "$docker_bin" exec -i \
+      -e PGOPTIONS="-c lock_timeout=2s -c statement_timeout=15min" \
+      "$postgres_id" \
+      pg_dump --format=custom --no-owner --no-privileges --exclude-table=raw_events -U fomo -d fomo
+    ;;
+  export-raw)
+    lock
+    root_owned "$raw_sql" 644
+    psql_exec -f - <"$raw_sql" >/dev/null
+    psql_exec -c "copy (select * from raw_events where id in (select export_raw_event_ids(now()))) to stdout"
+    ;;
+  remove-role)
+    lock
+    root_owned "$remove_sql" 644
+    before_events=$(psql_exec -At -c "select case when to_regclass('public.raw_events') is null then 'absent' else (select count(*)::text from raw_events) end")
+    psql_exec -v dbname=fomo -f - <"$remove_sql" >/dev/null || true
+    roles=$(psql_exec -At -c "select count(*) from pg_roles where rolname = 'fomo_export'")
+    after_events=$(psql_exec -At -c "select case when to_regclass('public.raw_events') is null then 'absent' else (select count(*)::text from raw_events) end")
+    [[ "$roles" == "0" ]] || reject "fomo_export role still exists"
+    [[ "$before_events" == "$after_events" ]] || reject "application rows changed"
+    echo "fomo_export_roles=0"
+    echo "application_rows_unchanged=${after_events}"
+    ;;
+esac

@@ -9,6 +9,8 @@
 #   rollback sources, preflight, and cutover report copied to root-owned paths
 #   /etc/fomo/docker-compose.yml and deploy-authorization.json installed root:root mode 644
 #   sudoers allows only that helper
+#   /usr/local/sbin/fomo-export-helper installed root:root mode 750
+#   sudoers allows only its five fixed subcommands
 #   /home/fomo-deploy/backups created
 # Unchanged: root's account, root's authorized_keys, other users, the docker socket mode.
 set -euo pipefail
@@ -108,6 +110,36 @@ EOF
 chmod 440 /etc/sudoers.d/fomo-deploy
 visudo -cf /etc/sudoers.d/fomo-deploy >/dev/null
 
+install -d -m 755 -o root -g root /usr/local/lib/fomo/export /usr/local/sbin
+install -m 750 -o root -g root "$script_dir/fomo-export-helper" /usr/local/sbin/fomo-export-helper
+install -m 644 -o root -g root "$repo_root/infra/sql/fomo-export-role.sql" /usr/local/lib/fomo/export/fomo-export-role.sql
+install -m 644 -o root -g root "$repo_root/infra/sql/fomo-export-role-remove.sql" /usr/local/lib/fomo/export/fomo-export-role-remove.sql
+install -m 644 -o root -g root "$repo_root/scripts/export-raw-events.sql" /usr/local/lib/fomo/export/export-raw-events.sql
+if [[ ! -f /etc/fomo/export-helper.json ]]; then
+  cat >/etc/fomo/export-helper.json <<'EOF'
+{
+  "composeProject": "fomo-copilot",
+  "postgresService": "postgres",
+  "database": "fomo",
+  "role": "fomo_export"
+}
+EOF
+fi
+chown root:root /etc/fomo/export-helper.json
+chmod 644 /etc/fomo/export-helper.json
+if [[ ! -f /etc/fomo/export-role.password ]]; then
+  umask 077
+  openssl rand -base64 24 | tr -d '\n' >/etc/fomo/export-role.password
+  umask 022
+fi
+chown root:root /etc/fomo/export-role.password
+chmod 600 /etc/fomo/export-role.password
+cat >/etc/sudoers.d/fomo-export <<'EOF'
+fomo-deploy ALL=(root) NOPASSWD: /usr/local/sbin/fomo-export-helper health, /usr/local/sbin/fomo-export-helper create-role, /usr/local/sbin/fomo-export-helper export-schema, /usr/local/sbin/fomo-export-helper export-raw, /usr/local/sbin/fomo-export-helper remove-role
+EOF
+chmod 440 /etc/sudoers.d/fomo-export
+visudo -cf /etc/sudoers.d/fomo-export >/dev/null
+
 if [[ -n "$root_keys" ]]; then
   now=$(sha256sum /root/.ssh/authorized_keys | awk '{print $1}')
   [[ "$now" == "$root_keys" ]] || {
@@ -130,6 +162,8 @@ else
 fi
 echo "change helper /usr/local/lib/fomo/fomo-deploy-helper root:root mode 755"
 echo "change sudoers only /usr/local/lib/fomo/fomo-deploy-helper"
+echo "change export helper /usr/local/sbin/fomo-export-helper root:root mode 750"
+echo "change sudoers only /usr/local/sbin/fomo-export-helper health create-role export-schema export-raw remove-role"
 echo "change protected config /etc/fomo/docker-compose.yml"
 echo "change authorization manifest /etc/fomo/deploy-authorization.json"
 echo "unchanged root account"

@@ -41,6 +41,14 @@ The predicate is `scripts/export-raw-events.sql`, function `export_raw_event_ids
 
 Cleanup uses `FOMO_STAGING_URL` as `fomo_staging` and drops only the named disposable instance. `scripts/remove-export-role.sh` is the separate role-removal step. It only removes `fomo_export`.
 
+## Droplet helper
+
+`scripts/setup-deploy-user.sh` installs `/usr/local/sbin/fomo-export-helper` as `root:root` mode `750`. `fomo-deploy` has no `docker` group and no general sudo. `/etc/sudoers.d/fomo-export` allows only:
+
+`fomo-deploy ALL=(root) NOPASSWD: /usr/local/sbin/fomo-export-helper health, /usr/local/sbin/fomo-export-helper create-role, /usr/local/sbin/fomo-export-helper export-schema, /usr/local/sbin/fomo-export-helper export-raw, /usr/local/sbin/fomo-export-helper remove-role`
+
+The helper uses the existing `fomo-copilot` postgres container, streams the dump to stdout, and writes no dump file. This has not been run on production.
+
 ## Throwaway age rehearsal
 
 `scripts/exercise-age-export.sh` ran on local PostgreSQL 16 as `fomo_staging`. It did not create `fomo_export` and did not use root. The private identity was created under `/tmp` and removed. It is not in this repository.

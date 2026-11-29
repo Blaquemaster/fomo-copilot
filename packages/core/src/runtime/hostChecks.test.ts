@@ -485,5 +485,17 @@ describe("production backup rehearsal", () => {
         encoding: "utf8",
       }),
     ).toThrow(/archive, handoff, digest, run id, and artifact id are required/);
+    const exportHelper = path.join(root, "scripts/fomo-export-helper");
+    const sudoers = readFileSync(path.join(root, "scripts/setup-deploy-user.sh"), "utf8");
+    expect(sudoers).toContain(
+      "NOPASSWD: /usr/local/sbin/fomo-export-helper health, /usr/local/sbin/fomo-export-helper create-role, /usr/local/sbin/fomo-export-helper export-schema, /usr/local/sbin/fomo-export-helper export-raw, /usr/local/sbin/fomo-export-helper remove-role",
+    );
+    expect(sudoers).not.toContain("NOPASSWD: ALL");
+    expect(() =>
+      execFileSync("bash", [exportHelper, "health", "select 1"], { encoding: "utf8" }),
+    ).toThrow(/exactly one fixed command/);
+    expect(() => execFileSync("bash", [exportHelper, "bash"], { encoding: "utf8" })).toThrow(
+      /not one of the privileged operations/,
+    );
   });
 });
