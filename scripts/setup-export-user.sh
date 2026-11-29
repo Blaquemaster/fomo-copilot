@@ -103,14 +103,19 @@ if [[ "${FOMO_EXPORT_RELOAD_MODE:-}" == "fail" ]]; then
   echo "sshd reload failed; previous config restored" >&2
   exit 1
 fi
-sshd_reload=not_applicable
-if [[ -d /run/systemd/system ]]; then
+sshd_reload=not_running
+if systemctl is-active --quiet ssh 2>/dev/null; then
   if ! systemctl reload ssh; then
-    if ! systemctl reload sshd; then
-      restore_sshd_match
-      echo "sshd reload failed; previous config restored" >&2
-      exit 1
-    fi
+    restore_sshd_match
+    echo "sshd reload failed; previous config restored" >&2
+    exit 1
+  fi
+  sshd_reload=ok
+elif systemctl is-active --quiet sshd 2>/dev/null; then
+  if ! systemctl reload sshd; then
+    restore_sshd_match
+    echo "sshd reload failed; previous config restored" >&2
+    exit 1
   fi
   sshd_reload=ok
 fi
