@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
 # Root-owned export helper. fomo-deploy may sudo only the fixed subcommands.
-# It does not accept SQL, shell, container names, or extra arguments.
-# Export bytes go to stdout. No dump file is written.
+# export-bundle holds one REPEATABLE READ READ ONLY snapshot, then streams
+# the manifest tables and the filtered raw_events copy from that snapshot.
+# Caller environment, paths, and stdin cannot choose the command, SQL, or database.
 set -euo pipefail
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+unset DOCKER_HOST DOCKER_CONTEXT COMPOSE_FILE COMPOSE_PROJECT_NAME \
+  PGHOST PGHOSTADDR PGPORT PGUSER PGDATABASE PGPASSWORD PGPASSFILE PGSERVICE \
+  PGOPTIONS DATABASE_URL
+export DOCKER_CONTEXT=default
+exec 0</dev/null
 
 reject() {
   echo "sequence stopped: $1" >&2
@@ -14,7 +22,7 @@ if [[ $# -ne 1 ]]; then
 fi
 command=$1
 case "$command" in
-  health | create-role | export-schema | export-raw | remove-role) ;;
+  health | create-role | export-bundle | remove-role) ;;
   *) reject "command is not one of the privileged operations" ;;
 esac
 
@@ -53,21 +61,34 @@ if [[ "$fixture" -eq 0 && "$(readlink -f "$0")" != "/usr/local/sbin/fomo-export-
   reject "the helper must be the installed root copy"
 fi
 
-unset DOCKER_HOST DOCKER_CONTEXT COMPOSE_FILE COMPOSE_PROJECT_NAME
-export DOCKER_CONTEXT=default
-
 root_owned() {
-  local file=$1
-  local mode_max=$2
-  [[ -f "$file" ]] || reject "missing $file"
-  local owner mode
+  local file=$1 mode_max=$2 owner mode
+  [[ -f "$file" && ! -L "$file" ]] || reject "missing $file"
   owner=$(stat -c '%U:%G' "$file")
   mode=$(stat -c '%a' "$file")
   [[ "$owner" == "root:root" ]] || reject "$file is not root-owned"
   [[ "$mode" == "$mode_max" ]] || reject "$file mode is not $mode_max"
+  [[ $((8#$mode & 022)) -eq 0 ]] || reject "$file is writable by group or other"
+}
+
+assert_dir() {
+  local dir=$1 owner mode
+  [[ -d "$dir" && ! -L "$dir" ]] || reject "$dir is not a root directory"
+  owner=$(stat -c '%U:%G' "$dir")
+  mode=$(stat -c '%a' "$dir")
+  [[ "$owner" == "root:root" ]] || reject "$dir is not root-owned"
+  [[ $((8#$mode & 022)) -eq 0 ]] || reject "$dir is writable by group or other"
 }
 
 root_owned "$manifest" 644
+if [[ "$fixture" -eq 0 ]]; then
+  root_owned /usr/local/sbin/fomo-export-helper 750
+  assert_dir /usr/local/sbin
+  assert_dir /usr/local/lib/fomo
+  assert_dir /usr/local/lib/fomo/export
+  assert_dir /etc/fomo
+  assert_dir /etc/sudoers.d
+fi
 grep -q '"composeProject": "fomo-copilot"' "$manifest" || reject "manifest project is not fomo-copilot"
 grep -q '"postgresService": "postgres"' "$manifest" || reject "manifest service is not postgres"
 grep -q '"database": "fomo"' "$manifest" || reject "manifest database is not fomo"
@@ -93,6 +114,16 @@ lock() {
   flock -n 9 || reject "an export worker is already running"
 }
 
+wipe_password() {
+  if [[ ! -e "$password_file" ]]; then
+    return 0
+  fi
+  [[ -f "$password_file" && ! -L "$password_file" ]] || reject "password file is not a regular file"
+  [[ "$(stat -c '%U:%G' "$password_file")" == "root:root" ]] || reject "password file is not root-owned"
+  printf '' >"$password_file"
+  rm -f "$password_file"
+}
+
 case "$command" in
   health)
     "$docker_bin" exec "$postgres_id" pg_isready -U fomo -d fomo >/dev/null
@@ -113,29 +144,96 @@ case "$command" in
     psql_exec -v role_password="$password" -v dbname=fomo -f - <"$role_sql" >/dev/null
     echo "fomo_export_role=created"
     ;;
-  export-schema)
-    lock
-    "$docker_bin" exec -i \
-      -e PGOPTIONS="-c lock_timeout=2s -c statement_timeout=15min" \
-      "$postgres_id" \
-      pg_dump --format=custom --no-owner --no-privileges --exclude-table=raw_events -U fomo -d fomo
-    ;;
-  export-raw)
+  export-bundle)
     lock
     root_owned "$raw_sql" 644
     psql_exec -f - <"$raw_sql" >/dev/null
-    psql_exec -c "copy (select * from raw_events where id in (select export_raw_event_ids(now()))) to stdout"
+    "$docker_bin" exec -i \
+      -e PGOPTIONS="-c lock_timeout=2s -c statement_timeout=15min" \
+      "$postgres_id" \
+      bash -s <<'FOMO_BUNDLE' || reject "export bundle failed"
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# manifest-dump-tables-begin
+dump_tables="schema_migrations candidates ingest_status ingest_daily ingest_month ingest_checkpoint decode_failure ingest_backfill ingest_heap_sample ingest_frame_hourly ingest_recall_audit ingest_venue_coverage ingest_venue_daily ingest_coin ingest_asset ingest_chain_checkpoint ingest_asset_enrich tracked_wallet wallet_fill coin_wallet_signal coin_x_mention ingest_feature_daily wallet_early_buy phasec_score_shadow wallet_backfill_mint wallet_job ingest_chain_event ingest_chain_audit pump_coin pump_trade pump_coin_stats phasec_protocol phasec_alert phasec_position phasec_pause phasec_tier_request phasec_weekly phasec_wallet_snapshot phasec_quote_failure phasec_candidate phasec_config_history phasec_execution phasec_observation phasec_quote_attempt phasec_wallet_list_version ingest_recovery_checkpoint phasec_mint_cache phasec_market_snapshot autobuy_intent completion_decision minute_aggregate creator_event creator_launch creator_holding creator_sale creator_relationship risk_control risk_reservation risk_authorization social_observation owner_service owner_feed owner_position wallet_measure wallet_movement wallet_evidence_report wallet_shared_funding raw_market_evidence cash_entry replay_observation execution_receipt execution_checkpoint workflow_step diagnostic_spend diagnostic_spend_event"
+# manifest-dump-tables-end
+coproc HOLD { /usr/bin/stdbuf -oL /usr/bin/psql -U fomo -d fomo -v ON_ERROR_STOP=1 -X -qAt; }
+trap 'kill "${HOLD_PID:-}" 2>/dev/null || true' EXIT
+printf '%s\n' "SET client_min_messages TO error;" >&"${HOLD[1]}"
+printf '%s\n' "SET idle_in_transaction_session_timeout = 0;" >&"${HOLD[1]}"
+printf '%s\n' "SET statement_timeout = 0;" >&"${HOLD[1]}"
+printf '%s\n' "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;" >&"${HOLD[1]}"
+printf '%s\n' "SELECT pg_export_snapshot();" >&"${HOLD[1]}"
+IFS= read -r -t 30 snap <&"${HOLD[0]}" || { echo "snapshot was not exported" >&2; exit 1; }
+case "$snap" in
+  [0-9]*-[0-9A-F]*-[0-9]*) ;;
+  *) echo "snapshot id was rejected" >&2; exit 1 ;;
+esac
+printf '%s\n' "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') || '+00';" >&"${HOLD[1]}"
+IFS= read -r -t 30 clock <&"${HOLD[0]}" || { echo "snapshot clock was not read" >&2; exit 1; }
+case "$clock" in
+  [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]\ [0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]+00) ;;
+  *) echo "snapshot clock was rejected" >&2; exit 1 ;;
+esac
+quoted=""
+for name in $dump_tables raw_events; do
+  [[ "$name" =~ ^[a-z_][a-z0-9_]*$ ]] || { echo "table name was rejected" >&2; exit 1; }
+  quoted+="'${name}',"
+done
+quoted=${quoted%,}
+printf '%s\n' "SELECT coalesce(string_agg(c.relname, ',' ORDER BY c.relname), '') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname IN (${quoted});" >&"${HOLD[1]}"
+IFS= read -r -t 30 present <&"${HOLD[0]}" || { echo "manifest table list failed" >&2; exit 1; }
+allowed=" ${dump_tables} raw_events "
+IFS=',' read -ra have <<< "$present"
+args=()
+included=""
+raw_present=no
+for name in "${have[@]}"; do
+  [[ -z "$name" ]] && continue
+  [[ "$allowed" == *" ${name} "* ]] || { echo "table name was rejected" >&2; exit 1; }
+  if [[ "$name" == "raw_events" ]]; then
+    raw_present=yes
+    continue
+  fi
+done
+for name in $dump_tables; do
+  [[ ",${present}," == *",${name},"* ]] || continue
+  args+=(-t "$name")
+  included+="${included:+,}${name}"
+done
+[[ ${#args[@]} -gt 0 ]] || { echo "manifest tables were not found" >&2; exit 1; }
+raw_state=absent
+[[ "$raw_present" == yes ]] && raw_state=included
+printf 'FOMOEXPORT 1\n'
+printf 'snapshot %s\n' "$snap"
+printf 'clock %s\n' "$clock"
+printf 'tables %s\n' "$included"
+printf 'raw_events %s\n' "$raw_state"
+printf 'member schema.dump\n'
+/usr/bin/pg_dump -U fomo -d fomo --snapshot="$snap" --format=custom --no-owner --no-privileges "${args[@]}" | /usr/bin/base64 -w 76
+printf '.\n'
+if [[ "$raw_present" == yes ]]; then
+  printf 'member raw_events.copy\n'
+  /usr/bin/psql -U fomo -d fomo -v ON_ERROR_STOP=1 -X -q -c "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '${snap}'; COPY (SELECT * FROM raw_events WHERE id IN (SELECT export_raw_event_ids(timestamptz '${clock}'))) TO STDOUT;" | /usr/bin/base64 -w 76
+  printf '.\n'
+fi
+hold_fd=${HOLD[1]}
+[[ "$hold_fd" =~ ^[0-9]+$ ]] && eval "exec ${hold_fd}>&-"
+wait "${HOLD_PID}" || true
+FOMO_BUNDLE
     ;;
   remove-role)
     lock
     root_owned "$remove_sql" 644
     before_events=$(psql_exec -At -c "select case when to_regclass('public.raw_events') is null then 'absent' else (select count(*)::text from raw_events) end")
-    psql_exec -v dbname=fomo -f - <"$remove_sql" >/dev/null || true
+    psql_exec -v dbname=fomo -f - <"$remove_sql" >/dev/null
     roles=$(psql_exec -At -c "select count(*) from pg_roles where rolname = 'fomo_export'")
     after_events=$(psql_exec -At -c "select case when to_regclass('public.raw_events') is null then 'absent' else (select count(*)::text from raw_events) end")
     [[ "$roles" == "0" ]] || reject "fomo_export role still exists"
     [[ "$before_events" == "$after_events" ]] || reject "application rows changed"
+    wipe_password
     echo "fomo_export_roles=0"
     echo "application_rows_unchanged=${after_events}"
+    echo "credential_removed=yes"
     ;;
 esac

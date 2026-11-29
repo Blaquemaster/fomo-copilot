@@ -1184,9 +1184,13 @@ bash_code=$?
 set -e
 test "$extra_code" -ne 0
 test "$bash_code" -ne 0
+sudo bash scripts/setup-export-user.sh "${deploy_key}.pub"
+sudo bash scripts/setup-export-user.sh "${deploy_key}.pub"
 test "$(sudo stat -c '%a' /usr/local/sbin/fomo-export-helper)" = "750"
 test "$(sudo stat -c '%U:%G' /usr/local/sbin/fomo-export-helper)" = "root:root"
-sudo grep -Fq 'NOPASSWD: /usr/local/sbin/fomo-export-helper health, /usr/local/sbin/fomo-export-helper create-role, /usr/local/sbin/fomo-export-helper export-schema, /usr/local/sbin/fomo-export-helper export-raw, /usr/local/sbin/fomo-export-helper remove-role' /etc/sudoers.d/fomo-export
+sudo grep -Fq 'env_reset' /etc/sudoers.d/fomo-export
+sudo grep -Fq 'NOPASSWD: /usr/local/sbin/fomo-export-helper health, /usr/local/sbin/fomo-export-helper create-role, /usr/local/sbin/fomo-export-helper export-bundle, /usr/local/sbin/fomo-export-helper remove-role' /etc/sudoers.d/fomo-export
+sudo grep -q 'fomo-export-helper' /etc/sudoers.d/fomo-deploy && exit 1
 sudo -u fomo-deploy test -r /usr/local/sbin/fomo-export-helper && exit 1
 sudo -u fomo-deploy test -r /etc/fomo/export-role.password && exit 1
 bash scripts/test-export-helper.sh

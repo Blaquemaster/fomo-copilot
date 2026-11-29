@@ -43,11 +43,11 @@ Cleanup uses `FOMO_STAGING_URL` as `fomo_staging` and drops only the named dispo
 
 ## Droplet helper
 
-`scripts/setup-deploy-user.sh` installs `/usr/local/sbin/fomo-export-helper` as `root:root` mode `750`. `fomo-deploy` has no `docker` group and no general sudo. `/etc/sudoers.d/fomo-export` allows only:
+`scripts/setup-export-user.sh` is the export-only bootstrap. It does not install `fomo-deploy-helper` or `/etc/sudoers.d/fomo-deploy`. It installs `fomo-deploy` with a locked password and no `docker` group, `/usr/local/sbin/fomo-export-helper` as `root:root` mode `750`, the pinned SQL under `/usr/local/lib/fomo/export/`, `/etc/fomo/export-helper.json`, and `/etc/sudoers.d/fomo-export` mode `440`. The sudoers file sets `env_reset` and allows only:
 
-`fomo-deploy ALL=(root) NOPASSWD: /usr/local/sbin/fomo-export-helper health, /usr/local/sbin/fomo-export-helper create-role, /usr/local/sbin/fomo-export-helper export-schema, /usr/local/sbin/fomo-export-helper export-raw, /usr/local/sbin/fomo-export-helper remove-role`
+`fomo-deploy ALL=(root) NOPASSWD: /usr/local/sbin/fomo-export-helper health, /usr/local/sbin/fomo-export-helper create-role, /usr/local/sbin/fomo-export-helper export-bundle, /usr/local/sbin/fomo-export-helper remove-role`
 
-The helper uses the existing `fomo-copilot` postgres container, streams the dump to stdout, and writes no dump file. This has not been run on production.
+`export-bundle` opens one `REPEATABLE READ READ ONLY` transaction, calls `pg_export_snapshot()`, and streams a text bundle to stdout. `pg_dump --snapshot` of the manifest tables and the filtered `raw_events` `COPY` both use that snapshot while the transaction stays open. The bundle is `FOMOEXPORT 1`, the snapshot id, the clock, the included tables, then base64 members `schema.dump` and `raw_events.copy`. No dump file is written. `remove-role` drops only `fomo_export`, succeeds when the role is already gone, and removes `/etc/fomo/export-role.password`. This has not been run on production.
 
 ## Throwaway age rehearsal
 
