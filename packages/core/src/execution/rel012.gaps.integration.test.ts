@@ -8,19 +8,22 @@ import {
   runExecutorOnce,
   type ExecutorClients,
 } from "../workflow/servicePass.js";
+import { authorizeIntent, createPostgresAuthorizationStore } from "./authorizer.js";
 import { encodeBase58 } from "../ingest/base58.js";
 import { accountFromLabel } from "./message.js";
+import { decodeBase58 } from "../ingest/base58.js";
+import { TOKEN_PROGRAM_ID } from "./pda.js";
+import { buildDryRunSwap } from "./swapReview.js";
 import { TEST_SIGNER_WALLET } from "./testWallet.js";
 
 const databaseUrl = process.env["PHASEC_TEST_DATABASE_URL"];
 const databaseName = "fomo_rel012_gaps_test";
 
-function clients(calls: string[], duringAuthorize?: () => Promise<void>): ExecutorClients {
+function clients(calls: string[]): ExecutorClients {
   return {
     signerWallet: TEST_SIGNER_WALLET,
     authorize: async (input) => {
-      calls.push(`authorize:${input.purpose}:${input.intentId}`);
-      await duringAuthorize?.();
+      calls.push(`authorize:${input.intentId}`);
       return { ok: true, txHash: `hash-${input.intentId}` };
     },
     sign: async (input) => {
@@ -34,16 +37,19 @@ function clients(calls: string[], duringAuthorize?: () => Promise<void>): Execut
   };
 }
 
-describe.skipIf(!databaseUrl)("REL-012 remaining gaps", () => {
+describe.skipIf(!databaseUrl)("REL-012 review gaps", () => {
   const admin = createPool(databaseUrl ?? "");
   let pool: pg.Pool | undefined;
+  let authPool: pg.Pool | undefined;
 
   afterAll(async () => {
+    await authPool?.end();
     await pool?.end();
+    await admin.query("drop role if exists fomo_auth_gap");
     await admin.end();
   });
 
-  it("rechecks the deadline and controls before signing, renews an in-flight exit lease from database time, and shares finished mints", async () => {
+  it("rechecks a jumped deadline before signing, refuses to revive an expired lease, and does not suppress an exit", async () => {
     await admin.query(
       `select pg_terminate_backend(pid) from pg_stat_activity
        where datname = $1 and pid <> pg_backend_pid()`,
@@ -56,97 +62,73 @@ describe.skipIf(!databaseUrl)("REL-012 remaining gaps", () => {
     pool = createPool(url.toString());
     const db = pool;
     await migrate(db);
-    await db.query("update risk_control set mode = 'open' where id = 1");
+    await db.query(
+      "update risk_control set mode = 'open', bankroll = 1000, max_fee = 5 where id = 1",
+    );
     const t0 = new Date("2026-12-05T15:00:00.000Z");
-    const controlsMint = encodeBase58(accountFromLabel("gap-controls"));
-    const deadlineMint = encodeBase58(accountFromLabel("gap-deadline"));
-    const finishedMint = encodeBase58(accountFromLabel("gap-finished"));
+    const entryMint = encodeBase58(accountFromLabel("gap-entry"));
     const exitMint = encodeBase58(accountFromLabel("gap-exit"));
-
-    await db.query(
-      `insert into phasec_candidate
-         (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
-       values ($1,$2,'post_graduation','wallet','pass','synthetic',false,false,$1)`,
-      [t0, controlsMint],
-    );
-    const controlCalls: string[] = [];
-    const paused = await runExecutorOnce(db, {
-      now: new Date(t0.getTime() + 1_000),
-      clients: clients(controlCalls, async () => {
-        await db.query("update risk_control set mode = 'entries_paused' where id = 1");
-      }),
-    });
-    expect(paused.state).toBe("entries_paused");
-    expect(controlCalls.filter((call) => call.startsWith("sign:"))).toEqual([]);
-    await db.query(
-      `update workflow_step set state = 'refused' where mint = $1 and step = 'execution'`,
-      [controlsMint],
-    );
-
-    await db.query("update risk_control set mode = 'open' where id = 1");
-    const deadline = await db.query<{ id: string }>(
+    const inserted = await db.query<{ id: string }>(
       `insert into phasec_candidate
          (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
        values ($1,$2,'post_graduation','wallet','pass','synthetic',false,false,$1)
        returning id::text`,
-      [t0, deadlineMint],
+      [t0, entryMint],
     );
-    const deadlineRun = `exec:candidate:${deadline.rows[0]?.id}`;
-    const deadlineCalls: string[] = [];
-    const expired = await runExecutorOnce(db, {
-      now: new Date(t0.getTime() + 1_000),
-      clients: clients(deadlineCalls, async () => {
-        await db.query("update frozen_enrollment set entry_deadline = $2 where id = $1", [
-          deadlineRun,
-          t0,
-        ]);
-      }),
+    const runId = `exec:candidate:${inserted.rows[0]?.id}`;
+    let now = new Date(t0.getTime() + 1_000);
+    const calls: string[] = [];
+    const jumped = await runExecutorOnce(db, {
+      now,
+      clock: () => now,
+      clients: {
+        signerWallet: TEST_SIGNER_WALLET,
+        authorize: async () => {
+          now = new Date(t0.getTime() + 241_000);
+          calls.push("authorize");
+          return { ok: true, txHash: "hash-jump" };
+        },
+        sign: async () => {
+          calls.push("sign");
+          return { ok: true, signature: "sig", reason: "signed", submit: false };
+        },
+        cancel: async () => {
+          calls.push("cancel");
+          return { ok: true };
+        },
+      },
     });
-    expect(expired.state).toBe("expired_unfilled");
-    expect(deadlineCalls.filter((call) => call.startsWith("sign:"))).toEqual([]);
-    expect(deadlineCalls).toContain(`cancel:${deadlineRun}`);
+    expect(jumped.state).toBe("expired_unfilled");
+    expect(calls).toEqual(["authorize", "cancel"]);
+    expect(
+      (
+        await db.query(
+          "select 1 from execution_checkpoint where intent_id = $1 and stage = 'signed'",
+          [runId],
+        )
+      ).rowCount,
+    ).toBe(0);
 
-    const finished = await db.query<{ id: string }>(
+    const signed = await db.query<{ id: string }>(
       `insert into phasec_candidate
          (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
        values ($1,$2,'post_graduation','wallet','pass','synthetic',false,false,$1)
        returning id::text`,
-      [t0, finishedMint],
+      [t0, encodeBase58(accountFromLabel("gap-signed"))],
     );
-    const finishedRun = `exec:candidate:${finished.rows[0]?.id}`;
-    const finishCalls: string[] = [];
-    process.env["WORKER_ID"] = "worker-a";
-    const done = await runExecutorOnce(db, {
-      now: new Date(t0.getTime() + 1_000),
-      clients: clients(finishCalls),
-    });
-    delete process.env["WORKER_ID"];
-    expect(done.state).toBe("signed");
-    await db.query(`delete from workflow_step where mint = $1 and step = 'execution'`, [
-      finishedMint,
+    const signedRun = `exec:candidate:${signed.rows[0]?.id}`;
+    const signedCalls: string[] = [];
+    expect(
+      (
+        await runExecutorOnce(db, {
+          now: new Date(t0.getTime() + 1_000),
+          clients: clients(signedCalls),
+        })
+      ).state,
+    ).toBe("signed");
+    await db.query(`delete from workflow_step where run_id = $1 and step = 'execution'`, [
+      signedRun,
     ]);
-    await db.query(`delete from execution_checkpoint where intent_id = $1 and stage = 'reserved'`, [
-      finishedRun,
-    ]);
-    const again: string[] = [];
-    process.env["WORKER_ID"] = "worker-b";
-    const blocked = await runExecutorOnce(db, {
-      now: new Date(t0.getTime() + 2_000),
-      clients: clients(again),
-    });
-    delete process.env["WORKER_ID"];
-    expect(blocked.state).toBe("idle");
-    expect(again).toEqual([]);
-    await db.query("delete from finished_mint where mint = $1", [finishedMint]);
-    process.env["WORKER_ID"] = "worker-b";
-    const resumed = await runExecutorOnce(db, {
-      now: new Date(t0.getTime() + 3_000),
-      clients: clients(again),
-    });
-    delete process.env["WORKER_ID"];
-    expect(resumed.mint).toBe(finishedMint);
-    expect(again).toContain(`sign:${finishedRun}`);
-
     await recordFillInventory(db, {
       mint: exitMint,
       runId: "gap-exit-fill",
@@ -155,61 +137,96 @@ describe.skipIf(!databaseUrl)("REL-012 remaining gaps", () => {
       kind: "confirmed",
       now: t0,
     });
-    let release: () => void = () => undefined;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
     const exitCalls: string[] = [];
-    const exitClients: ExecutorClients = {
-      signerWallet: TEST_SIGNER_WALLET,
-      authorize: async (input) => {
-        exitCalls.push(`authorize:${input.intentId}`);
-        return { ok: true, txHash: `hash-${input.intentId}` };
-      },
-      sign: async (input) => {
-        exitCalls.push(`sign-start:${input.intentId}`);
-        await gate;
-        return { ok: true, signature: `sig-${input.intentId}`, reason: "signed", submit: false };
-      },
-    };
-    process.env["WORKER_ID"] = "worker-a";
-    const inflight = runExecutorOnce(db, { now: t0, clients: exitClients });
-    const exitRun = `exit:${exitMint}`;
-    for (let i = 0; i < 50 && !exitCalls.some((call) => call.startsWith("sign-start:")); i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    expect(exitCalls.some((call) => call.startsWith("sign-start:"))).toBe(true);
-    const fresh = await renewHeldExitLease(db, {
-      intentId: exitRun,
-      workerId: "worker-a",
-      generation: 1,
+    process.env["WORKER_ID"] = "worker-b";
+    const exit = await runExecutorOnce(db, {
+      now: new Date(t0.getTime() + 2_000),
+      clients: clients(exitCalls),
     });
-    expect(fresh).toBe(false);
-    await db.query(
-      `update execution_claim set leased_until = now() + interval '80 seconds' where intent_id = $1`,
-      [exitRun],
-    );
-    const renewed = await renewHeldExitLease(db, {
-      intentId: exitRun,
-      workerId: "worker-a",
-      generation: 1,
-    });
-    expect(renewed).toBe(true);
-    const extended = await db.query<{ held: boolean }>(
-      `select leased_until > now() + interval '100 seconds' as held
-       from execution_claim where intent_id = $1 and worker_id = 'worker-a' and generation = 1`,
-      [exitRun],
-    );
-    expect(extended.rows[0]?.held).toBe(true);
-    const lost = await renewHeldExitLease(db, {
-      intentId: exitRun,
-      workerId: "worker-b",
-      generation: 1,
-    });
-    expect(lost).toBe(false);
-    release();
-    const finishedExit = await inflight;
     delete process.env["WORKER_ID"];
-    expect(finishedExit.state).toBe("signed");
+    expect(exit.mint).toBe(exitMint);
+    expect(exitCalls.some((call) => call.startsWith(`sign:exit:`))).toBe(true);
+    const again: string[] = [];
+    const blocked = await runExecutorOnce(db, {
+      now: new Date(t0.getTime() + 3_000),
+      clients: clients(again),
+    });
+    expect(blocked.mint).not.toBe(encodeBase58(accountFromLabel("gap-signed")));
+    expect(again.some((call) => call === `sign:${signedRun}`)).toBe(false);
+
+    const exitRun = `exit:${exitMint}`;
+    await db.query(
+      `update execution_claim set leased_until = now() - interval '1 second', signature = null
+       where intent_id = $1`,
+      [exitRun],
+    );
+    await db.query(`delete from execution_checkpoint where intent_id = $1 and stage = 'signed'`, [
+      exitRun,
+    ]);
+    expect(
+      await renewHeldExitLease(db, { intentId: exitRun, workerId: "worker-b", generation: 1 }),
+    ).toBe(false);
+    process.env["WORKER_ID"] = "worker-a";
+    const reclaimed = await runExecutorOnce(db, {
+      now: new Date(t0.getTime() + 4_000),
+      clients: clients([]),
+    });
+    delete process.env["WORKER_ID"];
+    expect(reclaimed.mint).toBe(exitMint);
+
+    await admin.query("drop role if exists fomo_auth_gap");
+    await db.query("create role fomo_auth_gap login password 'password1'");
+    await db.query(`grant connect on database ${databaseName} to fomo_auth_gap`);
+    await db.query("grant usage on schema public to fomo_auth_gap");
+    await db.query("grant select on risk_control to fomo_auth_gap");
+    await db.query("grant select, insert on risk_reservation to fomo_auth_gap");
+    await db.query("grant select, insert, update on risk_authorization to fomo_auth_gap");
+    const authUrl = new URL(url.toString());
+    authUrl.username = "fomo_auth_gap";
+    authUrl.password = "password1";
+    authPool = createPool(authUrl.toString());
+    const store = createPostgresAuthorizationStore(authPool);
+    const wallet = encodeBase58(accountFromLabel("wallet"));
+    const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
+    const issued = await authorizeIntent(store, {
+      intentId: "auth-role",
+      mint: entryMint,
+      purpose: "entry",
+      txMessage: buildDryRunSwap({
+        wallet: accountFromLabel("wallet"),
+        inputMint: decodeBase58("So11111111111111111111111111111111111111112"),
+        outputMint: decodeBase58(entryMint),
+        inputTokenProgram: tokenProgram,
+        outputTokenProgram: tokenProgram,
+        inAmount: 1_000_000,
+        quotedOut: 2_000_000,
+        slippageBps: 50,
+        side: "buy",
+      }),
+      wallet,
+      at: Date.now(),
+      reservationUsd: 5,
+      entryDeadline: Date.now() - 1_000,
+    });
+    expect(issued.ok).toBe(true);
+    if (!issued.ok) return;
+    const consumed = await store.consume("auth-role", issued.txHash, Date.now());
+    expect(consumed?.txHash).toBe(issued.txHash);
+    expect(
+      await store.refuse({ intentId: "auth-role", txHash: issued.txHash, disposition: "refused" }),
+    ).toBe(false);
+    expect(await store.recordSignature("auth-role", issued.txHash, "persisted-sig")).toBe(true);
+    await db.query(
+      "update risk_authorization set expires_at = now() - interval '1 hour' where intent_id = 'auth-role'",
+    );
+    const lookedUp = await store.replay("auth-role", issued.txHash);
+    expect(lookedUp?.signature).toBe("persisted-sig");
+    expect(
+      (
+        await authPool.query(
+          "select count(*)::int as n from risk_reservation where id = 'auth-role'",
+        )
+      ).rows[0]?.n,
+    ).toBe(1);
   });
 });

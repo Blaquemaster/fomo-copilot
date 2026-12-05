@@ -26,6 +26,8 @@ Backups are age ciphertext under /var/lib/fomo/backups, root-owned mode 0700, fi
 They are written as .partial files with umask 077 and renamed only after both dumps succeed;
 a failed dump leaves no backup file. The recipient is the root-owned age public key in
 /etc/fomo/backup-recipient, and age must be installed on the host.
+Age is provisioned separately from this bootstrap and must already be installed and able to encrypt.
+The bootstrap refuses to change the machine until that check passes. The private key stays off the droplet.
 The role dump keeps passwords inside that ciphertext and is not written with --no-role-passwords.
 Nothing from the backup is placed in the deploy home.
 

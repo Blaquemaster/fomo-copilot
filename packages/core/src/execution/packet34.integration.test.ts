@@ -142,8 +142,13 @@ describe.skipIf(!databaseUrl)("packet 34 durable rules", () => {
       now: new Date(t0.getTime() + 21_000),
       clients: executor,
     });
-    expect(reopened.state, JSON.stringify({ reopened, calls })).toBe("signed");
-    expect(calls).toContain(`authorize:${pausedRun}`);
+    expect(reopened.state).toBe("idle");
+    expect(calls.some((call) => call === `authorize:${pausedRun}`)).toBe(false);
+    const stillPaused = await db.query<{ execution_state: string }>(
+      "select execution_state from completion_decision where id = $1",
+      [pausedRun],
+    );
+    expect(stillPaused.rows[0]?.execution_state).toBe("unfilled_paused");
 
     const ambiguous = await db.query<{ id: string }>(
       `insert into phasec_candidate
@@ -262,6 +267,12 @@ describe.skipIf(!databaseUrl)("packet 34 durable rules", () => {
     expect(await store.consume("packet-auth", issued.txHash, Date.now(), 51)).toBeNull();
     const consumed = await store.consume("packet-auth", issued.txHash, Date.now(), 49);
     expect(consumed?.txHash).toBe(issued.txHash);
-    expect(await store.refuse("packet-auth")).toBe(false);
+    expect(
+      await store.refuse({
+        intentId: "packet-auth",
+        txHash: issued.txHash,
+        disposition: "refused",
+      }),
+    ).toBe(false);
   });
 });

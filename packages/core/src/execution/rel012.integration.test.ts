@@ -210,14 +210,19 @@ describe.skipIf(!databaseUrl)("REL-012 corrections (packet 35)", () => {
         "unfilled_paused",
         "unfilled_paused",
       ]);
-      // After each frozen deadline the paused entry is selected again and becomes terminal.
-      expect((await runExecutorOnce(db, { now: at(241), clients: clients(s) })).state).toBe(
-        "expired_unfilled",
+      // unfilled_paused stays terminal inside the deadline and after it, including a reopen.
+      await db.query("update risk_control set mode = 'open' where id = 1");
+      expect((await runExecutorOnce(db, { now: at(30), clients: clients(s) })).mint).toBeNull();
+      expect((await runExecutorOnce(db, { now: at(241), clients: clients(s) })).mint).toBeNull();
+      expect((await runExecutorOnce(db, { now: at(246), clients: clients(s) })).mint).toBeNull();
+      const stayed = await db.query<{ execution_state: string }>(
+        "select execution_state from completion_decision where id = any($1) order by id",
+        [[first, second]],
       );
-      expect((await runExecutorOnce(db, { now: at(242), clients: clients(s) })).mint).toBeNull();
-      expect((await runExecutorOnce(db, { now: at(246), clients: clients(s) })).state).toBe(
-        "expired_unfilled",
-      );
+      expect(stayed.rows.map((r) => r.execution_state)).toEqual([
+        "unfilled_paused",
+        "unfilled_paused",
+      ]);
       const auths = await db.query("select 1 from risk_authorization");
       expect(auths.rowCount).toBe(0);
     } finally {

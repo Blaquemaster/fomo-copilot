@@ -24,6 +24,10 @@ export interface DurableAuthorization {
   altPins: readonly string[];
   programs: readonly string[];
   expiresAt: number;
+  /** Immutable entry deadline bound at authorization. Null for exits. */
+  entryDeadline: number | null;
+  /** Durable signature. Consumption alone does not set this. */
+  signature: string | null;
 }
 
 export interface RiskControl {
@@ -62,7 +66,7 @@ export interface AuthorizationStore {
   cancel(intentId: string): Promise<boolean>;
   /** Records the signature the signer produced for a consumed authorization. */
   recordSignature(intentId: string, txHash: string, signature: string): Promise<boolean>;
-  refuse(intentId: string): Promise<boolean>;
+  refuse(input: { intentId: string; txHash: string; disposition: "refused" }): Promise<boolean>;
   noteSigner(input: {
     intentId: string;
     signer: "refused" | "unknown" | "signed";
@@ -83,6 +87,8 @@ export function issueAuthorization(
     at: number;
     reservationUsd: number;
     terms: SwapTerms;
+    /** Entry deadline copied into the grant. Exits omit it. */
+    entryDeadline?: number | null;
   },
 ):
   | {
@@ -108,6 +114,7 @@ export function issueAuthorization(
   if (input.terms.wallet !== input.wallet) return { ok: false, reason: "wallet_mismatch" };
   if (input.terms.txHash !== hashMessage(input.txMessage))
     return { ok: false, reason: "hash_mismatch" };
+  // fee_shortfall is the configured fee cap, not a wallet-balance or funding check.
   if (input.purpose === "exit") {
     if (input.terms.feeLamports > control.maxFee) return { ok: false, reason: "fee_shortfall" };
   } else if (input.terms.feeLamports > control.maxFee) {
@@ -139,6 +146,8 @@ export function issueAuthorization(
     altPins: input.terms.altPins,
     programs: input.terms.programs,
     expiresAt: input.at + AUTHORIZATION_TTL_MS,
+    entryDeadline: input.purpose === "entry" ? (input.entryDeadline ?? null) : null,
+    signature: null,
   };
   return { ok: true, authorization, reservationAmount: input.reservationUsd };
 }
@@ -153,6 +162,7 @@ export async function authorizeIntent(
     wallet: string;
     at: number;
     reservationUsd: number;
+    entryDeadline?: number | null;
     slot?: number;
     resolver?: LookupTableResolver;
   },
@@ -344,10 +354,20 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
     return Promise.resolve({ ...row });
   }
 
-  refuse(intentId: string): Promise<boolean> {
-    const row = this.rows.get(intentId);
-    if (!row || row.consumed || row.invalidated || row.signature !== null)
+  refuse(input: { intentId: string; txHash: string; disposition: "refused" }): Promise<boolean> {
+    if (input.disposition !== "refused") return Promise.resolve(false);
+    const row = this.rows.get(input.intentId);
+    if (
+      !row ||
+      row.txHash !== input.txHash ||
+      row.consumed ||
+      row.invalidated ||
+      row.signature !== null ||
+      row.signer === "signed" ||
+      row.signer === "unknown"
+    ) {
       return Promise.resolve(false);
+    }
     row.invalidated = true;
     row.signer = "refused";
     return Promise.resolve(true);
@@ -383,6 +403,8 @@ interface AuthorizationRow {
   alt_pins: string;
   programs: string;
   expires_at: Date;
+  entry_deadline: Date | null;
+  signature: string | null;
 }
 
 function fromAuthorizationRow(row: AuthorizationRow): DurableAuthorization {
@@ -400,6 +422,8 @@ function fromAuthorizationRow(row: AuthorizationRow): DurableAuthorization {
     altPins: row.alt_pins.length === 0 ? [] : row.alt_pins.split(","),
     programs: row.programs.length === 0 ? [] : row.programs.split(","),
     expiresAt: row.expires_at.getTime(),
+    entryDeadline: row.entry_deadline ? row.entry_deadline.getTime() : null,
+    signature: row.signature,
   };
 }
 
@@ -449,6 +473,7 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
         input.authorization.altPins.join(","),
         input.authorization.programs.join(","),
         input.authorization.expiresAt,
+        input.authorization.entryDeadline,
       ];
       try {
         await client.query("begin");
@@ -497,6 +522,7 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
                tx_hash = $3, wallet = $4, assets = $5, max_spend = $6, max_fees = $7,
                min_out = $8, output_mint = $9, destination = $10, alt_pins = $11, programs = $12,
                expires_at = to_timestamp($13 / 1000.0),
+               entry_deadline = to_timestamp($14::double precision / 1000.0),
                invalidated_at = null, consumed_at = null, signature = null,
                signer_status = 'none', last_valid_block_height = null
              where intent_id = $1 and reservation_id = $2`,
@@ -518,8 +544,9 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
         await client.query(
           `insert into risk_authorization
             (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees,
-             min_out, output_mint, destination, alt_pins, programs, expires_at, created_at)
-           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,to_timestamp($13 / 1000.0),now())`,
+             min_out, output_mint, destination, alt_pins, programs, expires_at, entry_deadline, created_at)
+           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,to_timestamp($13 / 1000.0),
+             to_timestamp($14::double precision / 1000.0),now())`,
           values,
         );
         await client.query("commit");
@@ -554,6 +581,8 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
         alt_pins: string;
         programs: string;
         expires_at: Date;
+        entry_deadline: Date | null;
+        signature: string | null;
       }>(
         `update risk_authorization
          set consumed_at = now()
@@ -566,7 +595,7 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
              )
            )
          returning intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees,
-           min_out, output_mint, destination, alt_pins, programs, expires_at`,
+           min_out, output_mint, destination, alt_pins, programs, expires_at, entry_deadline, signature`,
         [intentId, txHash, at, currentBlockHeight],
       );
       const row = result.rows[0];
@@ -575,7 +604,7 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
     async replay(intentId, txHash) {
       const result = await pool.query<AuthorizationRow>(
         `select intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees,
-           min_out, output_mint, destination, alt_pins, programs, expires_at
+           min_out, output_mint, destination, alt_pins, programs, expires_at, entry_deadline, signature
          from risk_authorization
          where intent_id = $1 and tx_hash = $2 and consumed_at is not null and invalidated_at is null`,
         [intentId, txHash],
@@ -604,13 +633,16 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
       );
       return (result.rowCount ?? 0) > 0;
     },
-    async refuse(intentId) {
+    async refuse(input) {
+      if (input.disposition !== "refused") return false;
       const result = await pool.query(
         `update risk_authorization
-         set invalidated_at = now(), signer_status = 'refused', signature = null
-         where intent_id = $1 and consumed_at is null and invalidated_at is null and signature is null
+         set invalidated_at = now(), signer_status = 'refused'
+         where intent_id = $1 and tx_hash = $2
+           and consumed_at is null and invalidated_at is null and signature is null
+           and coalesce(signer_status, 'none') not in ('signed', 'unknown', 'signing_unknown')
          returning intent_id`,
-        [intentId],
+        [input.intentId, input.txHash],
       );
       return (result.rowCount ?? 0) > 0;
     },
@@ -696,6 +728,8 @@ async function handleAuthorizer(
     reservationUsd?: number;
     replay?: boolean;
     signature?: string;
+    disposition?: string;
+    entryDeadline?: number | null;
   };
   try {
     parsed = JSON.parse(body) as typeof parsed;
@@ -725,10 +759,21 @@ async function handleAuthorizer(
       json(response, 400, { ok: false, reason: "body" });
       return;
     }
-    const won =
-      url.pathname === "/refuse"
-        ? await store.refuse(parsed.intentId)
-        : await store.cancel(parsed.intentId);
+    if (url.pathname === "/refuse") {
+      if (parsed.disposition !== "refused" || !parsed.txHash) {
+        json(response, 400, { ok: false, reason: "disposition" });
+        return;
+      }
+      json(response, 200, {
+        ok: await store.refuse({
+          intentId: parsed.intentId,
+          txHash: parsed.txHash,
+          disposition: "refused",
+        }),
+      });
+      return;
+    }
+    const won = await store.cancel(parsed.intentId);
     json(response, 200, { ok: won });
     return;
   }
@@ -764,6 +809,7 @@ async function handleAuthorizer(
       wallet: parsed.wallet,
       at: now(),
       reservationUsd: parsed.reservationUsd ?? (parsed.purpose === "entry" ? 5 : 0),
+      entryDeadline: parsed.entryDeadline ?? null,
       resolver,
       slot,
     }),

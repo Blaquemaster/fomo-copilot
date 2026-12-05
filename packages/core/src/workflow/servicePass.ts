@@ -58,6 +58,7 @@ export interface ExecutorClients {
     txMessageBase64: string;
     wallet: string;
     reservationUsd: number;
+    entryDeadline?: number | null;
   }) => Promise<{ ok: true; txHash: string } | { ok: false; reason: string }>;
   /**
    * Signs the authorized message. A thrown error means the outcome is unknown: the caller keeps
@@ -114,7 +115,7 @@ async function writeLeg(
 
 export async function runExecutorOnce(
   pool: pg.Pool,
-  input: { now: Date; clients: ExecutorClients | null },
+  input: { now: Date; clock?: () => Date; clients: ExecutorClients | null },
 ): Promise<ServiceReport> {
   if (!input.clients) {
     return {
@@ -220,20 +221,19 @@ export async function runExecutorOnce(
            where w.mint = c.mint and w.step = 'opportunity' and w.detail = 'signing_halt'
          )
        )
-       and not exists (select 1 from finished_mint fm where fm.mint = c.mint)
-       and not (
-         $2 in ('entries_paused', 'exits_only')
-         and exists (
-           select 1 from completion_decision d
-           join frozen_enrollment e on e.id = d.id
-           where d.id = 'exec:candidate:' || c.id::text
-             and d.execution_state = 'unfilled_paused'
-             and e.entry_deadline >= $3
-         )
+       and not exists (
+         select 1 from completion_decision d
+         where d.id = 'exec:candidate:' || c.id::text
+           and d.execution_state = 'unfilled_paused'
+       )
+       and not exists (
+         select 1 from execution_checkpoint k
+         where k.intent_id = 'exec:candidate:' || c.id::text
+           and k.stage in ('signed', 'submitted', 'ambiguous')
        )
      order by pass_at asc
      limit 1`,
-    [workerId, mode, input.now],
+    [workerId, mode],
   );
   const row = found.rows[0];
   if (!row) {
@@ -576,6 +576,13 @@ export async function runExecutorOnce(
           txMessageBase64,
           wallet: input.clients.signerWallet,
           reservationUsd: 5,
+          entryDeadline:
+            (
+              await pool.query<{ entry_deadline: Date }>(
+                "select entry_deadline from frozen_enrollment where id = $1",
+                [runId],
+              )
+            ).rows[0]?.entry_deadline?.getTime() ?? null,
         })
       : { ok: false as const, reason: "not_admitted" };
   let signed: SignResult;
@@ -587,18 +594,43 @@ export async function runExecutorOnce(
        on conflict (intent_id, stage) do nothing`,
       [runId, workerId, input.now],
     );
-    const still = await entryMaySign(pool, runId, input.now);
+    const still = await entryMaySign(pool, runId, (input.clock ?? (() => input.now))());
     if (still === "expired") {
-      await input.clients.cancel?.(runId).catch(() => undefined);
       const signedAlready = await pool.query(
         `select 1 from execution_checkpoint
          where intent_id = $1 and stage in ('signed', 'submitted', 'ambiguous')`,
         [runId],
       );
-      if ((signedAlready.rowCount ?? 0) > 0) {
+      const grant = await pool.query<{ consumed: boolean; signature: string | null }>(
+        `select consumed_at is not null as consumed, signature
+         from risk_authorization where intent_id = $1`,
+        [runId],
+      );
+      if ((signedAlready.rowCount ?? 0) > 0 || grant.rows[0]?.signature) {
         return {
           service: "executor",
           state: "reconcile",
+          mint: row.mint,
+          policyVersion: POLICY_VERSION,
+          submit: false,
+          latencyMs: null,
+        };
+      }
+      if (grant.rows[0]?.consumed) {
+        return {
+          service: "executor",
+          state: "signing_unknown",
+          mint: row.mint,
+          policyVersion: POLICY_VERSION,
+          submit: false,
+          latencyMs: null,
+        };
+      }
+      const cancelled = await input.clients.cancel?.(runId).catch(() => null);
+      if (!cancelled?.ok) {
+        return {
+          service: "executor",
+          state: "signing_unknown",
           mint: row.mint,
           policyVersion: POLICY_VERSION,
           submit: false,
@@ -651,6 +683,16 @@ export async function runExecutorOnce(
       signature: null,
       reason: entryAuthorized.ok ? "not_admitted" : entryAuthorized.reason,
       submit: false,
+    };
+  }
+  if (!signed.ok && (signed.reason === "signing_unknown" || signed.reason === "entry_deadline")) {
+    return {
+      service: "executor",
+      state: signed.reason,
+      mint: row.mint,
+      policyVersion: POLICY_VERSION,
+      submit: false,
+      latencyMs: null,
     };
   }
   if (signed.submit !== false || placed.sent !== false) {
@@ -785,10 +827,6 @@ export async function runExecutorOnce(
   } finally {
     client.release();
   }
-  await pool.query(
-    `insert into finished_mint (mint, recorded_at) values ($1, $2) on conflict (mint) do nothing`,
-    [row.mint, input.now],
-  );
   return {
     service: "executor",
     state: signed.reason,
@@ -845,6 +883,7 @@ export async function renewHeldExitLease(
      set leased_until = now() + interval '120 seconds'
      where intent_id = $1 and worker_id = $2 and generation = $3
        and signature is null
+       and leased_until > now()
        and leased_until <= now() + interval '90 seconds'
      returning intent_id`,
     [input.intentId, input.workerId, input.generation],

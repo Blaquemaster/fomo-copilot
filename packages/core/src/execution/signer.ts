@@ -21,12 +21,21 @@ export async function signAuthorizedMessage(input: {
     txHash: string,
     replay?: boolean,
   ) => Promise<{ ok: true; authorization: DurableAuthorization } | { ok: false; reason: string }>;
-  /** Durably invalidates the authorization after a definitive refusal with no signature. */
-  refuse?: (intentId: string) => Promise<unknown>;
-  /** Records the produced signature against the consumed authorization. */
-  recordSignature?: (intentId: string, txHash: string, signature: string) => Promise<unknown>;
-  /** Only re-sign an authorization that was already consumed; never consume a new one. */
+  /** Durably invalidates an unconsumed grant after an authenticated refusal. */
+  refuse?: (input: {
+    intentId: string;
+    txHash: string;
+    disposition: "refused";
+  }) => Promise<unknown>;
+  /**
+   * Persists the signature before it is returned. A false or thrown result keeps the
+   * attempt signing_unknown and does not hand the signature to the caller.
+   */
+  recordSignature?: (intentId: string, txHash: string, signature: string) => Promise<boolean>;
+  /** Only return a signature that was already persisted. Never create the first one. */
   replayOnly?: boolean;
+  /** Clock used to enforce a bound entry deadline before a new signature. */
+  now?: number;
   privateKey: KeyObject;
   signerWallet: string;
   resolver: LookupTableResolver;
@@ -38,26 +47,39 @@ export async function signAuthorizedMessage(input: {
   } catch {
     return refused("body");
   }
-  const definitive = async (reason: string): Promise<SignResult> => {
-    // Nothing was signed, so the authorization is invalidated and the executor may start a
-    // new attempt under the same intent after repeating its risk checks.
-    if (!input.replayOnly) await input.refuse?.(input.intentId).catch(() => undefined);
+  const definitive = async (reason: string, txHash: string | null): Promise<SignResult> => {
+    if (!input.replayOnly && txHash) {
+      await input
+        .refuse?.({ intentId: input.intentId, txHash, disposition: "refused" })
+        .catch(() => undefined);
+    }
     return refused(reason);
   };
   const reviewed = await reviewSwapMessage(txMessage, input.resolver, input.slot ?? 0);
-  if (!reviewed.ok) return definitive(reviewed.reason);
-  if (reviewed.terms.wallet !== input.signerWallet) return definitive("wallet_mismatch");
-  let consumed = input.replayOnly
-    ? await input.consume(input.intentId, reviewed.terms.txHash, true)
-    : await input.consume(input.intentId, reviewed.terms.txHash);
-  if (!consumed.ok && !input.replayOnly && consumed.reason === "authorization_not_usable") {
-    // A previous response may have been lost after this exact message was consumed:
-    // re-signing it yields the identical deterministic signature, never a competing one.
-    const replayed = await input.consume(input.intentId, reviewed.terms.txHash, true);
-    if (replayed.ok) consumed = replayed;
+  if (!reviewed.ok) return definitive(reviewed.reason, null);
+  if (reviewed.terms.wallet !== input.signerWallet)
+    return definitive("wallet_mismatch", reviewed.terms.txHash);
+  const stored = await input.consume(input.intentId, reviewed.terms.txHash, true);
+  if (stored.ok && stored.authorization.signature) {
+    return {
+      ok: true,
+      signature: stored.authorization.signature,
+      reason: "submission_boundary_held",
+      submit: false,
+    };
   }
-  if (!consumed.ok) return refused(input.replayOnly ? "not_signed" : consumed.reason);
+  if (input.replayOnly) {
+    if (stored.ok) return { ok: false, signature: null, reason: "signing_unknown", submit: false };
+    return refused("not_signed");
+  }
+  if (stored.ok) return { ok: false, signature: null, reason: "signing_unknown", submit: false };
+  const consumed = await input.consume(input.intentId, reviewed.terms.txHash);
+  if (!consumed.ok) return refused(consumed.reason);
   const authorization = consumed.authorization;
+  const now = input.now ?? Date.now();
+  if (authorization.entryDeadline !== null && now > authorization.entryDeadline) {
+    return { ok: false, signature: null, reason: "signing_unknown", submit: false };
+  }
   if (
     authorization.txHash !== reviewed.terms.txHash ||
     authorization.wallet !== input.signerWallet ||
@@ -72,9 +94,14 @@ export async function signAuthorizedMessage(input: {
   }
   maySubmitToNetwork();
   const signature = sign(null, txMessage, input.privateKey).toString("base64url");
-  await input
-    .recordSignature?.(input.intentId, reviewed.terms.txHash, signature)
-    .catch(() => undefined);
+  let persisted: boolean;
+  try {
+    persisted =
+      (await input.recordSignature?.(input.intentId, reviewed.terms.txHash, signature)) === true;
+  } catch {
+    persisted = false;
+  }
+  if (!persisted) return { ok: false, signature: null, reason: "signing_unknown", submit: false };
   return { ok: true, signature, reason: "submission_boundary_held", submit: false };
 }
 
@@ -164,9 +191,13 @@ async function handleSign(
         "/consume",
         replay ? { intentId, txHash, replay: true } : { intentId, txHash },
       )) as { ok: true; authorization: DurableAuthorization } | { ok: false; reason: string },
-    refuse: (intentId) => post("/refuse", { intentId }),
-    recordSignature: (intentId, txHash, signature) =>
-      post("/signature", { intentId, txHash, signature }),
+    refuse: (body) => post("/refuse", body),
+    recordSignature: async (intentId, txHash, signature) => {
+      const recorded = (await post("/signature", { intentId, txHash, signature })) as {
+        ok?: boolean;
+      };
+      return recorded.ok === true;
+    },
   });
   async function post(path: string, payload: unknown): Promise<unknown> {
     const authorizer = await fetch(`${input.authorizerUrl}${path}`, {

@@ -89,14 +89,36 @@ export function inFrozenComparison(row: {
   );
 }
 
+/**
+ * A missing decision stays unresolved. A closed window finalizes an unfilled outcome only once
+ * non-execution is established. An uncertain or signed attempt is never finalized as zero.
+ * A terminal unfilled_paused enrollment stays that way.
+ */
+export function finalizedUnfilledState(input: {
+  executionState: string | null;
+  windowClosed: boolean;
+  nonExecutionEstablished: boolean;
+  uncertain: boolean;
+}): string | null {
+  if (input.uncertain) return "signing_unknown";
+  if (input.executionState === "unfilled_paused") return "unfilled_paused";
+  if (!input.windowClosed || !input.nonExecutionEstablished) return input.executionState;
+  return input.executionState === "expired_unfilled" ? "expired_unfilled" : "expired_unfilled";
+}
+
 /** An unexecuted entry with no fee is zero. A fee is a loss. Uncertain execution stays unresolved. */
 export function comparisonOutcome(input: { executionState: string | null; fee: number | null }): {
   enrolled: true;
   filled: false;
   outcome: number | null;
 } {
-  if (input.executionState === "unresolved")
+  if (
+    input.executionState === null ||
+    input.executionState === "unresolved" ||
+    input.executionState === "signing_unknown"
+  ) {
     return { enrolled: true, filled: false, outcome: null };
+  }
   if (input.fee !== null && input.fee > 0)
     return { enrolled: true, filled: false, outcome: -input.fee };
   if (input.executionState === "expired_unfilled" || input.executionState === "unfilled_paused") {

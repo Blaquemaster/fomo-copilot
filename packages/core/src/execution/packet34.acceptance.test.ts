@@ -121,7 +121,10 @@ describe("authorization lifecycle", () => {
     };
     const issued = await authorizeIntent(store, request);
     expect(issued.ok).toBe(true);
-    expect(await store.refuse("intent-1")).toBe(true);
+    if (!issued.ok) return;
+    expect(
+      await store.refuse({ intentId: "intent-1", txHash: issued.txHash, disposition: "refused" }),
+    ).toBe(true);
     expect(
       nextAuthorization({
         present: true,
@@ -136,7 +139,14 @@ describe("authorization lifecycle", () => {
     ).toBe("durable_refusal");
     const recovered = await authorizeIntent(store, { ...request, at: 2_000 });
     expect(recovered.ok).toBe(true);
-    expect(await store.refuse("intent-1")).toBe(true);
+    if (!recovered.ok) return;
+    expect(
+      await store.refuse({
+        intentId: "intent-1",
+        txHash: recovered.txHash,
+        disposition: "refused",
+      }),
+    ).toBe(true);
     expect(
       await store.noteSigner({
         intentId: "intent-1",
@@ -193,7 +203,9 @@ describe("authorization lifecycle", () => {
     ).toEqual({ ok: false, reason: "single_intent" });
     const consumed = await store.consume("intent-2", issued.txHash, 1_000, 39);
     expect(consumed?.txHash).toBe(issued.txHash);
-    expect(await store.refuse("intent-2")).toBe(false);
+    expect(
+      await store.refuse({ intentId: "intent-2", txHash: issued.txHash, disposition: "refused" }),
+    ).toBe(false);
     expect(competeAuthorization({ consumed: true, invalidated: false, action: "cancel" }).won).toBe(
       false,
     );

@@ -88,7 +88,6 @@ DECLARE
     'execution_park',
     'frozen_enrollment',
     'execution_claim',
-    'finished_mint',
     'workflow_step',
     'diagnostic_spend',
     'diagnostic_spend_event'
