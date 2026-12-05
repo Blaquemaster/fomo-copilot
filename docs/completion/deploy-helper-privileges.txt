@@ -15,5 +15,15 @@ diagnostic-start
 diagnostic-stop
 migrate
 
+backup, promote, diagnostic-start and migrate pass /etc/fomo/production.env to containers. The
+helper refuses that file when it is not root-owned, when it sets AUTOBUY_LIVE_CONFIRMED,
+AUTHORIZER_TOKEN, any SIGNER_* variable, SIGNING_KEY or WALLET_PRIVATE_KEY, or when it sets
+AUTOBUY_MODE to anything other than off or dry_run. install-rollback refuses rollback sources
+that are not root-owned.
+
+promote, diagnostic-start and migrate pull ghcr.io/blaquemaster/fomo-copilot/ingestor@<digest>
+from the root-owned authorization manifest. A release with pushed:false needs the separately
+approved publish step first.
+
 Export sudoers stay separate:
 fomo-deploy ALL=(root) NOPASSWD: /usr/local/sbin/fomo-export-helper health, /usr/local/sbin/fomo-export-helper create-role, /usr/local/sbin/fomo-export-helper export-bundle, /usr/local/sbin/fomo-export-helper remove-role

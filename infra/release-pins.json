@@ -17,7 +17,7 @@
     "scripts/setup-deploy-user.sh": "105972a429a27995dd90a6cc684505d1659c4fdf1f40ffe8bcbe82e6801a9113",
     "scripts/setup-export-user.sh": "f942cfb752a927d2645eb3da0596a07f4a45479685fcdb8c9bd0ccee31b33259",
     "scripts/fomo-export-helper": "fb17c500de8219df3c50e30db8933025feabab082e869971da9512c7824218d7",
-    "scripts/fomo-deploy-helper": "b275a6a3df62758d4bf91934372584eb0cb56bbb500cd5f64808604b0f5f35ec",
+    "scripts/fomo-deploy-helper": "2c801ff495a8808c61a0e0ec57eab568dafcb2c0c17042f9a40556f7c62ee59a",
     "scripts/cutover-report.sh": "857f3483bec8bcb8bdd963d7d3379d011a306d285a73dbedc68429e4015e1f38",
     "scripts/copy-tested-oci.sh": "ab2ba48b4a3defcf59acc63cd0f7f69c1094017d2e105818017ceecbe300a456",
     "scripts/verify-release-handoff.sh": "2d1a77ae974a1057dea71d4b08282ba2c81dfdffb302c8f05fcc2f5e09d2986f",
