@@ -423,9 +423,20 @@ describe.skipIf(!databaseUrl)("REL-013 acceptance corrections (packet 36)", () =
       [id, "sim-sig-role"],
     );
     await db.query(
-      `insert into cash_entry (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
-       values ($1,$1,'sim-fill-role','fill',11500,'quantity=simulated','simulated',now())`,
+      `insert into cash_entry
+         (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at,
+          quote_observed_at, modeled_fill_at)
+       values ($1,$1,'sim-fill-role','fill',11500,'quantity=simulated provenance=quote','simulated',
+               now(), now(), now())`,
       [id],
+    );
+    await db.query(
+      `insert into simulated_quote
+         (id, intent_id, signature, account, input_mint, output_mint, in_amount, out_amount,
+          other_amount_threshold, quote_observed_at, modeled_fill_at, route, model, provider)
+       values ($1, $1, 'sim-sig-role', 'fixture-wallet', $2, $3, 5, 11500, 11500, now(), now(),
+               'fixture', 'fixture-v1', 'test')`,
+      [id, "So11111111111111111111111111111111111111112", MINTS[0]],
     );
     expect(await settleSimulatedFills(exec, new Date())).toBe(1);
     const reservation = await db.query<{ purpose: string; amount: number }>(

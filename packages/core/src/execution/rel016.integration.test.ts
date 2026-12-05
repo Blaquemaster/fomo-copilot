@@ -450,8 +450,10 @@ describe.skipIf(!databaseUrl)(
       });
       await box.db.query(
         `insert into cash_entry
-           (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
-         values ('pos-young', 'pos-young', 'fill-young', 'fill', 10, 'quantity=simulated', 'simulated', $1)`,
+           (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at,
+            quote_observed_at, modeled_fill_at)
+         values ('pos-young', 'pos-young', 'fill-young', 'fill', 10,
+                 'quantity=simulated provenance=quote', 'simulated', $1, $1, $1)`,
         [filledAt],
       );
       await runExecutorOnce(box.exec, { now: new Date(), clients });

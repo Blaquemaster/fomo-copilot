@@ -660,6 +660,12 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       },
       sign: async (input) => {
         if (input.intentId !== firstIntent) {
+          await post(`${gate.url}/consume`, { intentId: input.intentId, txHash });
+          await post(`${gate.url}/signature`, {
+            intentId: input.intentId,
+            txHash,
+            signature: "other-sig",
+          });
           return {
             ok: true,
             signature: "other-sig",

@@ -549,6 +549,21 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
       ["exec:candidate:wave", "wave-sig"],
     );
     await pool.query(
+      `update cash_entry
+         set note = note || ' provenance=quote',
+             quote_observed_at = recorded_at,
+             modeled_fill_at = recorded_at
+       where intent_id = 'exec:candidate:wave' and kind = 'fill'`,
+    );
+    await pool.query(
+      `insert into simulated_quote
+         (id, intent_id, signature, account, input_mint, output_mint, in_amount, out_amount,
+          other_amount_threshold, quote_observed_at, modeled_fill_at, route, model, provider)
+       values ('quote:exec:candidate:wave', 'exec:candidate:wave', 'wave-sig', 'fixture-wallet',
+               $1, $2, 5, 5, 3, $3, $3, 'fixture', 'fixture-v1', 'test')`,
+      [WSOL_MINT, waveMint, waveNow],
+    );
+    await pool.query(
       `insert into risk_reservation
          (id, mint, purpose, amount, created_at, account)
        values ('uncertain-wave',$1,'entry',5,$2,'wave-uncertain')`,

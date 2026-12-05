@@ -2608,6 +2608,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'revoke insert, update, delete, truncate on table execution_claim from fomo_export';
           execute 'grant select on table exit_leg to fomo_export';
           execute 'grant select on table simulated_outcome to fomo_export';
+          execute 'grant select on table simulated_quote to fomo_export';
           execute 'grant select on table qualification to fomo_export';
         end if;
         if exists (select 1 from pg_roles where rolname = 'fomo_auth') then

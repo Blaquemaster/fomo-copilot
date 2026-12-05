@@ -276,6 +276,29 @@ describe.skipIf(!databaseUrl)("REL-010 corrections", () => {
       kind: "simulated",
       now: at(82_000),
     });
+    const quoteSig = signature.rows[0]?.sig ?? "";
+    await db.query(
+      `update cash_entry
+         set note = note || ' provenance=quote',
+             quote_observed_at = recorded_at,
+             modeled_fill_at = recorded_at
+       where intent_id = $1 and kind = 'fill'`,
+      [runId],
+    );
+    await db.query(
+      `insert into simulated_quote
+         (id, intent_id, signature, account, input_mint, output_mint, in_amount, out_amount,
+          other_amount_threshold, quote_observed_at, modeled_fill_at, route, model, provider)
+       values ($1, $2, $3, 'fixture-wallet', $4, $5, 5, 5, 3, $6, $6, 'fixture', 'fixture-v1', 'test')`,
+      [
+        `quote:${runId}`,
+        runId,
+        quoteSig,
+        "So11111111111111111111111111111111111111112",
+        waveMint,
+        at(82_000),
+      ],
+    );
     await runReconcileOnce(db, at(83_000));
     await runReconcileOnce(db, at(84_000));
     const reservation = await db.query<{ purpose: string; amount: number }>(
