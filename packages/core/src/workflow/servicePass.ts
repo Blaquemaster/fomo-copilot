@@ -2284,11 +2284,8 @@ async function signSwap(
         await client.query("rollback");
         return lostFence;
       }
-      if (signed.ok) {
-        await client.query(
-          `update exit_leg set state = 'signed' where id = $1 and state = 'reserved'`,
-          [input.runId],
-        );
+      if (signed.ok && signed.signature) {
+        await client.query("select mark_exit_leg_signed($1)", [input.runId]);
       }
       await client.query(
         `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)

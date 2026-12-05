@@ -123,6 +123,19 @@ async function quoteExit(
      on conflict (id) do nothing`,
     [input.legId, input.positionId, input.mint, input.quantity],
   );
+  await db.query(
+    `update risk_authorization a set
+       bound_position = leg.position_id,
+       bound_leg = leg.id,
+       bound_quantity = leg.quantity,
+       bound_mint = leg.mint,
+       bound_domain = r.execution_domain,
+       bound_account = r.account
+     from exit_leg leg
+     join risk_reservation r on r.id = leg.position_id
+     where a.intent_id = $1 and leg.id = a.intent_id and a.signature is not null`,
+    [input.legId],
+  );
   const now = new Date();
   const recorded = await recordSimulatedOutcome(db, {
     outcomeId: `outcome-${input.key}`,
@@ -687,7 +700,12 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
        values ('hold-1', $1, 'simulated_holding', 20, now(), 'simulated:primary', 'solana', $2)`,
       [mint, wallet],
     );
-    // Exits follow the fixed 60-minute horizon from entry.
+    await box.db.query(
+      `insert into cash_entry
+         (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+       values ('hold-1', 'hold-1', 'fill-hold', 'fill', 10, 'quantity=simulated', 'simulated', now())`,
+    );
+    // Exits follow the fixed 60-minute horizon from the persisted fill.
     const exitAt = (): Date => new Date(Date.now() + 61 * 60_000);
     const early = await runExecutorOnce(box.exec, { now: new Date(), clients });
     expect(early.state).toBe("idle");

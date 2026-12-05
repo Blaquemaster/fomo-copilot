@@ -2131,7 +2131,8 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       begin
         -- A direct executor insert chooses the amount. Security-definer functions run as the
         -- owner, so current_user is not fomo_exec, and those validated writes still land.
-        if session_user like 'fomo_exec%' and current_user like 'fomo_exec%' then
+        if session_user like 'fomo_exec%' and current_user like 'fomo_exec%'
+           and new.kind in ('cost', 'proceeds', 'fee', 'correction', 'release') then
           raise exception 'cash amounts are not chosen by the executor' using errcode = '42501';
         end if;
         return new;
@@ -2272,6 +2273,21 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       $$
     `);
     await client.query("revoke all on function record_checkpoint_fee(text, text) from public");
+    await client.query(`
+      create or replace function mark_exit_leg_signed(p_id text) returns boolean
+      language plpgsql security definer set search_path = public as $$
+      begin
+        update exit_leg set state = 'signed'
+        where id = p_id and state = 'reserved'
+          and exists (
+            select 1 from risk_authorization a
+            where a.intent_id = p_id and a.signature is not null
+          );
+        return found;
+      end
+      $$
+    `);
+    await client.query("revoke all on function mark_exit_leg_signed(text) from public");
     await client.query("drop trigger if exists cash_entry_executor_guard on cash_entry");
     await client.query(`
       create trigger cash_entry_executor_guard
@@ -2344,13 +2360,14 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'grant execute on function apply_execution_receipt(text) to fomo_exec';
           execute 'grant execute on function record_partial_marker(text, text) to fomo_exec';
           execute 'grant execute on function record_checkpoint_fee(text, text) to fomo_exec';
+          execute 'grant execute on function mark_exit_leg_signed(text) to fomo_exec';
           execute 'grant select on table qualification to fomo_exec';
           execute 'grant select on table exit_leg to fomo_exec';
         end if;
         if exists (select 1 from pg_roles where rolname = 'fomo_screen') then
           execute 'grant execute on function qualify_run(text, text, text, timestamptz, text, text) to fomo_screen';
           execute 'grant execute on function create_simulated_outcome(text, text, text, double precision, text, text, text, double precision, double precision, timestamptz, timestamptz, text, text, timestamptz) to fomo_screen';
-          execute 'grant select on table exit_leg, simulated_outcome, risk_authorization to fomo_screen';
+          execute 'grant select on table exit_leg, simulated_outcome, risk_authorization, risk_reservation to fomo_screen';
         end if;
         if exists (select 1 from pg_roles where rolname = 'fomo_export') then
           execute 'grant select on table execution_park to fomo_export';

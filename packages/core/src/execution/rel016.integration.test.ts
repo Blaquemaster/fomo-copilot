@@ -194,6 +194,19 @@ describe.skipIf(!databaseUrl)(
           input.signature,
         ],
       );
+      await db.query(
+        `update risk_authorization a set
+           bound_position = leg.position_id,
+           bound_leg = leg.id,
+           bound_quantity = leg.quantity,
+           bound_mint = leg.mint,
+           bound_domain = r.execution_domain,
+           bound_account = r.account
+         from exit_leg leg
+         join risk_reservation r on r.id = leg.position_id
+         where a.intent_id = $1 and leg.id = a.intent_id`,
+        [input.intentId],
+      );
     }
 
     async function quote(
