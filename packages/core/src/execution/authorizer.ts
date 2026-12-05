@@ -894,8 +894,9 @@ export function createPostgresAuthorizationStore(
              bound_account = a.wallet
            from exit_leg leg
            join risk_reservation r on r.id = leg.position_id
-           join risk_reservation x on x.id = a.reservation_id and x.purpose = 'exit'
+           join risk_reservation x on x.purpose = 'exit'
            where a.intent_id = $1 and leg.id = a.intent_id and a.signature = $2
+             and x.id = a.reservation_id
              and leg.quantity = a.max_spend
              and leg.mint = split_part(a.assets, ',', 1)
              and r.account = a.wallet
