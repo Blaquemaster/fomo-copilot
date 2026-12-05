@@ -288,6 +288,13 @@ export {
 } from "./execution/message.js";
 export { claimWork, recoverExecution } from "./execution/recovery.js";
 export { TEST_SIGNER_WALLET } from "./execution/testWallet.js";
+export {
+  executionBoundary,
+  jsonRpcFeeFunding,
+  readFeeFunding,
+  type FeeFunding,
+  type FeeFundingRpc,
+} from "./execution/feeFunding.js";
 export { rpcLookupResolver, type LookupTableResolver } from "./execution/envelope.js";
 export { buildDryRunSwap, reviewSwapMessage, type SwapTerms } from "./execution/swapReview.js";
 export { collectCreatorRecords, creatorSnapshots } from "./creator/collect.js";

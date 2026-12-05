@@ -230,7 +230,7 @@ export async function runExecutorOnce(
          where r.mint = c.mint
            and r.execution_domain = $3
            and r.cluster = $4
-           and r.account = $5
+           and r.account in ($5, '')
            and r.purpose in ('entry', 'simulated_holding')
            and r.id <> 'exec:candidate:' || c.id::text
        )
@@ -245,7 +245,9 @@ export async function runExecutorOnce(
          $2 <> 'signing_halt'
          or not exists (
            select 1 from workflow_step w
-           where w.mint = c.mint and w.step = 'opportunity' and w.detail = 'signing_halt'
+           where w.run_id = 'opportunity:exec:candidate:' || c.id::text
+             and w.step = 'opportunity'
+             and w.detail = 'signing_halt'
          )
        )
        and not exists (
@@ -294,7 +296,8 @@ export async function runExecutorOnce(
       `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
        values ($1,'opportunity',$2,'recorded','signing_halt',$3)
        on conflict (run_id, step) do update set state = excluded.state, detail = excluded.detail, recorded_at = excluded.recorded_at`,
-      [`opportunity:${row.mint}`, row.mint, input.now],
+      // Run-scoped: a later run of the same mint during a halt records its own opportunity.
+      [`opportunity:exec:candidate:${row.signature}`, row.mint, input.now],
     );
     return {
       service: "executor",

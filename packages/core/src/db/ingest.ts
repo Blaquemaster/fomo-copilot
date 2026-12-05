@@ -1318,6 +1318,35 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     await client.query(
       "alter table risk_reservation add column if not exists account text not null default ''",
     );
+    // Reservations written before the exposure columns existed carry account ''. Their
+    // authorization names the wallet; without it a legacy uncertain entry would not gate a
+    // new run of the same mint.
+    await client.query(`
+      update risk_reservation r set account = a.wallet
+      from risk_authorization a
+      where r.account = '' and a.reservation_id = r.id and coalesce(a.wallet, '') <> ''
+    `);
+    // The executor may settle an entry into a simulated holding and nothing else; any other
+    // purpose change would drop an open exposure out of the gate.
+    await client.query(`
+      create or replace function risk_reservation_purpose_guard() returns trigger
+      language plpgsql as $$
+      begin
+        if new.purpose is distinct from old.purpose
+           and not (old.purpose = 'entry' and new.purpose = 'simulated_holding') then
+          raise exception 'risk_reservation purpose % -> % is not allowed', old.purpose, new.purpose
+            using errcode = '42501';
+        end if;
+        return new;
+      end
+      $$
+    `);
+    await client.query("drop trigger if exists risk_reservation_purpose_guard on risk_reservation");
+    await client.query(`
+      create trigger risk_reservation_purpose_guard
+      before update of purpose on risk_reservation
+      for each row execute function risk_reservation_purpose_guard()
+    `);
     await client.query(`
       create unique index if not exists risk_reservation_exposure_idx
       on risk_reservation (execution_domain, cluster, account, mint)

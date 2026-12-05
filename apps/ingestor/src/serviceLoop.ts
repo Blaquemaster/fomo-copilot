@@ -1,5 +1,6 @@
 import {
   createPool,
+  jsonRpcFeeFunding,
   runCreatorOnce,
   runEvaluationOnce,
   recoverDurable,
@@ -42,6 +43,11 @@ if (kind === "executor" && clients === null) {
   process.stderr.write("executor refused: SIGNER_URL and AUTHORIZER_URL are required\n");
   process.exit(1);
 }
+
+// The execution boundary reads fee funding from this RPC. Unset means unknown, which is not ready.
+const feeRpcUrl = process.env["SOLANA_RPC_URL"];
+const feeFunding =
+  kind === "executor" && feeRpcUrl ? jsonRpcFeeFunding({ endpoint: feeRpcUrl }) : undefined;
 
 const pool = createPool(databaseUrl);
 const abort = new AbortController();
@@ -87,7 +93,7 @@ try {
       if (kind === "executor") await recoverDurable(pool, new Date());
       const report =
         kind === "executor"
-          ? await runExecutorOnce(pool, { now: new Date(), clients })
+          ? await runExecutorOnce(pool, { now: new Date(), clients, feeFunding })
           : kind === "reconcile"
             ? await runReconcileOnce(pool, new Date())
             : kind === "history"

@@ -643,7 +643,7 @@ export function createPostgresAuthorizationStore(
         if (input.reservation.purpose === "entry") {
           const open = await client.query(
             `select id from risk_reservation
-             where execution_domain = $1 and cluster = $2 and account = $3 and mint = $4
+             where execution_domain = $1 and cluster = $2 and account in ($3, '') and mint = $4
                and purpose in ('entry', 'simulated_holding')
                and id <> $5`,
             [
