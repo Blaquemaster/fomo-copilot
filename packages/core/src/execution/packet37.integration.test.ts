@@ -13,8 +13,11 @@ import {
   admitQualifiedCandidate,
   openEntryRun,
   recordFillInventory,
+  reserveExitLeg,
   runExecutorOnce,
+  recordSimulatedOutcome,
   settleSimulatedExit,
+  settleSimulatedOutcome,
   settleSimulatedFills,
   type ExecutorClients,
 } from "../workflow/servicePass.js";
@@ -99,6 +102,49 @@ async function post(url: string, body: unknown): Promise<{ ok: boolean; reason?:
     body: JSON.stringify(body),
   });
   return response.json() as Promise<{ ok: boolean; reason?: string }>;
+}
+
+async function quoteExit(
+  db: pg.Pool,
+  exec: pg.Pool,
+  input: {
+    positionId: string;
+    legId: string;
+    mint: string;
+    quantity: number;
+    proceeds: number;
+    fee: number;
+    key: string;
+  },
+): Promise<string> {
+  await db.query(
+    `insert into exit_leg (id, position_id, mint, quantity, state)
+     values ($1, $2, $3, $4, 'signed')
+     on conflict (id) do nothing`,
+    [input.legId, input.positionId, input.mint, input.quantity],
+  );
+  const now = new Date();
+  const recorded = await recordSimulatedOutcome(db, {
+    outcomeId: `outcome-${input.key}`,
+    positionId: input.positionId,
+    legId: input.legId,
+    domain: "simulated:primary",
+    chain: "solana",
+    account: "quote",
+    quote: {
+      quantity: input.quantity,
+      proceeds: input.proceeds,
+      fee: input.fee,
+      observedAt: now,
+      expiresAt: new Date(now.getTime() + 60_000),
+      route: "fixture",
+      modelVersion: "sim-1",
+    },
+    now,
+  });
+  if (!("outcomeId" in recorded)) throw new Error(recorded.unresolved);
+  expect(await settleSimulatedOutcome(exec, recorded.outcomeId)).toBe(true);
+  return recorded.outcomeId;
 }
 
 describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
@@ -291,18 +337,20 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     );
     expect(domain.rows[0]?.execution_domain).toBe("simulated:primary");
     expect(domain.rows[0]?.slot).toBe("9");
-    const forged = await box.exec.query(
-      `insert into frozen_enrollment
-         (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
-       values ($1,$2,'wallet','post_graduation', now() + interval '10 days', now(), now(), 'v3', '2026-11-28.3', true)`,
-      [`${opened.runId}:forged`, MINTS[0]],
-    );
-    expect(forged.rowCount).toBe(1);
+    await expect(
+      box.exec.query(
+        `insert into frozen_enrollment
+           (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
+         values ($1,$2,'wallet','post_graduation', now() + interval '10 days', now(), now(), 'v3', '2026-11-28.3', true)`,
+        [`${opened.runId}:forged`, MINTS[0]],
+      ),
+    ).rejects.toThrow(/permission denied/);
     const clocks = await box.db.query<{ id: string; t0: Date }>(
       "select id, t0 from frozen_enrollment where mint = $1 order by id",
       [MINTS[0]],
     );
-    expect(clocks.rows.every((row) => row.t0.getTime() === opened.t0.getTime())).toBe(true);
+    expect(clocks.rows).toHaveLength(1);
+    expect(clocks.rows[0]?.t0.getTime()).toBe(opened.t0.getTime());
 
     await recordFillInventory(box.exec, {
       mint: MINTS[0] ?? "",
@@ -365,17 +413,18 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
         fee: 0,
         quantity: 10,
       }),
-    ).rejects.toThrow(/signed exit/);
-    const lossExit = await exitSigned(MINTS[1] ?? "");
-    expect(
-      await settleSimulatedExit(box.exec, {
-        intentId: fullLoss,
-        eventId: lossExit,
-        proceeds: 15,
-        fee: 3,
-        quantity: 10,
-      }),
-    ).toBe(true);
+    ).rejects.toThrow(/forged proceeds/);
+    await exitSigned(MINTS[1] ?? "");
+    const lossOutcome = await quoteExit(box.db, box.exec, {
+      positionId: fullLoss,
+      legId: `exit:${MINTS[1]}`,
+      mint: MINTS[1] ?? "",
+      quantity: 10,
+      proceeds: 15,
+      fee: 3,
+      key: "loss",
+    });
+    expect(lossOutcome).toBeTruthy();
     expect(await spendable(box.db, fullLoss)).toBe(992);
     // 980 for the still-open first holding, less the $8 loss: the authorizer counts it.
     expect(await authorizerSpendable()).toBe(972);
@@ -389,48 +438,39 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       })(),
     );
     pools.push(again);
-    expect(
-      await settleSimulatedExit(again, {
-        intentId: fullLoss,
-        eventId: lossExit,
-        proceeds: 15,
-        fee: 3,
-        quantity: 10,
-      }),
-    ).toBe(false);
+    expect(await settleSimulatedOutcome(again, "outcome-loss")).toBe(false);
     expect(await spendable(box.db, fullLoss)).toBe(992);
     expect(await authorizerSpendable()).toBe(972);
     const proceeds = await box.db.query(
-      "select 1 from cash_entry where chain_event_id = $1 and kind = 'proceeds'",
-      [lossExit],
+      "select 1 from cash_entry where chain_event_id = 'outcome-loss' and kind = 'proceeds'",
     );
     expect(proceeds.rowCount).toBe(1);
 
     const fullGain = await book(MINTS[2] ?? "", "gain");
-    const gainExit = await exitSigned(MINTS[2] ?? "");
-    expect(
-      await settleSimulatedExit(box.exec, {
-        intentId: fullGain,
-        eventId: gainExit,
-        proceeds: 30,
-        fee: 2,
-        quantity: 10,
-      }),
-    ).toBe(true);
+    await exitSigned(MINTS[2] ?? "");
+    await quoteExit(box.db, box.exec, {
+      positionId: fullGain,
+      legId: `exit:${MINTS[2]}`,
+      mint: MINTS[2] ?? "",
+      quantity: 10,
+      proceeds: 30,
+      fee: 2,
+      key: "gain",
+    });
     expect(await spendable(box.db, fullGain)).toBe(1008);
     expect(await authorizerSpendable()).toBe(980);
 
     const partial = await book(MINTS[3] ?? "", "part");
-    const partExit = await exitSigned(MINTS[3] ?? "");
-    expect(
-      await settleSimulatedExit(box.exec, {
-        intentId: partial,
-        eventId: partExit,
-        proceeds: 8,
-        fee: 2,
-        quantity: 4,
-      }),
-    ).toBe(true);
+    await exitSigned(MINTS[3] ?? "");
+    await quoteExit(box.db, box.exec, {
+      positionId: partial,
+      legId: `exit:${MINTS[3]}`,
+      mint: MINTS[3] ?? "",
+      quantity: 4,
+      proceeds: 8,
+      fee: 2,
+      key: "part",
+    });
     expect(await spendable(box.db, partial)).toBe(986);
     // Two open $20 holdings, the realized -$8 and +$8, and the partial's +$6.
     expect(await authorizerSpendable()).toBe(966);
@@ -454,13 +494,23 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     );
     expect(Number(audits.rows[0]?.n)).toBeGreaterThan(0);
 
+    const beforeLater = await box.db.query<{ n: string }>(
+      "select count(*)::text as n from frozen_enrollment where mint = $1",
+      [MINTS[0]],
+    );
     const later = await openEntryRun(box.exec, MINTS[0] ?? "");
     const candidates = await box.db.query<{ n: string }>(
       "select count(*)::text as n from phasec_candidate where mint = $1",
       [MINTS[0]],
     );
+    const afterLater = await box.db.query<{ n: string }>(
+      "select count(*)::text as n from frozen_enrollment where mint = $1",
+      [MINTS[0]],
+    );
     expect(candidates.rows[0]?.n).toBe("1");
-    expect(later.runId).not.toBe(opened.runId);
+    // The executor cannot add another enrollment row. The original qualification time stays.
+    expect(later.runId).toBe(opened.runId);
+    expect(afterLater.rows[0]?.n).toBe(beforeLater.rows[0]?.n);
     expect(later.t0.getTime()).toBe(opened.t0.getTime());
 
     const staleAt = new Date(Date.now() - 300_000);
@@ -513,10 +563,11 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     closers.push(() => gate.close());
     const firstMint = encodeBase58(accountFromLabel("packet37-uncertain"));
     const otherMint = encodeBase58(accountFromLabel("packet37-other"));
-    await admitQualifiedCandidate(queued.db, { mint: firstMint, at: new Date() });
+    const openedAt = new Date(Date.now() - 190_000);
+    await admitQualifiedCandidate(queued.db, { mint: firstMint, at: openedAt });
     await admitQualifiedCandidate(queued.db, {
       mint: otherMint,
-      at: new Date(Date.now() + 1_000),
+      at: new Date(openedAt.getTime() + 1_000),
     });
     let txHash = "";
     let firstIntent = "";
@@ -567,5 +618,327 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       "select 1 from risk_reservation where purpose = 'entry'",
     );
     expect((firstReservation.rowCount ?? 0) >= 1).toBe(true);
+  });
+
+  it("fails closed when the executor and authorizer domains differ, and exits a simulated holding twice", async () => {
+    const box = await fresh("fomo_p37_domain_exit");
+    const { wallet, privateKey } = walletKey();
+    const funded = {
+      getBalanceLamports: () => Promise.resolve(5_000_000),
+      getBalance: () => Promise.resolve({ lamports: 5_000_000, slot: 4 }),
+    };
+    const authorizer = await startAuthorizer({
+      token: "at",
+      store: createPostgresAuthorizationStore(box.auth),
+      feeFunding: funded,
+    });
+    const signer = await startIsolatedSigner({
+      token: "st",
+      authorizerUrl: authorizer.url,
+      authorizerToken: "at",
+      privateKey,
+      signerWallet: wallet,
+      resolver: { load: () => Promise.resolve(null) },
+    });
+    closers.push(async () => {
+      await signer.close();
+      await authorizer.close();
+    });
+    const clients: ExecutorClients = {
+      signerWallet: wallet,
+      authorize: async (input) =>
+        (await post(`${authorizer.url}/authorize`, input)) as
+          | { ok: true; txHash: string; executionDomain?: string }
+          | { ok: false; reason: string; executionDomain?: string },
+      sign: async (input) => {
+        const response = await fetch(`${signer.url}/sign`, {
+          method: "POST",
+          headers: { authorization: "Bearer st", "content-type": "application/json" },
+          body: JSON.stringify(input),
+        });
+        return response.json() as Promise<{
+          ok: boolean;
+          signature: string | null;
+          reason: string;
+          submit: false;
+        }>;
+      },
+      cancel: async (intentId) =>
+        (await post(`${authorizer.url}/cancel`, { intentId })) as { ok: boolean },
+    };
+    const mint = MINTS[0] ?? "";
+    await box.db.query(
+      `insert into owner_position (mint, reserved, observed_at, holding, quantity)
+       values ($1, 0, now(), 'simulated', 10)`,
+      [mint],
+    );
+    await box.db.query(
+      `insert into risk_reservation
+         (id, mint, purpose, amount, created_at, execution_domain, cluster, account)
+       values ('hold-1', $1, 'simulated_holding', 20, now(), 'simulated:primary', 'solana', $2)`,
+      [mint, wallet],
+    );
+    const mismatch = await runExecutorOnce(box.exec, {
+      now: new Date(),
+      clients,
+      executionDomain: "simulated:alpha",
+    });
+    expect(mismatch.state).toBe("domain_mismatch");
+    expect(mismatch.submit).toBe(false);
+    const none = await box.db.query("select 1 from risk_authorization");
+    expect(none.rowCount).toBe(0);
+    const noLeg = await box.db.query("select 1 from exit_leg");
+    expect(noLeg.rowCount).toBe(0);
+
+    await reserveExitLeg(box.exec, "hold-1", 4, "exit-leg:hold-1:1");
+    const first = await runExecutorOnce(box.exec, { now: new Date(), clients });
+    expect(first.mint).toBe(mint);
+    expect(first.submit).toBe(false);
+    const firstSig = await box.db.query<{ signature: string; intent_id: string }>(
+      "select intent_id, signature from risk_authorization where signature is not null",
+    );
+    expect(firstSig.rows[0]?.intent_id).toBe("exit-leg:hold-1:1");
+    await quoteExit(box.db, box.exec, {
+      positionId: "hold-1",
+      legId: "exit-leg:hold-1:1",
+      mint,
+      quantity: 4,
+      proceeds: 4,
+      fee: 1,
+      key: "sim-4",
+    });
+    await reserveExitLeg(box.exec, "hold-1", 3, "exit-leg:hold-1:2");
+    const second = await runExecutorOnce(box.exec, { now: new Date(), clients });
+    expect(second.mint).toBe(mint);
+    expect(second.submit).toBe(false);
+    const sigs = await box.db.query<{ intent_id: string }>(
+      "select intent_id from risk_authorization where signature is not null order by intent_id",
+    );
+    expect(sigs.rows.map((row) => row.intent_id)).toEqual([
+      "exit-leg:hold-1:1",
+      "exit-leg:hold-1:2",
+    ]);
+    await quoteExit(box.db, box.exec, {
+      positionId: "hold-1",
+      legId: "exit-leg:hold-1:2",
+      mint,
+      quantity: 3,
+      proceeds: 3,
+      fee: 1,
+      key: "sim-3",
+    });
+    const left = await box.db.query<{ quantity: number }>(
+      "select quantity::float as quantity from owner_position where mint = $1",
+      [mint],
+    );
+    expect(left.rows[0]?.quantity).toBe(3);
+    const holding = await box.db.query(
+      "select 1 from risk_reservation where id = 'hold-1' and purpose = 'simulated_holding'",
+    );
+    expect(holding.rowCount).toBe(1);
+  });
+
+  it("gives run B its own window and settles quote-backed exits once", async () => {
+    const box = await fresh("fomo_p37_run_b");
+    const { wallet, privateKey } = walletKey();
+    const funded = {
+      getBalanceLamports: () => Promise.resolve(5_000_000),
+      getBalance: () => Promise.resolve({ lamports: 5_000_000, slot: 8 }),
+    };
+    const authorizer = await startAuthorizer({
+      token: "at",
+      store: createPostgresAuthorizationStore(box.auth),
+      feeFunding: funded,
+    });
+    const signer = await startIsolatedSigner({
+      token: "st",
+      authorizerUrl: authorizer.url,
+      authorizerToken: "at",
+      privateKey,
+      signerWallet: wallet,
+      resolver: { load: () => Promise.resolve(null) },
+    });
+    closers.push(async () => {
+      await signer.close();
+      await authorizer.close();
+    });
+    const clients: ExecutorClients = {
+      signerWallet: wallet,
+      authorize: async (input) =>
+        (await post(`${authorizer.url}/authorize`, input)) as
+          | { ok: true; txHash: string; executionDomain?: string }
+          | { ok: false; reason: string; executionDomain?: string },
+      sign: async (input) => {
+        const response = await fetch(`${signer.url}/sign`, {
+          method: "POST",
+          headers: { authorization: "Bearer st", "content-type": "application/json" },
+          body: JSON.stringify(input),
+        });
+        return response.json() as Promise<{
+          ok: boolean;
+          signature: string | null;
+          reason: string;
+          submit: false;
+        }>;
+      },
+      cancel: async (intentId) =>
+        (await post(`${authorizer.url}/cancel`, { intentId })) as { ok: boolean },
+    };
+    const mint = encodeBase58(accountFromLabel("packet38-run-b"));
+    const message = Buffer.from(buyMessage(wallet, mint)).toString("base64");
+    for (const [reason, extra] of [
+      ["domain_mismatch", { configuredDomain: "simulated:alpha" }],
+      ["cluster_mismatch", { configuredCluster: "devnet" }],
+      ["account_mismatch", { configuredAccount: "not-the-wallet" }],
+    ] as const) {
+      const refused = await post(`${authorizer.url}/authorize`, {
+        intentId: `mismatch-${reason}`,
+        mint,
+        purpose: "entry",
+        txMessageBase64: message,
+        wallet,
+        reservationUsd: 20,
+        ...extra,
+      });
+      expect(refused).toMatchObject({ ok: false, reason });
+    }
+    expect((await box.db.query("select 1 from risk_reservation")).rowCount).toBe(0);
+    expect((await box.db.query("select 1 from risk_authorization")).rowCount).toBe(0);
+    await expect(
+      box.exec.query(
+        "select qualify_run('forged-run', 'solana', $1, now(), '2026-11-28.3', 'post_graduation')",
+        [mint],
+      ),
+    ).rejects.toThrow(/permission denied/);
+
+    const started = new Date();
+    await admitQualifiedCandidate(box.db, {
+      mint,
+      at: new Date(started.getTime() - 600_000),
+    });
+    const ended = await runExecutorOnce(box.exec, { now: started, clients });
+    expect(ended.state).toBe("expired_unfilled");
+    const runB = "run-b";
+    const t0B = new Date(started.getTime() - 20_000);
+    await box.db.query(
+      "select qualify_run($1, 'solana', $2, $3, '2026-11-28.3', 'post_graduation')",
+      [runB, mint, t0B],
+    );
+    const early = await runExecutorOnce(box.exec, { now: started, clients });
+    expect(early.state).toBe("scheduled");
+    expect(early.submit).toBe(false);
+    expect(
+      (await box.db.query("select 1 from risk_authorization where intent_id = $1", [runB]))
+        .rowCount,
+    ).toBe(0);
+    const entered = await runExecutorOnce(box.exec, {
+      now: new Date(t0B.getTime() + 190_000),
+      clients,
+    });
+    expect(entered.state).toBe("submission_boundary_held");
+    expect(entered.submit).toBe(false);
+    const enrolled = await box.db.query<{ t0: Date }>(
+      "select t0 from frozen_enrollment where id = $1",
+      [runB],
+    );
+    expect(enrolled.rows[0]?.t0.toISOString()).toBe(t0B.toISOString());
+    expect(
+      (await box.db.query("select 1 from phasec_candidate where mint = $1", [mint])).rowCount,
+    ).toBe(1);
+    await recordFillInventory(box.exec, {
+      mint,
+      runId: runB,
+      chainEventId: "fill-b",
+      quantity: 10,
+      kind: "simulated",
+      now: started,
+    });
+    expect(await settleSimulatedFills(box.exec, started)).toBe(1);
+    expect(await spendable(box.db, runB)).toBe(995);
+    expect(await createPostgresAuthorizationStore(box.auth).reservedTotal()).toBe(5);
+
+    const stale = await recordSimulatedOutcome(box.db, {
+      outcomeId: "outcome-stale",
+      positionId: runB,
+      legId: "missing-leg",
+      domain: "simulated:primary",
+      chain: "solana",
+      account: wallet,
+      quote: {
+        quantity: 10,
+        proceeds: 99,
+        fee: 1,
+        observedAt: started,
+        expiresAt: new Date(started.getTime() - 1_000),
+        route: "fixture",
+        modelVersion: "sim-1",
+      },
+      now: started,
+    });
+    expect(stale).toEqual({ unresolved: "stale" });
+    expect(await spendable(box.db, runB)).toBe(995);
+
+    const firstLeg = await reserveExitLeg(box.exec, runB, 4, "exit-leg:run-b:1");
+    const retriedLeg = await reserveExitLeg(box.exec, runB, 4, "exit-leg:run-b:1");
+    expect(retriedLeg).toBe(firstLeg);
+    const signedPartial = await runExecutorOnce(box.exec, { now: started, clients });
+    expect(signedPartial.submit).toBe(false);
+    await expect(
+      settleSimulatedExit(box.exec, {
+        intentId: runB,
+        eventId: "forged",
+        proceeds: 1_000_000,
+        fee: 0,
+        quantity: 4,
+      }),
+    ).rejects.toThrow(/forged proceeds/);
+    expect(await spendable(box.db, runB)).toBe(995);
+    await quoteExit(box.db, box.exec, {
+      positionId: runB,
+      legId: firstLeg,
+      mint,
+      quantity: 4,
+      proceeds: 8,
+      fee: 2,
+      key: "run-b-partial",
+    });
+    expect(await spendable(box.db, runB)).toBe(1001);
+    expect(await createPostgresAuthorizationStore(box.auth).reservedTotal()).toBe(-1);
+    expect(await settleSimulatedOutcome(box.exec, "outcome-run-b-partial")).toBe(false);
+
+    const rest = await reserveExitLeg(box.exec, runB, 6, "exit-leg:run-b:2");
+    expect(await reserveExitLeg(box.exec, runB, 6, "exit-leg:run-b:9")).toBe(rest);
+    const signedRest = await runExecutorOnce(box.exec, { now: started, clients });
+    expect(signedRest.submit).toBe(false);
+    await quoteExit(box.db, box.exec, {
+      positionId: runB,
+      legId: rest,
+      mint,
+      quantity: 6,
+      proceeds: 12,
+      fee: 1,
+      key: "run-b-rest",
+    });
+    expect(await spendable(box.db, runB)).toBe(1012);
+    expect(await createPostgresAuthorizationStore(box.auth).reservedTotal()).toBe(-12);
+    expect(await settleSimulatedOutcome(box.exec, "outcome-run-b-rest")).toBe(false);
+    const restarted = createPool(
+      (() => {
+        const url = new URL(databaseUrl ?? "");
+        url.pathname = "/fomo_p37_run_b";
+        url.username = EXEC_ROLE;
+        url.password = "password1";
+        return url.toString();
+      })(),
+    );
+    pools.push(restarted);
+    expect(await settleSimulatedOutcome(restarted, "outcome-run-b-rest")).toBe(false);
+    expect(await spendable(box.db, runB)).toBe(1012);
+    expect(await createPostgresAuthorizationStore(box.auth).reservedTotal()).toBe(-12);
+    const qty = await box.db.query<{ quantity: number }>(
+      "select quantity::float as quantity from owner_position where mint = $1",
+      [mint],
+    );
+    expect(qty.rows[0]?.quantity).toBe(0);
   });
 });

@@ -57,6 +57,19 @@ describe("immutable entry deadline", () => {
     expect(again).toEqual(first);
   });
 
+  it("is scheduled before it is due and open once the window starts", () => {
+    const clock = entryClock(t0);
+    expect(
+      entryTiming({
+        purpose: "entry",
+        t0,
+        now: new Date(clock.due.getTime() - 1),
+        configured: true,
+      }),
+    ).toBe("scheduled");
+    expect(entryTiming({ purpose: "entry", t0, now: clock.due, configured: true })).toBe("open");
+  });
+
   it("reopens just inside the deadline and expires just outside it", () => {
     const deadline = entryClock(t0).deadline;
     expect(

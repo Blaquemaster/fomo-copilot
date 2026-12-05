@@ -26,7 +26,7 @@ import {
   inFrozenComparison,
   primaryReport,
 } from "../evaluation/primary.js";
-import { entryClock, entryTiming } from "../execution/entryWindow.js";
+import { entryTiming } from "../execution/entryWindow.js";
 import { PRIMARY_CLUSTER, PRIMARY_EXECUTION_DOMAIN } from "../execution/exposure.js";
 import {
   executionBoundary,
@@ -67,7 +67,14 @@ export interface ExecutorClients {
     wallet: string;
     reservationUsd: number;
     entryDeadline?: number | null;
-  }) => Promise<{ ok: true; txHash: string } | { ok: false; reason: string }>;
+    /** This process's domain, cluster, and trading account. Not a request to choose them. */
+    configuredDomain?: string;
+    configuredCluster?: string;
+    configuredAccount?: string;
+  }) => Promise<
+    | { ok: true; txHash: string; executionDomain?: string }
+    | { ok: false; reason: string; executionDomain?: string }
+  >;
   /**
    * Signs the authorized message. A thrown error means the outcome is unknown: the caller keeps
    * the reservation and retries the same request. `replayOnly` never consumes a new grant.
@@ -206,7 +213,33 @@ export async function runExecutorOnce(
         runId: exitRun,
         reservationUsd: 0,
         generation: exitLease.generation,
+        executionDomain: input.executionDomain ?? PRIMARY_EXECUTION_DOMAIN,
       });
+    }
+  }
+  if (mode !== "signing_halt") {
+    const simulatedExit = await nextSimulatedExit(pool, workerId);
+    if (simulatedExit) {
+      const exitLease = await claimExitLease(pool, simulatedExit.runId, workerId);
+      if (exitLease.ok) {
+        await pool.query(
+          `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
+           values ($1,'reserved',$2,'none',$3)
+           on conflict (intent_id, stage) do nothing`,
+          [simulatedExit.runId, workerId, input.now],
+        );
+        return signSwap(pool, input.clients, input.now, input.feeFunding, {
+          mint: simulatedExit.mint,
+          purpose: "exit",
+          side: "sell",
+          runId: simulatedExit.runId,
+          reservationUsd: 0,
+          generation: exitLease.generation,
+          executionDomain: input.executionDomain ?? PRIMARY_EXECUTION_DOMAIN,
+          positionId: simulatedExit.positionId,
+          reserveQuantity: simulatedExit.alreadyReserved ? undefined : simulatedExit.quantity,
+        });
+      }
     }
   }
   if (exitMint && mode === "signing_halt") {
@@ -215,31 +248,34 @@ export async function runExecutorOnce(
   const found = await pool.query<{
     mint: string;
     signature: string;
+    run_id: string;
     received_at: Date;
     stage: string;
   }>(
-    `select mint, id::text as signature, pass_at as received_at, stage
-     from phasec_candidate c
-     where verdict = 'pass'
-       and recorded_only = false
+    `select q.mint, q.run_id, q.run_id as signature, q.qualified_at as received_at, c.stage
+     from qualification q
+     join phasec_candidate c on c.mint = q.mint
+     where c.verdict = 'pass'
+       and c.recorded_only = false
+       and q.chain = $4
        and not exists (
          select 1 from workflow_step w
-         where w.run_id = 'exec:candidate:' || c.id::text
+         where w.run_id = q.run_id
            and w.step = 'execution'
            and w.state <> 'claimed'
        )
        and not exists (
          select 1 from risk_reservation r
-         where r.mint = c.mint
+         where r.mint = q.mint
            and r.execution_domain = $3
            and r.cluster = $4
            and r.account in ($5, '')
            and r.purpose in ('entry', 'simulated_holding')
-           and r.id <> 'exec:candidate:' || c.id::text
+           and r.id <> q.run_id
        )
        and not exists (
          select 1 from execution_checkpoint k
-         where k.intent_id = 'exec:candidate:' || c.id::text
+         where k.intent_id = q.run_id
            and k.stage = 'reserved'
            and k.worker_id is not null
            and k.worker_id <> $1
@@ -248,17 +284,19 @@ export async function runExecutorOnce(
          $2 <> 'signing_halt'
          or not exists (
            select 1 from workflow_step w
-           where w.run_id = 'opportunity:exec:candidate:' || c.id::text
+           where w.run_id = 'opportunity:' || q.run_id
              and w.step = 'opportunity'
              and w.detail = 'signing_halt'
          )
        )
        and not exists (
          select 1 from completion_decision d
-         where d.id = 'exec:candidate:' || c.id::text
+         where d.id = q.run_id
            and d.execution_state = 'unfilled_paused'
        )
-     order by pass_at asc
+     order by
+       case when q.qualified_at + interval '180 seconds' <= $6 then 0 else 1 end,
+       q.qualified_at asc
      limit 1`,
     [
       workerId,
@@ -266,6 +304,7 @@ export async function runExecutorOnce(
       input.executionDomain ?? PRIMARY_EXECUTION_DOMAIN,
       input.cluster ?? PRIMARY_CLUSTER,
       input.clients.signerWallet,
+      input.now,
     ],
   );
   const row = found.rows[0];
@@ -281,32 +320,14 @@ export async function runExecutorOnce(
   }
   if (mode === "signing_halt") {
     if (row.received_at) {
-      const haltStage = row.stage === "second_wave" ? "second_wave" : "post_graduation";
-      const clock = entryClock(new Date(row.received_at));
-      await pool.query(
-        `insert into frozen_enrollment
-           (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
-         values ($1,$2,'wallet',$3,$4,$5,$6,$7,$8,$9)
-         on conflict (id) do nothing`,
-        [
-          `exec:candidate:${row.signature}`,
-          row.mint,
-          haltStage,
-          clock.t0,
-          clock.due,
-          clock.deadline,
-          FROZEN_LIST_VERSION,
-          POLICY_VERSION,
-          haltStage === "post_graduation",
-        ],
-      );
+      await pool.query("select enroll_admitted_run($1)", [row.mint]);
     }
     await pool.query(
       `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
        values ($1,'opportunity',$2,'recorded','signing_halt',$3)
        on conflict (run_id, step) do update set state = excluded.state, detail = excluded.detail, recorded_at = excluded.recorded_at`,
       // Run-scoped: a later run of the same mint during a halt records its own opportunity.
-      [`opportunity:exec:candidate:${row.signature}`, row.mint, input.now],
+      [`opportunity:${row.run_id}`, row.mint, input.now],
     );
     return {
       service: "executor",
@@ -317,7 +338,7 @@ export async function runExecutorOnce(
       latencyMs: null,
     };
   }
-  const runId = `exec:candidate:${row.signature}`;
+  const runId = row.run_id;
   await pool.query(
     `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
      values ($1,'reserved',$2,'none',$3)
@@ -471,24 +492,7 @@ export async function runExecutorOnce(
   });
   const txMessageBase64 = Buffer.from(txMessage).toString("base64");
   if (!row.received_at) return markRefused("window_missing");
-  const proposed = entryClock(new Date(row.received_at));
-  await pool.query(
-    `insert into frozen_enrollment
-       (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
-     values ($1,$2,'wallet',$3,$4,$5,$6,$7,$8,$9)
-     on conflict (id) do nothing`,
-    [
-      runId,
-      row.mint,
-      candidateStage,
-      proposed.t0,
-      proposed.due,
-      proposed.deadline,
-      FROZEN_LIST_VERSION,
-      POLICY_VERSION,
-      candidateStage === "post_graduation",
-    ],
-  );
+  await pool.query("select enroll_admitted_run($1)", [row.mint]);
   const frozen = await pool.query<{ t0: Date }>("select t0 from frozen_enrollment where id = $1", [
     runId,
   ]);
@@ -646,6 +650,16 @@ export async function runExecutorOnce(
       latencyMs: null,
     };
   }
+  if (timing === "scheduled") {
+    return {
+      service: "executor",
+      state: "scheduled",
+      mint: row.mint,
+      policyVersion: POLICY_VERSION,
+      submit: false,
+      latencyMs: null,
+    };
+  }
   const decisionAt = Date.now();
   const beforeFunding = await boundaryFunding(input.feeFunding, input.clients.signerWallet);
   if (!beforeFunding.boundary.ready) {
@@ -665,6 +679,7 @@ export async function runExecutorOnce(
       latencyMs: null,
     };
   }
+  const executorDomain = input.executionDomain ?? PRIMARY_EXECUTION_DOMAIN;
   const entryAuthorized =
     admission?.admitted && stage.open
       ? await input.clients.authorize({
@@ -674,8 +689,31 @@ export async function runExecutorOnce(
           txMessageBase64,
           wallet: input.clients.signerWallet,
           reservationUsd: 5,
+          configuredDomain: executorDomain,
+          configuredCluster: input.cluster ?? PRIMARY_CLUSTER,
+          configuredAccount: input.clients.signerWallet,
         })
       : { ok: false as const, reason: "not_admitted" };
+  const entryMismatch =
+    !entryAuthorized.ok &&
+    (entryAuthorized.reason === "domain_mismatch" ||
+      entryAuthorized.reason === "cluster_mismatch" ||
+      entryAuthorized.reason === "account_mismatch");
+  if (
+    entryMismatch ||
+    (entryAuthorized.executionDomain !== undefined &&
+      entryAuthorized.executionDomain !== executorDomain)
+  ) {
+    await input.clients.cancel?.(runId).catch(() => undefined);
+    return {
+      service: "executor",
+      state: entryMismatch ? entryAuthorized.reason : "domain_mismatch",
+      mint: row.mint,
+      policyVersion: POLICY_VERSION,
+      submit: false,
+      latencyMs: null,
+    };
+  }
   if (!entryAuthorized.ok && entryAuthorized.reason === "exposure_open") {
     return {
       service: "executor",
@@ -858,27 +896,8 @@ export async function runExecutorOnce(
         [runId, step, row.mint, state, detail, input.now],
       );
     }
-    const clock = entryClock(new Date(row.received_at));
     const arm = "wallet";
-    const enrolled = candidateStage === "post_graduation";
-    await client.query(
-      `insert into frozen_enrollment
-         (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-       on conflict (id) do nothing`,
-      [
-        runId,
-        row.mint,
-        arm,
-        candidateStage,
-        clock.t0,
-        clock.due,
-        clock.deadline,
-        FROZEN_LIST_VERSION,
-        POLICY_VERSION,
-        enrolled,
-      ],
-    );
+    await client.query("select enroll_admitted_run($1)", [row.mint]);
     await client.query(
       `insert into completion_decision
          (id, mint, event_ids, list_version, execution_id, readiness, recorded_at, stage,
@@ -1115,6 +1134,75 @@ async function boundaryFunding(
  * no signature, not consumed, and either no grant or a grant that is invalidated or past
  * its deadline. A reason string from the caller is not accepted.
  */
+/** The next exit id for a simulated holding. A finished partial exit does not block the next one. */
+async function nextSimulatedExit(
+  pool: pg.Pool,
+  workerId: string,
+): Promise<{
+  mint: string;
+  runId: string;
+  positionId: string;
+  quantity: number;
+  alreadyReserved: boolean;
+} | null> {
+  const open = await pool.query<{ mint: string; position_id: string; quantity: number }>(
+    `select p.mint, r.id as position_id, p.quantity::float as quantity
+     from owner_position p
+     join risk_reservation r on r.mint = p.mint and r.purpose = 'simulated_holding'
+     where p.holding = 'simulated' and p.quantity > 0
+       and not exists (
+         select 1 from execution_park k
+         where k.mint = p.mint and k.resolved_at is null
+       )
+       and not exists (
+         select 1 from exit_leg leg
+         join risk_authorization a on a.intent_id = leg.id
+         where leg.position_id = r.id
+           and a.signature is null and a.invalidated_at is null and a.consumed_at is null
+       )
+       and not exists (
+         select 1 from execution_claim cl
+         join exit_leg leg on leg.id = cl.intent_id
+         where leg.position_id = r.id
+           and cl.worker_id is not null and cl.worker_id <> $1
+           and cl.leased_until > now() and cl.signature is null
+       )
+     order by p.observed_at asc
+     limit 1`,
+    [workerId],
+  );
+  const row = open.rows[0];
+  if (!row) return null;
+  const existing = await pool.query<{ id: string; quantity: number }>(
+    `select id, quantity::float as quantity from exit_leg
+     where position_id = $1 and state in ('reserved', 'signed')
+     order by recorded_at limit 1`,
+    [row.position_id],
+  );
+  const held = existing.rows[0];
+  if (held) {
+    return {
+      mint: row.mint,
+      runId: held.id,
+      positionId: row.position_id,
+      quantity: held.quantity,
+      alreadyReserved: true,
+    };
+  }
+  const count = await pool.query<{ n: string }>(
+    "select count(*)::text as n from exit_leg where position_id = $1",
+    [row.position_id],
+  );
+  const n = Number(count.rows[0]?.n ?? "0") + 1;
+  return {
+    mint: row.mint,
+    runId: `exit-leg:${row.position_id}:${n}`,
+    positionId: row.position_id,
+    quantity: row.quantity,
+    alreadyReserved: false,
+  };
+}
+
 async function releaseUnfilled(db: pg.Pool | pg.PoolClient, id: string): Promise<boolean> {
   const result = await db.query<{ ok: boolean }>("select reservation_expire_unfilled($1) as ok", [
     id,
@@ -1163,15 +1251,37 @@ export async function openEntryRun(
     [mint],
   );
   const seq = Number(existing.rows[0]?.n ?? "0") + 1;
+  const canonical = `exec:candidate:${candidateId}`;
+  if (seq > 1) {
+    // A follow-on id is only for a caller that can insert. The executor role cannot add one.
+    const runId = `${canonical}:${seq}`;
+    try {
+      await pool.query(
+        `insert into frozen_enrollment
+           (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
+         values ($1,$2,'wallet','post_graduation', now(), now(), now(), $3, $4, true)
+         on conflict (id) do nothing`,
+        [runId, mint, FROZEN_LIST_VERSION, POLICY_VERSION],
+      );
+    } catch (error) {
+      const denied =
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        (error.code === "42501" || String(error).includes("permission denied"));
+      if (!denied) throw error;
+    }
+  } else {
+    await pool.query("select enroll_admitted_run($1)", [mint]);
+  }
   const runId =
-    seq === 1 ? `exec:candidate:${candidateId}` : `exec:candidate:${candidateId}:${seq}`;
-  await pool.query(
-    `insert into frozen_enrollment
-       (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
-     values ($1,$2,'wallet','post_graduation', now(), now(), now(), $3, $4, true)
-     on conflict (id) do nothing`,
-    [runId, mint, FROZEN_LIST_VERSION, POLICY_VERSION],
-  );
+    seq === 1
+      ? canonical
+      : ((
+          await pool.query<{ id: string }>(
+            "select id from frozen_enrollment where mint = $1 order by id desc limit 1",
+          )
+        ).rows[0]?.id ?? canonical);
   const clock = await pool.query<{ t0: Date; deadline: Date }>(
     "select t0, entry_deadline as deadline from frozen_enrollment where id = $1",
     [runId],
@@ -1187,6 +1297,89 @@ export async function openEntryRun(
  * once; a repeated event id does nothing. A full sale releases the holding. A partial sale
  * keeps it. The authorizer counts the settled amounts from the settlement audit.
  */
+export interface SimulatedQuote {
+  quantity: number;
+  proceeds: number;
+  fee: number;
+  observedAt: Date;
+  expiresAt: Date;
+  route: string;
+  modelVersion: string;
+}
+
+/**
+ * A deterministic quote fixture. Stale or missing quotes do not become outcomes.
+ * The executor cannot call this: it has no insert right on simulated_outcome.
+ */
+export async function recordSimulatedOutcome(
+  pool: pg.Pool,
+  input: {
+    outcomeId: string;
+    positionId: string;
+    legId: string;
+    domain: string;
+    chain: string;
+    account: string;
+    quote: SimulatedQuote | null;
+    now: Date;
+  },
+): Promise<{ outcomeId: string } | { unresolved: "missing" | "stale" | "quantity" }> {
+  if (!input.quote) return { unresolved: "missing" };
+  const created = await pool.query<{ id: string | null }>(
+    `select create_simulated_outcome($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) as id`,
+    [
+      input.outcomeId,
+      input.positionId,
+      input.legId,
+      input.quote.quantity,
+      input.domain,
+      input.chain,
+      input.account,
+      input.quote.proceeds,
+      input.quote.fee,
+      input.quote.observedAt,
+      input.quote.expiresAt,
+      input.quote.route,
+      input.quote.modelVersion,
+      input.now,
+    ],
+  );
+  const id = created.rows[0]?.id;
+  if (!id) {
+    if (input.quote.expiresAt.getTime() <= input.now.getTime()) return { unresolved: "stale" };
+    return { unresolved: "quantity" };
+  }
+  return { outcomeId: id };
+}
+
+/** Settles the immutable outcome. The executor supplies the id and nothing else. */
+export async function settleSimulatedOutcome(pool: pg.Pool, outcomeId: string): Promise<boolean> {
+  const result = await pool.query<{ ok: boolean }>("select settle_simulated_outcome($1) as ok", [
+    outcomeId,
+  ]);
+  return result.rows[0]?.ok === true;
+}
+
+export async function reserveExitLeg(
+  pool: pg.Pool,
+  positionId: string,
+  quantity: number,
+  legId?: string,
+): Promise<string> {
+  const result = legId
+    ? await pool.query<{ id: string }>("select reserve_exit_leg($1, $2, $3) as id", [
+        positionId,
+        quantity,
+        legId,
+      ])
+    : await pool.query<{ id: string }>("select reserve_exit_leg($1, $2) as id", [
+        positionId,
+        quantity,
+      ]);
+  return result.rows[0]?.id ?? "";
+}
+
+/** @deprecated Arbitrary proceeds are not a settlement. */
 export async function settleSimulatedExit(
   pool: pg.Pool,
   input: {
@@ -1197,11 +1390,14 @@ export async function settleSimulatedExit(
     quantity: number;
   },
 ): Promise<boolean> {
-  const result = await pool.query<{ ok: boolean }>(
-    "select apply_simulated_settlement($1, $2, $3, $4, $5) as ok",
-    [input.intentId, input.eventId, input.proceeds, input.fee, input.quantity],
-  );
-  return result.rows[0]?.ok === true;
+  await pool.query("select apply_simulated_settlement($1, $2, $3, $4, $5)", [
+    input.intentId,
+    input.eventId,
+    input.proceeds,
+    input.fee,
+    input.quantity,
+  ]);
+  return false;
 }
 
 /**
@@ -1827,6 +2023,9 @@ async function signSwap(
     runId: string;
     reservationUsd: number;
     generation: number;
+    executionDomain: string;
+    positionId?: string;
+    reserveQuantity?: number;
   },
 ): Promise<ServiceReport> {
   let wallet: Uint8Array;
@@ -1939,7 +2138,42 @@ async function signSwap(
       txMessageBase64,
       wallet: clients.signerWallet,
       reservationUsd: input.reservationUsd,
+      configuredDomain: input.executionDomain,
+      configuredCluster: PRIMARY_CLUSTER,
+      configuredAccount: clients.signerWallet,
     });
+    const mismatch =
+      "reason" in authorized &&
+      (authorized.reason === "domain_mismatch" ||
+        authorized.reason === "cluster_mismatch" ||
+        authorized.reason === "account_mismatch");
+    if (
+      mismatch ||
+      (authorized.executionDomain !== undefined &&
+        authorized.executionDomain !== input.executionDomain)
+    ) {
+      await clients.cancel?.(input.runId).catch(() => undefined);
+      return {
+        service: "executor",
+        state: mismatch && "reason" in authorized ? authorized.reason : "domain_mismatch",
+        mint: input.mint,
+        policyVersion: POLICY_VERSION,
+        submit: false,
+        latencyMs: null,
+      };
+    }
+    if (input.positionId && input.reserveQuantity !== undefined) {
+      const reserved = await reserveExitLeg(
+        pool,
+        input.positionId,
+        input.reserveQuantity,
+        input.runId,
+      );
+      if (reserved !== input.runId) {
+        await clients.cancel?.(input.runId).catch(() => undefined);
+        return lostFence;
+      }
+    }
     let signed: SignResult;
     if (attemptExists(authorized)) {
       if (!(await fenced())) return lostFence;

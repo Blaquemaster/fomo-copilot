@@ -57,7 +57,7 @@ async function candidate(
       (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
      values ($1,$2,$3,'wallet','pass','synthetic',false,false,$1)
      returning id::text`,
-    [at, mint, stage],
+    [new Date(at.getTime() - 190_000), mint, stage],
   );
   return inserted.rows[0]?.id ?? "";
 }

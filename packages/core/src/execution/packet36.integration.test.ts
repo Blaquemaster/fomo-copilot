@@ -247,14 +247,14 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
     const t0 = new Date("2026-12-05T16:00:00.000Z");
     const at = (sec: number): Date => new Date(t0.getTime() + sec * 1000);
     const run = await candidate(box.db, mint, t0);
-    clock.at = at(10).getTime();
+    clock.at = at(190).getTime();
     const crashed = await runExecutorOnce(box.exec, {
-      now: at(10),
+      now: at(190),
       clients: clients(s, "consume"),
     });
     expect(crashed.state).toBe("signer_unknown");
-    clock.at = at(20).getTime();
-    const held = await runExecutorOnce(box.exec, { now: at(20), clients: clients(s) });
+    clock.at = at(200).getTime();
+    const held = await runExecutorOnce(box.exec, { now: at(200), clients: clients(s) });
     expect(held.state).toBe("signing_unknown");
     return { ...box, stack: s, run, t0, at };
   }
@@ -298,9 +298,9 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
     const t0 = new Date("2026-12-05T16:00:00.000Z");
     const at = (sec: number): Date => new Date(t0.getTime() + sec * 1000);
     await candidate(box.db, MINTS[0] ?? "", t0);
-    clock.at = at(10).getTime();
+    clock.at = at(190).getTime();
     const opened = await runExecutorOnce(box.exec, {
-      now: at(10),
+      now: at(190),
       clients: clients(s, "throw"),
     });
     expect(opened.state).toBe("signer_unknown");
@@ -314,31 +314,40 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
       "select execution_state from completion_decision",
     );
     expect(decision.rows.some((row) => row.execution_state === "expired_unfilled")).toBe(true);
-    await box.db.query("delete from phasec_candidate where mint = $1", [MINTS[0]]);
-    const freshRun = await candidate(box.db, MINTS[0] ?? "", at(250));
+    const freshRun = "run-b-after-unfilled";
+    await box.db.query(
+      "select qualify_run($1, 'solana', $2, $3, '2026-11-28.3', 'post_graduation')",
+      [freshRun, MINTS[0], at(250)],
+    );
     clock.at = at(260).getTime();
-    const next = await runExecutorOnce(box.exec, { now: at(260), clients: clients(s) });
+    const waiting = await runExecutorOnce(box.exec, { now: at(260), clients: clients(s) });
+    expect(waiting.state).toBe("scheduled");
+    expect(waiting.submit).toBe(false);
+    clock.at = at(440).getTime();
+    const next = await runExecutorOnce(box.exec, { now: at(440), clients: clients(s) });
     expect(next.mint).toBe(MINTS[0]);
     expect(next.submit).toBe(false);
-    // The mint's qualification time does not move when the candidate row is replaced, so the
-    // later enrollment is already past its deadline and is not a new authorization.
     const grant = await box.db.query("select 1 from risk_authorization where intent_id = $1", [
       freshRun,
     ]);
-    expect(grant.rowCount).toBe(0);
+    expect(grant.rowCount).toBe(1);
     const enrolled = await box.db.query<{ t0: Date }>(
       "select t0 from frozen_enrollment where id = $1",
       [freshRun],
     );
-    expect(enrolled.rows[0]?.t0.toISOString()).toBe(t0.toISOString());
+    expect(enrolled.rows[0]?.t0.toISOString()).toBe(at(250).toISOString());
+    const original = await box.db.query("select 1 from phasec_candidate where mint = $1", [
+      MINTS[0],
+    ]);
+    expect(original.rowCount).toBe(1);
     clock.at = null;
   });
 
   it("keeps moving another mint while the first reservation still reduces cash", async () => {
     const box = await uncertain("fomo_p36_other", MINTS[0] ?? "");
     await candidate(box.db, MINTS[1] ?? "", box.at(21));
-    clock.at = box.at(22).getTime();
-    const next = await runExecutorOnce(box.exec, { now: box.at(22), clients: clients(box.stack) });
+    clock.at = box.at(211).getTime();
+    const next = await runExecutorOnce(box.exec, { now: box.at(211), clients: clients(box.stack) });
     expect(next.mint).toBe(MINTS[1]);
     expect(next.submit).toBe(false);
     const reserved = await box.db.query<{ total: string; n: string }>(

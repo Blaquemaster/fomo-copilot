@@ -126,8 +126,12 @@ GRANT SELECT, INSERT, UPDATE ON TABLE
 -- The executor inserts a frozen enrollment once. It cannot change timing (t0, entry_due,
 -- entry_deadline), run identity (id), or frozen-policy fields. Outcome updates stay on
 -- completion_decision, which the executor already updates.
-GRANT SELECT, INSERT ON TABLE frozen_enrollment TO fomo_exec;
-REVOKE UPDATE, DELETE, TRUNCATE ON TABLE frozen_enrollment FROM fomo_exec;
+GRANT SELECT ON TABLE frozen_enrollment TO fomo_exec;
+GRANT SELECT ON TABLE qualification TO fomo_exec;
+GRANT SELECT ON TABLE exit_leg TO fomo_exec;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE frozen_enrollment FROM fomo_exec;
+-- One canonical enrollment per admitted candidate. The executor cannot pick another id.
+GRANT EXECUTE ON FUNCTION enroll_admitted_run(text) TO fomo_exec;
 REVOKE UPDATE (
   id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled
 ) ON TABLE frozen_enrollment FROM fomo_exec;
@@ -137,7 +141,9 @@ REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE
 REVOKE DELETE, TRUNCATE ON TABLE risk_reservation FROM fomo_exec;
 -- These functions check the facts themselves. A reason string from the executor is not enough.
 GRANT EXECUTE ON FUNCTION reservation_expire_unfilled(text) TO fomo_exec;
-GRANT EXECUTE ON FUNCTION apply_simulated_settlement(text, text, double precision, double precision, double precision) TO fomo_exec;
+GRANT EXECUTE ON FUNCTION settle_simulated_outcome(text) TO fomo_exec;
+GRANT EXECUTE ON FUNCTION reserve_exit_leg(text, double precision) TO fomo_exec;
+GRANT EXECUTE ON FUNCTION reserve_exit_leg(text, double precision, text) TO fomo_exec;
 -- Settlement turns an entry reservation into a simulated holding (purpose only). The executor
 -- still cannot create a reservation or change its amount.
 GRANT UPDATE (purpose) ON TABLE risk_reservation TO fomo_exec;
@@ -150,6 +156,7 @@ GRANT SELECT ON TABLE
 GRANT SELECT ON TABLE risk_control TO fomo_auth;
 REVOKE SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLE frozen_enrollment FROM fomo_auth;
 GRANT SELECT (id, t0) ON TABLE frozen_enrollment TO fomo_auth;
+GRANT SELECT ON TABLE qualification TO fomo_auth;
 -- Spendable cash counts settled simulated exits from the settlement audit, which only the
 -- settlement function writes. It does not read executor-written cash rows.
 GRANT SELECT ON TABLE risk_reservation_audit TO fomo_auth;

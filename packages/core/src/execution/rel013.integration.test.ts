@@ -264,10 +264,10 @@ describe.skipIf(!databaseUrl)("REL-013 acceptance corrections (packet 36)", () =
     const run = await candidate(db, MINTS[0] ?? "", t0);
     const next = await candidate(db, MINTS[1] ?? "", at(1));
     let txHash = "";
-    clock.at = at(10).getTime();
+    clock.at = at(190).getTime();
     // Deterministic crash after consumption and before signing.
     const crashed = await runExecutorOnce(db, {
-      now: at(10),
+      now: at(190),
       clients: clients(s, {
         onAuthorized: (hash) => (txHash = hash),
         throwBeforeSign: true,
@@ -277,15 +277,15 @@ describe.skipIf(!databaseUrl)("REL-013 acceptance corrections (packet 36)", () =
       }),
     });
     expect(crashed.state).toBe("signer_unknown");
-    clock.at = at(20).getTime();
-    const retried = await runExecutorOnce(db, { now: at(20), clients: clients(s) });
+    clock.at = at(200).getTime();
+    const retried = await runExecutorOnce(db, { now: at(200), clients: clients(s) });
     expect(retried.state).toBe("signing_unknown");
     let record = await entryRecord(db, run);
     expect(record.step).toBe("held:signing_unknown");
     expect(record.decision).toBe("signing_unknown");
     expect(record.reserved).toBe(true);
     // The next entry is not blocked behind the uncertain one.
-    const following = await runExecutorOnce(db, { now: at(21), clients: clients(s) });
+    const following = await runExecutorOnce(db, { now: at(201), clients: clients(s) });
     expect(following.mint).toBe(MINTS[1]);
     expect((await entryRecord(db, next)).signed).toBe(true);
     // Restart after the deadline: replay-only never creates a first signature, and the
@@ -308,8 +308,8 @@ describe.skipIf(!databaseUrl)("REL-013 acceptance corrections (packet 36)", () =
     const at = (sec: number): Date => new Date(t0.getTime() + sec * 1000);
     const run = await candidate(db, MINTS[2] ?? "", t0);
     const seen: SignBody[] = [];
-    clock.at = at(10).getTime();
-    const first = await runExecutorOnce(db, { now: at(10), clients: clients(s, { seen }) });
+    clock.at = at(190).getTime();
+    const first = await runExecutorOnce(db, { now: at(190), clients: clients(s, { seen }) });
     expect(first.state).toBe("signing_unknown");
     expect(seen.every((body) => body.signature === null)).toBe(true);
     failPersist = false;

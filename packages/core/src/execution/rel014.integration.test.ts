@@ -110,11 +110,17 @@ describe.skipIf(!databaseUrl)("rel014 exposure integrity", () => {
        values ('legacy-unmapped', $1, 'entry', 5, now(), '')`,
       [MINT],
     );
-    await expect(migrate(db)).rejects.toThrow(/legacy-unmapped:no_authorization/);
+    await expect(migrate(db)).rejects.toThrow(
+      /legacy-unmapped:no_authorization[\s\S]*run the migrator again/,
+    );
     const still = await db.query<{ account: string }>(
       "select account from risk_reservation where id = 'legacy-unmapped'",
     );
     expect(still.rows[0]?.account).toBe("");
+    const report = await db.query<{ reason: string }>(
+      "select reason from risk_reservation_backfill_report where reservation_id = 'legacy-unmapped'",
+    );
+    expect(report.rows[0]?.reason).toBe("no_authorization");
   });
 
   it("allows only entry to simulated_holding as a reservation purpose change", async () => {
@@ -184,8 +190,11 @@ describe.skipIf(!databaseUrl)("rel014 exposure integrity", () => {
     };
     const runA = await insert(new Date(Date.now() - 600_000));
     expect((await runExecutorOnce(db, { now: new Date(), clients })).state).toBe("signing_halt");
-    await db.query("delete from phasec_candidate where mint = $1", [MINT]);
-    const runB = await insert(new Date());
+    const runB = "run-b-halt";
+    await db.query(
+      "select qualify_run($1, 'solana', $2, now(), '2026-11-28.3', 'post_graduation')",
+      [runB, MINT],
+    );
     expect((await runExecutorOnce(db, { now: new Date(), clients })).state).toBe("signing_halt");
     expect((await runExecutorOnce(db, { now: new Date(), clients })).state).toBe("idle");
     const enrolled = await db.query<{ id: string }>(

@@ -200,7 +200,7 @@ describe.skipIf(!databaseUrl)("rel015 settlement evidence and fee commitments", 
         fee: 0,
         quantity: 10,
       }),
-    ).rejects.toThrow(/no simulated holding/);
+    ).rejects.toThrow(/forged proceeds/);
     const kept = await box.db.query<{ purpose: string }>(
       "select purpose from risk_reservation where id = $1",
       [run.runId],

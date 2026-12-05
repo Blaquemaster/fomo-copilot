@@ -171,9 +171,9 @@ describe.skipIf(!databaseUrl)("REL-010 corrections", () => {
     // Second wave keeps its stage and stays out of the frozen comparison.
     const before = await runEvaluationOnce(db);
     await candidate(db, primaryMint, at(80_000), "post_graduation");
-    await runExecutorOnce(db, { now: at(80_000), clients: executor });
+    await runExecutorOnce(db, { now: at(270_000), clients: executor });
     const waveId = await candidate(db, waveMint, at(81_000), "second_wave");
-    await runExecutorOnce(db, { now: at(81_000), clients: executor });
+    await runExecutorOnce(db, { now: at(271_000), clients: executor });
     const stages = await db.query<{ mint: string; stage: string }>(
       "select mint, stage from completion_decision where mint in ($1,$2) order by mint",
       [primaryMint, waveMint],

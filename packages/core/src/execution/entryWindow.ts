@@ -15,11 +15,13 @@ export function entryClock(t0: Date): EntryClock {
   return { t0, due, deadline: new Date(due.getTime() + ENTRY_GRACE_MS) };
 }
 
-export type EntryTiming = "open" | "expired_unfilled" | "window_missing" | "exit_exempt";
+export type EntryTiming =
+  "open" | "scheduled" | "expired_unfilled" | "window_missing" | "exit_exempt";
 
 /**
  * Entries need an explicit window. A missing T0 fails closed. Exits are not expired by it.
- * Inside the deadline, including a reopen just before it, the entry may still be authorized.
+ * The entry is scheduled before it is due, signable from the due time through the deadline,
+ * and expired after that.
  */
 export function entryTiming(input: {
   purpose: "entry" | "exit";
@@ -31,5 +33,6 @@ export function entryTiming(input: {
   if (!input.configured || input.t0 === null) return "window_missing";
   const clock = entryClock(input.t0);
   if (input.now.getTime() > clock.deadline.getTime()) return "expired_unfilled";
+  if (input.now.getTime() < clock.due.getTime()) return "scheduled";
   return "open";
 }

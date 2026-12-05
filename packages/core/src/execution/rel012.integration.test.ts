@@ -312,13 +312,13 @@ describe.skipIf(!databaseUrl)("REL-012 corrections (packet 35)", () => {
       const run = await candidate(db, LOST[0] ?? "", t0);
       const seen: string[] = [];
       expect(
-        (await runExecutorOnce(db, { now: at(10), clients: clients(s, { drop: true, seen }) }))
+        (await runExecutorOnce(db, { now: at(190), clients: clients(s, { drop: true, seen }) }))
           .state,
       ).toBe("signer_unknown");
       expect((await db.query("select 1 from risk_reservation where id = $1", [run])).rowCount).toBe(
         1,
       );
-      expect((await runExecutorOnce(db, { now: at(20), clients: clients(s) })).state).toBe(
+      expect((await runExecutorOnce(db, { now: at(200), clients: clients(s) })).state).toBe(
         "submission_boundary_held",
       );
       const recorded = await db.query<{ chain_event_id: string }>(

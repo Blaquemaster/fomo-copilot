@@ -74,6 +74,8 @@ DECLARE
     'risk_reservation_audit',
     'risk_reservation_backfill_report',
     'qualification',
+    'exit_leg',
+    'simulated_outcome',
     'risk_authorization',
     'social_observation',
     'owner_service',

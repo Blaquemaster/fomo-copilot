@@ -94,6 +94,11 @@ export interface AuthorizationStore {
     commitLamports: number;
   }): Promise<void>;
   feeCommitment?(intentId: string): Promise<{ wallet: string; commitLamports: number } | null>;
+  /** The domain this authorizer writes. It does not come from the request. */
+  configuredDomain(): string;
+  configuredCluster(): string;
+  /** Qualification for this run, when the admission path recorded one. */
+  qualificationFor?(runId: string): Promise<{ mint: string; policy: string } | null>;
 }
 
 export function issueAuthorization(
@@ -500,6 +505,18 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
   feeCommitment(): Promise<{ wallet: string; commitLamports: number } | null> {
     return Promise.resolve(null);
   }
+
+  configuredDomain(): string {
+    return this.executionDomain;
+  }
+
+  configuredCluster(): string {
+    return this.cluster;
+  }
+
+  qualificationFor(): Promise<{ mint: string; policy: string } | null> {
+    return Promise.resolve(null);
+  }
 }
 
 interface AuthorizationRow {
@@ -874,6 +891,22 @@ export function createPostgresAuthorizationStore(
       if (!row || row.commit === null) return null;
       return { wallet: row.wallet, commitLamports: Number(row.commit) };
     },
+    configuredDomain() {
+      return executionDomain;
+    },
+    configuredCluster() {
+      return cluster;
+    },
+    async qualificationFor(runId) {
+      const result = await pool.query<{ mint: string; policy_version: string }>(
+        `select mint, policy_version from qualification where run_id = $1 and chain = $2`,
+        [runId, cluster],
+      );
+      const row = result.rows[0];
+      if (!row) return null;
+      if (row.policy_version !== "2026-11-28.3") return { mint: "", policy: "" };
+      return { mint: row.mint, policy: row.policy_version };
+    },
   };
 }
 
@@ -982,6 +1015,10 @@ async function handleAuthorizer(
     entryDeadline?: number | null;
     /** Ignored. Readiness is the authorizer's own balance read. */
     ready?: boolean;
+    /** Ignored as a choice of domain. Compared with this authorizer's domain when set. */
+    configuredDomain?: string;
+    configuredCluster?: string;
+    configuredAccount?: string;
     /** Ignored. The domain is the authorizer process configuration. */
     executionDomain?: string;
   };
@@ -1069,6 +1106,31 @@ async function handleAuthorizer(
     json(response, 400, { ok: false, reason: "body" });
     return;
   }
+  const serverDomain = store.configuredDomain();
+  const serverCluster = store.configuredCluster();
+  if (parsed.configuredDomain && parsed.configuredDomain !== serverDomain) {
+    json(response, 200, { ok: false, reason: "domain_mismatch", executionDomain: serverDomain });
+    return;
+  }
+  if (parsed.configuredCluster && parsed.configuredCluster !== serverCluster) {
+    json(response, 200, { ok: false, reason: "cluster_mismatch", executionDomain: serverDomain });
+    return;
+  }
+  if (parsed.configuredAccount && parsed.wallet && parsed.configuredAccount !== parsed.wallet) {
+    json(response, 200, { ok: false, reason: "account_mismatch", executionDomain: serverDomain });
+    return;
+  }
+  if (parsed.purpose === "entry" && parsed.intentId && parsed.mint) {
+    const qualification = await store.qualificationFor?.(parsed.intentId);
+    if (qualification && (qualification.mint !== parsed.mint || qualification.policy === "")) {
+      json(response, 200, {
+        ok: false,
+        reason: "qualification_mismatch",
+        executionDomain: serverDomain,
+      });
+      return;
+    }
+  }
   const txMessage = Buffer.from(parsed.txMessageBase64, "base64");
   const at = now();
   let feeRecord: { slot: number; observedAt: number; commitLamports: number } | null = null;
@@ -1099,7 +1161,7 @@ async function handleAuthorizer(
       commitLamports: feeRecord.commitLamports,
     });
   }
-  json(response, 200, issued);
+  json(response, 200, { ...issued, executionDomain: serverDomain });
 }
 
 function authorized(request: IncomingMessage, token: string): boolean {
