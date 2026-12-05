@@ -369,7 +369,9 @@ describe.skipIf(!databaseUrl)(
       await expect(insert("proceeds", 1_000_000)).rejects.toThrow(
         /cash amounts are not chosen by the executor/,
       );
-      await expect(insert("fee", -5)).rejects.toThrow(/cash amounts are not chosen by the executor/);
+      await expect(insert("fee", -5)).rejects.toThrow(
+        /cash amounts are not chosen by the executor/,
+      );
       await insert("fee", 1);
     });
 
