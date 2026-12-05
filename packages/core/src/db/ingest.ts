@@ -941,7 +941,7 @@ create table if not exists workflow_step (
 );
 drop trigger if exists fomo_admission_notify on raw_events;
 create or replace function fomo_notify_admission() returns trigger
-language plpgsql as $$
+language plpgsql set search_path = pg_catalog, public, pg_temp as $$
 begin
   perform pg_notify('fomo_admission', new.mint);
   return new;
@@ -954,7 +954,7 @@ for each row
 when (new.verdict = 'pass' and new.recorded_only = false)
 execute function fomo_notify_admission();
 create or replace function fomo_notify_intent() returns trigger
-language plpgsql as $$
+language plpgsql set search_path = pg_catalog, public, pg_temp as $$
 begin
   perform pg_notify('fomo_intent', new.reason);
   return new;
@@ -1483,7 +1483,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     // already exists. Any other purpose change is refused.
     await client.query(`
       create or replace function risk_reservation_purpose_guard() returns trigger
-      language plpgsql as $$
+      language plpgsql set search_path = pg_catalog, public, pg_temp as $$
       begin
         if new.purpose is distinct from old.purpose
            and not (old.purpose = 'entry' and new.purpose = 'simulated_holding') then
@@ -1560,7 +1560,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     `);
     await client.query(`
       create or replace function record_qualification() returns trigger
-      language plpgsql security definer set search_path = public as $$
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       begin
         -- An admitted pass is a qualifying decision. qualify_run records that T0 once.
         if new.verdict = 'pass' and new.recorded_only = false then
@@ -1588,7 +1588,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     `);
     await client.query(`
       create or replace function qualification_immutable() returns trigger
-      language plpgsql as $$
+      language plpgsql set search_path = pg_catalog, public, pg_temp as $$
       begin
         raise exception 'qualification is immutable' using errcode = '42501';
       end
@@ -1602,7 +1602,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     `);
     await client.query(`
       create or replace function freeze_enrollment_t0() returns trigger
-      language plpgsql security definer set search_path = public as $$
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
         qualified timestamptz;
       begin
@@ -1637,7 +1637,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     `);
     await client.query(`
       create or replace function reservation_expire_unfilled(p_id text) returns boolean
-      language plpgsql security definer set search_path = public as $$
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
         rec risk_reservation%rowtype;
       begin
@@ -1688,7 +1688,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         p_fee double precision,
         p_quantity double precision
       ) returns boolean
-      language plpgsql security definer set search_path = public as $$
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
         rec risk_reservation%rowtype;
         qty double precision;
@@ -1750,7 +1750,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     `);
     await client.query(`
       create or replace function enroll_admitted_run(p_mint text) returns text
-      language plpgsql security definer set search_path = public as $$
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
         cid bigint;
         stage text;
@@ -1786,7 +1786,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       create or replace function qualify_run(
         p_run text, p_chain text, p_mint text, p_at timestamptz, p_policy text, p_stage text
       ) returns timestamptz
-      language plpgsql security definer set search_path = public as $$
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
         stored timestamptz;
       begin
@@ -1854,7 +1854,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     `);
     await client.query(`
       create or replace function simulated_outcome_immutable() returns trigger
-      language plpgsql as $$
+      language plpgsql set search_path = pg_catalog, public, pg_temp as $$
       begin
         if new.proceeds is distinct from old.proceeds
            or new.fee is distinct from old.fee
@@ -1877,7 +1877,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     await client.query(`
       create or replace function reserve_exit_leg(p_position text, p_quantity double precision)
       returns text
-      language plpgsql security definer set search_path = public as $$
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
         mint text;
         available double precision;
@@ -1925,7 +1925,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     await client.query(`
       create or replace function reserve_exit_leg(p_position text, p_quantity double precision, p_id text)
       returns text
-      language plpgsql security definer set search_path = public as $$
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
         mint text;
         available double precision;
@@ -1990,7 +1990,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         p_model text,
         p_now timestamptz
       ) returns text
-      language plpgsql security definer set search_path = public as $$
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
         leg_qty double precision;
       begin
@@ -2026,7 +2026,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     `);
     await client.query(`
       create or replace function settle_simulated_outcome(p_outcome text) returns boolean
-      language plpgsql security definer set search_path = public as $$
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
         outcome simulated_outcome%rowtype;
         rec risk_reservation%rowtype;
@@ -2136,7 +2136,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     // the owner, so current_user is not fomo_exec there and those writes still land.
     await client.query(`
       create or replace function cash_entry_executor_guard() returns trigger
-      language plpgsql as $$
+      language plpgsql set search_path = pg_catalog, public, pg_temp as $$
       begin
         if session_user like 'fomo_exec%' and current_user like 'fomo_exec%' then
           if tg_op = 'UPDATE' then
@@ -2150,17 +2150,126 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       end
       $$
     `);
-    // A simulated entry fill comes from the trusted quote service (fomo_screen), never from the
-    // executor. The quantity must meet the signed minimum output and the quote must be fresh.
-    // The fill time is the database's clock, so the 60-minute hold starts at the persisted fill.
+    // The quoted output and the slippage floor are different numbers. Inventory is the floor
+    // (otherAmountThreshold), labeled as a sensitivity. outAmount is kept on the quote row and
+    // is not treated as tokens acquired. Three clocks stay separate: when the quote was
+    // observed, when the fill is modeled, and when this row is persisted.
+    await client.query(`
+      create table if not exists simulated_quote (
+        id text primary key,
+        intent_id text not null unique,
+        signature text not null,
+        account text not null,
+        input_mint text not null,
+        output_mint text not null,
+        in_amount double precision not null,
+        out_amount double precision not null,
+        other_amount_threshold double precision not null,
+        quote_observed_at timestamptz not null,
+        modeled_fill_at timestamptz not null,
+        persisted_at timestamptz not null default now(),
+        route text,
+        model text,
+        provider text,
+        fee_amount double precision not null default 0
+      )
+    `);
+    await client.query(`
+      create or replace function simulated_quote_immutable() returns trigger
+      language plpgsql set search_path = pg_catalog, public, pg_temp as $$
+      begin
+        raise exception 'quote records are immutable';
+      end
+      $$
+    `);
+    await client.query("drop trigger if exists simulated_quote_no_edit on simulated_quote");
+    await client.query(`
+      create trigger simulated_quote_no_edit
+      before update or delete on simulated_quote
+      for each row execute function simulated_quote_immutable()
+    `);
+    await client.query(
+      "alter table cash_entry add column if not exists quote_observed_at timestamptz",
+    );
+    await client.query(
+      "alter table cash_entry add column if not exists modeled_fill_at timestamptz",
+    );
+    // An executor insert or upsert can add a checkpoint row. It cannot assert a submission,
+    // an ambiguous or filled outcome, or a signature it does not hold. Changing worker_id
+    // while another worker's lease is live is refused. recorded_at on the checkpoint is not
+    // the fill clock.
+    await client.query(`
+      create or replace function execution_checkpoint_executor_guard() returns trigger
+      language plpgsql set search_path = pg_catalog, public, pg_temp as $$
+      begin
+        if session_user like 'fomo_exec%' and current_user like 'fomo_exec%' then
+          if tg_op = 'INSERT' then
+            if new.stage not in ('reserved', 'authorized', 'signed', 'failed')
+               or coalesce(new.outcome, 'none') not in ('none', 'rejected') then
+              raise exception 'a checkpoint insert cannot assert an outcome' using errcode = '42501';
+            end if;
+            if new.stage = 'signed' and not exists (
+              select 1 from risk_authorization a
+              where a.intent_id = new.intent_id
+                and a.signature is not null
+                and a.signature = new.chain_event_id
+            ) then
+              raise exception 'a signed checkpoint requires the stored signature' using errcode = '42501';
+            end if;
+          end if;
+          if tg_op = 'UPDATE' then
+            if new.stage is distinct from old.stage
+               or new.outcome is distinct from old.outcome
+               or new.intent_id is distinct from old.intent_id
+               or new.chain_event_id is distinct from old.chain_event_id then
+              raise exception 'checkpoint identity is append-only' using errcode = '42501';
+            end if;
+            if new.worker_id is distinct from old.worker_id and exists (
+              select 1 from execution_claim c
+              where c.intent_id = old.intent_id
+                and c.leased_until > now()
+                and c.signature is null
+                and c.worker_id is distinct from new.worker_id
+            ) then
+              raise exception 'checkpoint worker change bypasses a live lease' using errcode = '42501';
+            end if;
+          end if;
+        end if;
+        return new;
+      end
+      $$
+    `);
+    await client.query(
+      "drop trigger if exists execution_checkpoint_executor_guard on execution_checkpoint",
+    );
+    await client.query(`
+      create trigger execution_checkpoint_executor_guard
+      before insert or update on execution_checkpoint
+      for each row execute function execution_checkpoint_executor_guard()
+    `);
+    await client.query(
+      "drop function if exists record_simulated_fill(text, double precision, timestamptz, text, text)",
+    );
     await client.query(`
       create or replace function record_simulated_fill(
-        p_intent text, p_quantity double precision, p_observed timestamptz, p_route text, p_model text
+        p_intent text,
+        p_out_amount double precision,
+        p_threshold double precision,
+        p_in_amount double precision,
+        p_observed timestamptz,
+        p_route text,
+        p_model text,
+        p_provider text,
+        p_fee double precision,
+        p_account text,
+        p_input_mint text,
+        p_output_mint text
       ) returns text
       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
         rec risk_reservation%rowtype;
-        signed_floor double precision;
+        auth risk_authorization%rowtype;
+        deadline timestamptz;
       begin
         select * into rec from risk_reservation where id = p_intent for update;
         if not found or rec.purpose <> 'entry' then
@@ -2169,9 +2278,9 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         if exists (select 1 from cash_entry where intent_id = p_intent and kind = 'fill') then
           return 'duplicate';
         end if;
-        select a.min_out into signed_floor
-        from risk_authorization a
-        where a.intent_id = p_intent and a.signature is not null;
+        select * into auth
+        from risk_authorization
+        where intent_id = p_intent and signature is not null;
         if not found then
           return 'not_signed';
         end if;
@@ -2182,22 +2291,51 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         ) then
           return 'uncertain';
         end if;
-        if p_quantity is null or p_quantity <= 0 or p_quantity < signed_floor then
+        if p_threshold is null or p_threshold <= 0 or p_threshold < auth.min_out then
           return 'below_signed_minimum';
+        end if;
+        if p_out_amount is null or p_out_amount < p_threshold then
+          return 'quote_inconsistent';
+        end if;
+        if p_in_amount is distinct from auth.max_spend
+           or p_account is distinct from auth.wallet
+           or p_output_mint is distinct from auth.output_mint
+           or (
+             position(',' in auth.assets) > 0
+             and p_input_mint is distinct from split_part(auth.assets, ',', 1)
+           ) then
+          return 'not_bound';
         end if;
         if p_observed is null or p_observed > now() + interval '5 seconds'
            or p_observed < now() - interval '60 seconds' then
           return 'stale_quote';
         end if;
-        insert into cash_entry
-          (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
-        values (
-          p_intent, p_intent, 'simulated-fill:' || p_intent, 'fill', p_quantity,
-          'quantity=simulated route=' || coalesce(p_route, '') || ' model=' || coalesce(p_model, ''),
-          'simulated', now()
+        select e.entry_deadline into deadline from frozen_enrollment e where e.id = p_intent;
+        if found and p_observed > deadline then
+          return 'late_quote';
+        end if;
+        insert into simulated_quote (
+          id, intent_id, signature, account, input_mint, output_mint, in_amount, out_amount,
+          other_amount_threshold, quote_observed_at, modeled_fill_at, route, model, provider, fee_amount
+        ) values (
+          'quote:' || p_intent, p_intent, auth.signature, p_account, p_input_mint, p_output_mint,
+          p_in_amount, p_out_amount, p_threshold, p_observed, p_observed,
+          p_route, p_model, p_provider, coalesce(p_fee, 0)
+        );
+        insert into cash_entry (
+          run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at,
+          quote_observed_at, modeled_fill_at
+        ) values (
+          p_intent, p_intent, 'simulated-fill:' || p_intent, 'fill', p_threshold,
+          'quantity=simulated provenance=quote sensitivity=otherAmountThreshold'
+            || ' outAmount=' || p_out_amount::text
+            || ' threshold=' || p_threshold::text
+            || ' route=' || coalesce(p_route, '')
+            || ' model=' || coalesce(p_model, ''),
+          'simulated', now(), p_observed, p_observed
         );
         insert into owner_position (mint, reserved, observed_at, holding, quantity)
-        values (rec.mint, 0, now(), 'simulated', p_quantity)
+        values (rec.mint, 0, now(), 'simulated', p_threshold)
         on conflict (mint) do update
           set holding = case
                 when owner_position.holding = 'confirmed' then owner_position.holding
@@ -2213,11 +2351,11 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       $$
     `);
     await client.query(
-      "revoke all on function record_simulated_fill(text, double precision, timestamptz, text, text) from public",
+      "revoke all on function record_simulated_fill(text, double precision, double precision, double precision, timestamptz, text, text, text, double precision, text, text, text) from public",
     );
     await client.query(`
       create or replace function book_simulated_holding(p_intent text) returns boolean
-      language plpgsql security definer set search_path = public as $$
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
         amt double precision;
         fill text;
@@ -2227,9 +2365,19 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         join cash_entry c
           on c.intent_id = r.id and c.kind = 'fill' and c.quantity_kind = 'simulated'
         where r.id = p_intent and r.purpose = 'entry'
+          and c.note like '%provenance=quote%'
           and exists (
             select 1 from risk_authorization a
             where a.intent_id = r.id and a.signature is not null
+          )
+          and exists (
+            select 1 from simulated_quote q
+            where q.intent_id = r.id
+              and q.other_amount_threshold = c.amount
+              and q.signature = (
+                select a.signature from risk_authorization a
+                where a.intent_id = r.id and a.signature is not null
+              )
           )
           and not exists (
             select 1 from execution_checkpoint k
@@ -2255,7 +2403,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       create or replace function record_fill_marker(
         p_intent text, p_event text, p_quantity double precision, p_kind text, p_mint text
       ) returns boolean
-      language plpgsql security definer set search_path = public as $$
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       begin
         if p_quantity <= 0 or p_kind not in ('simulated', 'confirmed') or p_event is null then
           return false;
@@ -2290,7 +2438,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     );
     await client.query(`
       create or replace function apply_execution_receipt(p_event text) returns boolean
-      language plpgsql security definer set search_path = public as $$
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
         rec execution_receipt%rowtype;
       begin
@@ -2319,7 +2467,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     await client.query("revoke all on function apply_execution_receipt(text) from public");
     await client.query(`
       create or replace function record_partial_marker(p_intent text, p_event text) returns boolean
-      language plpgsql security definer set search_path = public as $$
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       begin
         if p_event is null or p_event = '' then
           return false;
@@ -2335,7 +2483,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     await client.query("revoke all on function record_partial_marker(text, text) from public");
     await client.query(`
       create or replace function record_checkpoint_fee(p_intent text, p_event text) returns boolean
-      language plpgsql security definer set search_path = public as $$
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       begin
         if p_event is null or p_event = '' then
           return false;
@@ -2363,7 +2511,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     await client.query("revoke all on function record_legacy_fee(text) from public");
     await client.query(`
       create or replace function mark_exit_leg_signed(p_id text) returns boolean
-      language plpgsql security definer set search_path = public as $$
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       begin
         update exit_leg set state = 'signed'
         where id = p_id and state = 'reserved'
@@ -2449,7 +2597,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'grant execute on function create_simulated_outcome(text, text, text, double precision, text, text, text, double precision, double precision, timestamptz, timestamptz, text, text, timestamptz) to fomo_screen';
           execute 'grant select on table exit_leg, simulated_outcome, risk_authorization, risk_reservation to fomo_screen';
           execute 'grant select on table cash_entry, execution_checkpoint to fomo_screen';
-          execute 'grant execute on function record_simulated_fill(text, double precision, timestamptz, text, text) to fomo_screen';
+          execute 'grant execute on function record_simulated_fill(text, double precision, double precision, double precision, timestamptz, text, text, text, double precision, text, text, text) to fomo_screen';
         end if;
         if exists (select 1 from pg_roles where rolname = 'fomo_export') then
           execute 'grant select on table execution_park to fomo_export';
@@ -2517,6 +2665,17 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute format('revoke temporary on database %I from public', current_database());
         exception
           when insufficient_privilege then null;
+        end;
+        begin
+          execute 'revoke create on schema public from public';
+        exception
+          when insufficient_privilege then null;
+        end;
+        begin
+          execute 'revoke create on schema public from fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report, fomo_export';
+        exception
+          when insufficient_privilege then null;
+          when undefined_object then null;
         end;
       end $$
     `);

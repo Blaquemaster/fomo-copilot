@@ -1,4 +1,5 @@
 import { createPublicKey, generateKeyPairSync } from "node:crypto";
+import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,7 +12,6 @@ import { PhaseCRepository } from "../db/phasec.js";
 import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
 import {
   admitQualifiedCandidate,
-  fixtureExitQuoteProvider,
   recordFillInventory,
   recordSimulatedOutcome,
   reserveExitLeg,
@@ -22,6 +22,7 @@ import {
   settleSimulatedOutcome,
   type ExecutorClients,
 } from "../workflow/servicePass.js";
+import { jupiterQuoteProvider } from "../workflow/jupiterQuote.js";
 import { accountFromLabel } from "./message.js";
 import { createPostgresAuthorizationStore, startAuthorizer } from "./authorizer.js";
 import { startIsolatedSigner } from "./signer.js";
@@ -614,11 +615,49 @@ describe.skipIf(!databaseUrl)(
           now: new Date(),
         }),
       ).rejects.toThrow(/permission denied/);
-      expect(await runFillQuoteOnce(screen, fixtureExitQuoteProvider(), new Date())).toEqual({
+      const quotes = createServer((req, res) => {
+        const url = new URL(req.url ?? "/", "http://127.0.0.1");
+        const amount = url.searchParams.get("amount") ?? "0";
+        const inputMint = url.searchParams.get("inputMint") ?? "";
+        const buy = inputMint === "So11111111111111111111111111111111111111112";
+        const body = buy
+          ? {
+              inAmount: amount,
+              outAmount: "1200000",
+              otherAmountThreshold: "995000",
+              routePlan: [{ swapInfo: { feeAmount: "100" } }],
+            }
+          : {
+              inAmount: amount,
+              outAmount: "2500000000",
+              otherAmountThreshold: "2400000000",
+              routePlan: [],
+            };
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify(body));
+      });
+      await new Promise<void>((resolve) => quotes.listen(0, "127.0.0.1", () => resolve()));
+      const address = quotes.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      const provider = jupiterQuoteProvider({ baseUrl: `http://127.0.0.1:${port}/quote` });
+      expect(await runFillQuoteOnce(screen, provider, new Date())).toEqual({
         filled: 1,
         refused: 0,
       });
-      expect(await runFillQuoteOnce(screen, fixtureExitQuoteProvider(), new Date())).toEqual({
+      const inventory = await box.db.query<{ quantity: number; out_amount: number; floor: number }>(
+        `select p.quantity::float as quantity, q.out_amount::float as out_amount,
+                q.other_amount_threshold::float as floor
+         from owner_position p
+         join simulated_quote q on q.intent_id = $1
+         where p.mint = $2`,
+        [runId, mint],
+      );
+      expect(inventory.rows[0]).toEqual({
+        quantity: 995_000,
+        out_amount: 1_200_000,
+        floor: 995_000,
+      });
+      expect(await runFillQuoteOnce(screen, provider, new Date())).toEqual({
         filled: 0,
         refused: 0,
       });
@@ -626,7 +665,7 @@ describe.skipIf(!databaseUrl)(
       const earlyExit = await runExecutorOnce(box.exec, { now: new Date(), clients });
       expect(earlyExit.mint).not.toBe(mint);
       const fillAt = await box.db.query<{ at: Date }>(
-        "select recorded_at as at from cash_entry where chain_event_id = $1 and kind = 'fill'",
+        "select modeled_fill_at as at from cash_entry where chain_event_id = $1 and kind = 'fill'",
         [`simulated-fill:${runId}`],
       );
       const due = new Date((fillAt.rows[0]?.at.getTime() ?? 0) + 60 * 60_000 + 1_000);
@@ -637,7 +676,7 @@ describe.skipIf(!databaseUrl)(
         [runId],
       );
       expect(leg.rows[0]?.state).toBe("signed");
-      const quoted = await runQuoteOnce(screen, fixtureExitQuoteProvider(), due, {
+      const quoted = await runQuoteOnce(screen, provider, due, {
         domain: "simulated:primary",
         chain: "solana",
         account: wallet,
@@ -666,18 +705,27 @@ describe.skipIf(!databaseUrl)(
         [runId],
       );
       expect(cash.rows[0]?.n).toBe("1");
+      const booked = await box.db.query<{ amount: number }>(
+        "select amount::float as amount from cash_entry where kind = 'proceeds' and intent_id = $1",
+        [runId],
+      );
+      expect(booked.rows[0]?.amount).toBe(2.5);
+      expect(booked.rows[0]?.amount).not.toBe(inventory.rows[0]?.quantity);
       expect(await settleSimulatedOutcome(box.exec, outcomeId)).toBe(true);
       const again = await box.db.query<{ n: string }>(
         "select count(*)::text as n from cash_entry where kind = 'proceeds' and intent_id = $1",
         [runId],
       );
       expect(again.rows[0]?.n).toBe(cash.rows[0]?.n);
-      const conflict = await runQuoteOnce(screen, fixtureExitQuoteProvider(), due, {
+      const conflict = await runQuoteOnce(screen, provider, due, {
         domain: "simulated:primary",
         chain: "solana",
         account: wallet,
       });
       expect(conflict.created).toBe(0);
+      await new Promise<void>((resolve, reject) => {
+        quotes.close((error) => (error ? reject(error) : resolve()));
+      });
       await migrate(box.db);
       const openGrants = await box.db.query(
         `select p.proname

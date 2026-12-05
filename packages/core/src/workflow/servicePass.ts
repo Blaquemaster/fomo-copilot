@@ -1192,11 +1192,12 @@ async function nextSimulatedExit(
            and cl.worker_id is not null and cl.worker_id <> $1
            and cl.leased_until > now() and cl.signature is null
        )
-       -- Sixty minutes after the persisted fill. A later fill does not shorten the hold,
-       -- and a restart does not move recorded_at.
+       -- Sixty minutes after the modeled fill. Persisted time is booked_at and does not
+       -- restart the hold. A fill without quote provenance does not start an exit.
        and (
-         select min(c.recorded_at) from cash_entry c
+         select min(coalesce(c.modeled_fill_at, c.recorded_at)) from cash_entry c
          where c.intent_id = r.id and c.kind = 'fill' and c.quantity_kind = 'simulated'
+           and c.note like '%provenance=quote%'
        ) + ($2::double precision * interval '1 millisecond') <= $3
        -- A signed leg waits for its quote outcome. It is not signed again, and it does not hold
        -- up entries or other exits.
@@ -1346,6 +1347,15 @@ export interface SimulatedQuote {
   expiresAt: Date;
   route: string;
   modelVersion: string;
+  /** Jupiter outAmount. Observed quote output. Not the inventory. */
+  outAmount?: number;
+  /** Jupiter otherAmountThreshold. The modeled fill, labeled as a sensitivity. */
+  otherAmountThreshold?: number;
+  inAmount?: number;
+  inputMint?: string;
+  outputMint?: string;
+  account?: string;
+  provider?: string;
 }
 
 export interface ExitQuoteRequest {
@@ -1361,6 +1371,11 @@ export interface EntryFillRequest {
   intentId: string;
   /** The signed minimum output. A quote below it is not a fill. */
   minOut: number;
+  /** Signed input amount (max_spend). The quote is bound to it. */
+  inAmount: number;
+  account: string;
+  inputMint: string;
+  outputMint: string;
   now: Date;
 }
 
@@ -1369,6 +1384,16 @@ export interface ExitQuoteProvider {
   quote(input: ExitQuoteRequest): Promise<SimulatedQuote | null>;
   /** A fresh buy quote for a signed entry. Its output quantity becomes the simulated fill. */
   fill?(input: EntryFillRequest): Promise<SimulatedQuote | null>;
+}
+
+/** Explicit test fixture. Paper and live configs must not select this. */
+export function fixtureQuotesAllowed(env: Record<string, string | undefined>): boolean {
+  const paperOrLive =
+    env["PAPER_ENABLED"] === "true" ||
+    env["AUTOBUY_MODE"] === "live" ||
+    env["AUTOBUY_LIVE_CONFIRMED"] === "yes";
+  if (paperOrLive) return false;
+  return env["FOMO_TEST_QUOTES"] === "1" && env["QUOTE_SOURCE"] === "fixture";
 }
 
 /** Fixed paper quote: one unit of proceeds per token, no fee, usable for one minute. */
@@ -1386,14 +1411,22 @@ export function fixtureExitQuoteProvider(): ExitQuoteProvider {
       });
     },
     fill(input) {
+      const threshold = input.minOut;
       return Promise.resolve({
-        quantity: input.minOut,
+        quantity: threshold,
         proceeds: 0,
         fee: 0,
         observedAt: input.now,
         expiresAt: new Date(input.now.getTime() + 60_000),
         route: "fixture",
         modelVersion: "fixture-v1",
+        outAmount: threshold + 1,
+        otherAmountThreshold: threshold,
+        inAmount: input.inAmount,
+        inputMint: input.inputMint,
+        outputMint: input.outputMint,
+        account: input.account,
+        provider: "test",
       });
     },
   };
@@ -1411,8 +1444,17 @@ export async function runFillQuoteOnce(
   now: Date,
 ): Promise<{ filled: number; refused: number }> {
   if (!provider.fill) return { filled: 0, refused: 0 };
-  const entries = await pool.query<{ id: string; mint: string; min_out: number }>(
-    `select r.id, r.mint, a.min_out::float as min_out
+  const entries = await pool.query<{
+    id: string;
+    mint: string;
+    min_out: number;
+    max_spend: number;
+    wallet: string;
+    output_mint: string;
+    input_mint: string;
+  }>(
+    `select r.id, r.mint, a.min_out::float as min_out, a.max_spend::float as max_spend,
+            a.wallet, a.output_mint, split_part(a.assets, ',', 1) as input_mint
      from risk_reservation r
      join risk_authorization a on a.intent_id = r.id and a.signature is not null
      where r.purpose = 'entry'
@@ -1431,15 +1473,34 @@ export async function runFillQuoteOnce(
       mint: entry.mint,
       intentId: entry.id,
       minOut: entry.min_out,
+      inAmount: entry.max_spend,
+      account: entry.wallet,
+      inputMint: entry.input_mint,
+      outputMint: entry.output_mint,
       now,
     });
-    if (!quote) {
+    const threshold = quote?.otherAmountThreshold;
+    const outAmount = quote?.outAmount;
+    if (!quote || threshold === undefined || outAmount === undefined) {
       refused += 1;
       continue;
     }
     const result = await pool.query<{ state: string }>(
-      "select record_simulated_fill($1, $2, $3, $4, $5) as state",
-      [entry.id, quote.quantity, quote.observedAt, quote.route, quote.modelVersion],
+      "select record_simulated_fill($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) as state",
+      [
+        entry.id,
+        outAmount,
+        threshold,
+        entry.max_spend,
+        quote.observedAt,
+        quote.route,
+        quote.modelVersion,
+        quote.provider ?? quote.route,
+        quote.fee,
+        entry.wallet,
+        entry.input_mint,
+        entry.output_mint,
+      ],
     );
     if (result.rows[0]?.state === "recorded") filled += 1;
     else refused += 1;

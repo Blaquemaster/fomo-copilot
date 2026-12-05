@@ -55,6 +55,50 @@ function walletKey(): {
   };
 }
 
+async function bindQuote(db: pg.Pool, intent: string): Promise<void> {
+  const row = await db.query<{
+    signature: string;
+    wallet: string;
+    mint: string;
+    max_spend: number;
+    amount: number;
+  }>(
+    `select a.signature, a.wallet, r.mint, a.max_spend::float as max_spend, c.amount::float as amount
+     from risk_authorization a
+     join risk_reservation r on r.id = a.intent_id
+     join cash_entry c on c.intent_id = a.intent_id and c.kind = 'fill'
+     where a.intent_id = $1`,
+    [intent],
+  );
+  const got = row.rows[0];
+  if (!got?.signature) throw new Error("quote binding requires the signed entry");
+  await db.query(
+    `insert into simulated_quote
+       (id, intent_id, signature, account, input_mint, output_mint, in_amount, out_amount,
+        other_amount_threshold, quote_observed_at, modeled_fill_at, route, model, provider, fee_amount)
+     values ($1,$2,$3,$4,$5,$6,$7,$8,$9, now(), now(), 'fixture', 'fixture-v1', 'test', 0)`,
+    [
+      `quote:${intent}`,
+      intent,
+      got.signature,
+      got.wallet,
+      WSOL,
+      got.mint,
+      got.max_spend,
+      got.amount + 2,
+      got.amount,
+    ],
+  );
+  await db.query(
+    `update cash_entry
+        set note = note || ' provenance=quote',
+            quote_observed_at = recorded_at,
+            modeled_fill_at = recorded_at
+      where intent_id = $1 and kind = 'fill'`,
+    [intent],
+  );
+}
+
 function buyMessage(wallet: string, mint: string): Uint8Array {
   const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
   return buildDryRunSwap({
@@ -387,6 +431,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       kind: "simulated",
       now: new Date(),
     });
+    await bindQuote(box.db, opened.runId);
     expect(await settleSimulatedFills(box.exec, new Date())).toBe(1);
     expect(await spendable(box.db, opened.runId)).toBe(980);
     expect(await authorizerSpendable()).toBe(980);
@@ -427,6 +472,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
         kind: "simulated",
         now: at,
       });
+      await bindQuote(box.db, run.runId);
       expect(await settleSimulatedFills(box.exec, at)).toBe(1);
       expect(await spendable(box.db, run.runId)).toBe(980);
       return run.runId;
@@ -708,8 +754,10 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     );
     await box.db.query(
       `insert into cash_entry
-         (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
-       values ('hold-1', 'hold-1', 'fill-hold', 'fill', 10, 'quantity=simulated', 'simulated', now())`,
+         (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at,
+          quote_observed_at, modeled_fill_at)
+       values ('hold-1', 'hold-1', 'fill-hold', 'fill', 10, 'quantity=simulated provenance=quote',
+               'simulated', now(), now(), now())`,
     );
     // Exits follow the fixed 60-minute horizon from the persisted fill.
     const exitAt = (): Date => new Date(Date.now() + 61 * 60_000);
@@ -907,6 +955,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       kind: "simulated",
       now: started,
     });
+    await bindQuote(box.db, runB);
     expect(await settleSimulatedFills(box.exec, started)).toBe(1);
     expect(await spendable(box.db, runB)).toBe(995);
     expect(await createPostgresAuthorizationStore(box.auth).reservedTotal()).toBe(5);

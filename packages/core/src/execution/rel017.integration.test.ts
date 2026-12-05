@@ -11,6 +11,7 @@ import { fixtureExitQuoteProvider, runFillQuoteOnce } from "../workflow/serviceP
 const databaseUrl = process.env["PHASEC_TEST_DATABASE_URL"];
 const EXEC_ROLE = "fomo_exec_r17";
 const SCREEN_ROLE = "fomo_screen_r17";
+const WSOL = "So11111111111111111111111111111111111111112";
 
 function roleStatements(role: "fomo_exec" | "fomo_screen"): string[] {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
@@ -94,7 +95,7 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
          (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, min_out,
           output_mint, destination, alt_pins, programs, expires_at, created_at, signer_status,
           signature, consumed_at)
-       values ($1, $1, $2, 'acct', '[]', 5, 0.01, $3, $4, 'd', '[]', '[]',
+       values ($1, $1, $2, 'acct', $7, 5, 0.01, $3, $4, 'd', '[]', '[]',
                now() + interval '1 hour', now(), $5, $6, now())`,
       [
         input.id,
@@ -103,6 +104,7 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
         input.mint,
         input.signed ? "signed" : "pending",
         input.signed ? `sig-${input.id}` : null,
+        `${WSOL},${input.mint}`,
       ],
     );
   }
@@ -133,6 +135,12 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
     // An upgrade (a second migrator run) keeps it.
     await migrate(box.db);
     expect(await loose()).toEqual([]);
+    await expect(box.exec.query("create table public.forged_exec (id text)")).rejects.toThrow(
+      /permission denied/,
+    );
+    await expect(box.screen.query("create table public.forged_screen (id text)")).rejects.toThrow(
+      /permission denied/,
+    );
   });
 
   it("refuses executor-chosen quantities, holdings, cash rows, checkpoint outcomes and purposes", async () => {
@@ -169,11 +177,17 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
       "update execution_checkpoint set outcome = 'filled' where intent_id = 'ent-u'",
       "select record_fill_marker('ent-u', 'fill-u', 999, 'simulated', 'UncMint')",
       "select record_fill_marker('pos-h', 'chain-ev', 42, 'confirmed', 'OtherMint')",
-      "select record_simulated_fill('ent-u', 999, now(), 'r', 'm')",
+      "select record_simulated_fill('ent-u', 999, 999, 5, now(), 'r', 'm', 'p', 0, 'acct', 'in', 'out')",
       "update risk_reservation set purpose = 'simulated_holding' where id = 'ent-u'",
     ]) {
       await expect(box.exec.query(sql), sql).rejects.toThrow(denied);
     }
+    await expect(box.exec.query("select record_legacy_fee('ent-u', 5)")).rejects.toThrow(
+      /does not exist/,
+    );
+    expect(await box.exec.query("select record_legacy_fee('ent-u') as ok")).toMatchObject({
+      rows: [{ ok: true }],
+    });
     // What the executor still does: its zero-amount attempt marker, checkpoint ownership and
     // the admitted reservation on a position row.
     await box.exec.query(
@@ -200,6 +214,65 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
       "select count(*)::text as n from cash_entry where kind = 'fill'",
     );
     expect(fills.rows[0]?.n).toBe("1");
+    // A new checkpoint row, or an upsert, cannot assert a filled or submitted outcome.
+    await expect(
+      box.exec.query(
+        `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
+         values ('ent-u', 'submitted', 'w2', 'none', now())`,
+      ),
+    ).rejects.toThrow(/cannot assert an outcome/);
+    await expect(
+      box.exec.query(
+        `insert into execution_checkpoint (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
+         values ('ent-u', 'signed', 'w2', 'not-the-signature', 'none', now())
+         on conflict (intent_id, stage) do update set outcome = 'filled', worker_id = excluded.worker_id`,
+      ),
+    ).rejects.toThrow(/stored signature|cannot assert an outcome|permission denied/);
+    await box.db.query(
+      `insert into execution_claim (intent_id, worker_id, leased_until, signature)
+       values ('ent-u', 'holder', now() + interval '1 hour', null)`,
+    );
+    await expect(
+      box.exec.query(
+        "update execution_checkpoint set worker_id = 'thief' where intent_id = 'ent-u'",
+      ),
+    ).rejects.toThrow(/live lease/);
+    const before = await box.db.query<{ at: Date }>(
+      "select recorded_at as at from cash_entry where intent_id = 'pos-h' and kind = 'fill'",
+    );
+    await box.exec.query(
+      "update execution_checkpoint set recorded_at = now() - interval '3 hours' where intent_id = 'ent-u'",
+    );
+    const after = await box.db.query<{ at: Date }>(
+      "select recorded_at as at from cash_entry where intent_id = 'pos-h' and kind = 'fill'",
+    );
+    expect(after.rows[0]?.at.toISOString()).toBe(before.rows[0]?.at.toISOString());
+    // An executor-written fill with no quote stays an exposure: no holding, no proceeds.
+    await box.db.query(
+      "select record_fill_marker('legacy', 'fill-legacy', 10, 'simulated', 'LegMint')",
+    );
+    await box.db.query(
+      `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
+       values ('legacy', 'LegMint', 'entry', 5, now(), 'acct')`,
+    );
+    await box.db.query(
+      `insert into risk_authorization
+         (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, min_out,
+          output_mint, destination, alt_pins, programs, expires_at, created_at, signer_status, signature, consumed_at)
+       values ('legacy', 'legacy', 'h', 'acct', '[]', 5, 0, 1, 'LegMint', 'd', '[]', '[]',
+               now() + interval '1 hour', now(), 'signed', 'sig-legacy', now())`,
+    );
+    expect(await box.exec.query("select book_simulated_holding('legacy') as ok")).toMatchObject({
+      rows: [{ ok: false }],
+    });
+    const purpose = await box.db.query<{ purpose: string }>(
+      "select purpose from risk_reservation where id = 'legacy'",
+    );
+    expect(purpose.rows[0]?.purpose).toBe("entry");
+    const proceeds = await box.db.query<{ n: string }>(
+      "select count(*)::text as n from cash_entry where intent_id = 'legacy' and kind = 'proceeds'",
+    );
+    expect(proceeds.rows[0]?.n).toBe("0");
   });
 
   it("records a fill only from a fresh quote that meets the signed minimum of a signed, certain entry", async () => {
@@ -211,21 +284,51 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
       `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
        values ('ent-c', 'submitted', 'w1', null, now())`,
     );
-    const fill = async (intent: string, quantity: number, observed: string): Promise<string> =>
-      (
-        await box.screen.query<{ state: string }>(
-          `select record_simulated_fill($1, $2, ${observed}, 'fixture', 'fixture-v1') as state`,
-          [intent, quantity],
-        )
-      ).rows[0]?.state ?? "";
-    expect(await fill("ent-a", 50, "now()")).toBe("below_signed_minimum");
-    expect(await fill("ent-a", 120, "now() - interval '5 minutes'")).toBe("stale_quote");
-    expect(await fill("ent-a", 120, "now() + interval '5 minutes'")).toBe("stale_quote");
-    expect(await fill("ent-b", 120, "now()")).toBe("not_signed");
-    expect(await fill("ent-c", 120, "now()")).toBe("uncertain");
-    expect(await fill("missing", 120, "now()")).toBe("not_an_open_entry");
-    expect(await fill("ent-a", 120, "now()")).toBe("recorded");
-    expect(await fill("ent-a", 130, "now()")).toBe("duplicate");
+    const fill = async (
+      intent: string,
+      outAmount: number,
+      threshold: number,
+      observed: string,
+    ): Promise<string> => {
+      const mint =
+        (
+          await box.db.query<{ mint: string }>("select mint from risk_reservation where id = $1", [
+            intent,
+          ])
+        ).rows[0]?.mint ?? "missing";
+      return (
+        (
+          await box.screen.query<{ state: string }>(
+            `select record_simulated_fill($1, $2, $3, 5, ${observed}, 'jupiter', 'jupiter-quote-v1', 'test', 0, 'acct', $4, $5) as state`,
+            [intent, outAmount, threshold, WSOL, mint],
+          )
+        ).rows[0]?.state ?? ""
+      );
+    };
+    expect(await fill("ent-a", 80, 50, "now()")).toBe("below_signed_minimum");
+    expect(await fill("ent-a", 130, 120, "now() - interval '5 minutes'")).toBe("stale_quote");
+    expect(await fill("ent-a", 130, 120, "now() + interval '5 minutes'")).toBe("stale_quote");
+    expect(await fill("ent-b", 130, 120, "now()")).toBe("not_signed");
+    expect(await fill("ent-c", 130, 120, "now()")).toBe("uncertain");
+    expect(await fill("missing", 130, 120, "now()")).toBe("not_an_open_entry");
+    expect(await fill("ent-a", 100, 120, "now()")).toBe("quote_inconsistent");
+    expect(await fill("ent-a", 130, 120, "now()")).toBe("recorded");
+    expect(await fill("ent-a", 140, 130, "now()")).toBe("duplicate");
+    await entry(box.db, { id: "ent-late", mint: "MintLate", signed: true, minOut: 100 });
+    await box.db.query(
+      `insert into frozen_enrollment
+         (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
+       values ('ent-late', 'MintLate', 'wallet', 'post_graduation',
+               now() - interval '10 minutes', now() - interval '7 minutes',
+               now() - interval '6 minutes', 'v3', '2026-11-28.3', true)`,
+    );
+    expect(await fill("ent-late", 130, 120, "now()")).toBe("late_quote");
+    expect(
+      (await box.db.query("select 1 from cash_entry where intent_id = 'ent-late'")).rowCount,
+    ).toBe(0);
+    await box.db.query(
+      "update risk_authorization set signature = null where intent_id = 'ent-late'",
+    );
     const recorded = await box.db.query<{ amount: number; fresh: boolean; quantity: number }>(
       `select c.amount::float as amount, abs(extract(epoch from now() - c.recorded_at)) < 30 as fresh,
               p.quantity::float as quantity
@@ -233,9 +336,24 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
        where c.intent_id = 'ent-a' and c.kind = 'fill'`,
     );
     expect(recorded.rows).toEqual([{ amount: 120, fresh: true, quantity: 120 }]);
+    const quote = await box.db.query<{
+      out_amount: number;
+      floor: number;
+      modeled: Date;
+      persisted: Date;
+    }>(
+      `select q.out_amount::float as out_amount, q.other_amount_threshold::float as floor,
+              c.modeled_fill_at as modeled, c.recorded_at as persisted
+       from simulated_quote q
+       join cash_entry c on c.intent_id = q.intent_id and c.kind = 'fill'
+       where q.intent_id = 'ent-a'`,
+    );
+    expect(quote.rows[0]?.out_amount).toBe(130);
+    expect(quote.rows[0]?.floor).toBe(120);
+    expect(quote.rows[0]?.modeled).toBeInstanceOf(Date);
+    expect(quote.rows[0]?.persisted).toBeInstanceOf(Date);
     // The service path: only the signed, certain entry without a fill gets one.
-    await box.db.query("delete from cash_entry where intent_id = 'ent-a'");
-    await box.db.query("delete from owner_position where mint = 'MintA'");
+    await entry(box.db, { id: "ent-d", mint: "MintD", signed: true, minOut: 100 });
     expect(await runFillQuoteOnce(box.screen, fixtureExitQuoteProvider(), new Date())).toEqual({
       filled: 1,
       refused: 0,
@@ -244,9 +362,13 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
       filled: 0,
       refused: 0,
     });
-    const quantity = await box.db.query<{ quantity: number }>(
-      "select quantity::float as quantity from owner_position where mint = 'MintA'",
+    const quantity = await box.db.query<{ quantity: number; out_amount: number }>(
+      `select p.quantity::float as quantity, q.out_amount::float as out_amount
+       from owner_position p
+       join simulated_quote q on q.intent_id = 'ent-d'
+       where p.mint = 'MintD'`,
     );
     expect(quantity.rows[0]?.quantity).toBe(100);
+    expect(quantity.rows[0]?.out_amount).toBe(101);
   });
 });

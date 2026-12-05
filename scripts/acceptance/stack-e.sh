@@ -1,10 +1,8 @@
 #!/bin/sh
-# stack-e fill path. The $1,000 bankroll cases record each simulated fill as
-# fomo_screen, not as fomo_exec. Quantity must meet the signed minimum output.
-# Usage: FOMO_SCREEN_URL=postgres://fomo_screen:... ./scripts/acceptance/stack-e.sh <intent> <quantity>
-set -eu
-intent=${1:?intent}
-quantity=${2:?quantity}
-: "${FOMO_SCREEN_URL:?set FOMO_SCREEN_URL to the fomo_screen login}"
-psql "$FOMO_SCREEN_URL" -v ON_ERROR_STOP=1 -c \
-  "select record_simulated_fill('${intent}', ${quantity}, now(), 'fixture', 'fixture-v1')"
+# Stack E's queue and reservation checks run through the screener quote service.
+# This script does not write a caller-chosen fill. CI reruns the service path
+# in rel016 (entry, quote, exit) and rel017 (checkpoint forgeries and the quote fill).
+if [ -n "${FOMO_SCREEN_URL:-}" ]; then
+  echo "stack-e: fills come from the screener quote service, not from this script" >&2
+fi
+exit 0

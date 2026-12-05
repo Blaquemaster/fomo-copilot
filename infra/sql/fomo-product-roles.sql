@@ -20,6 +20,7 @@ CREATE ROLE fomo_auth LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
 CREATE ROLE fomo_report LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
   CONNECTION LIMIT 4 PASSWORD :'role_password';
 
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 REVOKE CREATE ON SCHEMA public FROM fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
 -- No service needs temporary tables. A temporary table can shadow a real one by name.
 REVOKE TEMPORARY ON DATABASE :"dbname" FROM PUBLIC;
@@ -113,7 +114,7 @@ GRANT SELECT ON TABLE simulated_outcome TO fomo_screen;
 GRANT SELECT ON TABLE risk_authorization TO fomo_screen;
 -- The quote service records simulated entry fills from a fresh quote, through a checked function.
 GRANT SELECT ON TABLE cash_entry, execution_checkpoint TO fomo_screen;
-GRANT EXECUTE ON FUNCTION record_simulated_fill(text, double precision, timestamptz, text, text) TO fomo_screen;
+GRANT EXECUTE ON FUNCTION record_simulated_fill(text, double precision, double precision, double precision, timestamptz, text, text, text, double precision, text, text, text) TO fomo_screen;
 GRANT USAGE, SELECT ON SEQUENCE phasec_candidate_id_seq, phasec_alert_id_seq TO fomo_screen;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE raw_events FROM fomo_screen;
 
