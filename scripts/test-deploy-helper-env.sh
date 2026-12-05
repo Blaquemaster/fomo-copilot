@@ -91,7 +91,9 @@ if [[ -n "$env_file" ]]; then
   cat "$env_file" >>/tmp/fomo-helper-capture/all.env
   if [[ "$1" == "compose" && -d /out && -f /tmp/fomo-helper-capture/save-compose ]]; then
     n=$(find /out -name 'compose-*.env' | wc -l)
-    cp "$env_file" "/out/compose-$(cat /tmp/fomo-helper-capture/save-compose)-$n.env"
+    dest="/out/compose-$(cat /tmp/fomo-helper-capture/save-compose)-$n.env"
+    cp "$env_file" "$dest"
+    chmod 644 "$dest"
   fi
 fi
 if [[ "$*" == *pg_dump* && -f /tmp/fomo-helper-capture/fail-dump ]]; then
