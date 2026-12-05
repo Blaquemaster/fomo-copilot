@@ -16,7 +16,7 @@
     "scripts/verify-published-image.sh": "0fd2174b1a7674da48733a025923a3fd75bbef221c2c2bbd833060364ace1ae9",
     "scripts/setup-deploy-user.sh": "17d76ecb0a132489677da7315615a8aa6c5d19867ea92bba35961555c71fc24c",
     "scripts/setup-export-user.sh": "f942cfb752a927d2645eb3da0596a07f4a45479685fcdb8c9bd0ccee31b33259",
-    "scripts/fomo-export-helper": "fb17c500de8219df3c50e30db8933025feabab082e869971da9512c7824218d7",
+    "scripts/fomo-export-helper": "61cfbb47d8fdf5ea36d262715d203dd32e8fe8c1b2454abaaab3ae8a76d9ee7d",
     "scripts/fomo-deploy-helper": "236c0d6effb408e37d8cdf4bd81bfc74109a66915b152d5a1ddca52d017124b1",
     "scripts/cutover-report.sh": "857f3483bec8bcb8bdd963d7d3379d011a306d285a73dbedc68429e4015e1f38",
     "scripts/copy-tested-oci.sh": "ab2ba48b4a3defcf59acc63cd0f7f69c1094017d2e105818017ceecbe300a456",

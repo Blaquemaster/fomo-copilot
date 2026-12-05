@@ -254,7 +254,7 @@ case "$command" in
       -e PGOPTIONS="-c lock_timeout=2s -c statement_timeout=15min -c idle_in_transaction_session_timeout=15min" \
       "${stall_env[@]}" \
       "$postgres_id" \
-      timeout -k "${grace}" -s TERM "$deadline" bash -s <<'FOMO_BUNDLE' || reject "export bundle failed"
+      timeout -k "${grace}" -s TERM "$deadline" bash -s <<'FOMO_BUNDLE' || bundle_code=$?
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 if [[ "${FOMO_EXPORT_STALL:-}" == "ignore-term" ]]; then
@@ -349,6 +349,12 @@ hold_fd=${HOLD[1]}
 [[ "$hold_fd" =~ ^[0-9]+$ ]] && eval "exec ${hold_fd}>&-"
 wait "${HOLD_PID}" || true
 FOMO_BUNDLE
+    if [[ "${bundle_code:-0}" -ne 0 ]]; then
+      if [[ "$bundle_code" -ge 128 ]]; then
+        exit "$bundle_code"
+      fi
+      reject "export bundle failed"
+    fi
     unset password
     ;;
   remove-role)
