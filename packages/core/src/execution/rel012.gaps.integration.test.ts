@@ -133,9 +133,14 @@ describe.skipIf(!databaseUrl)("REL-012 review gaps", () => {
         })
       ).state,
     ).toBe("signed");
-    await db.query(`delete from workflow_step where run_id = $1 and step = 'execution'`, [
-      signedRun,
-    ]);
+    expect(
+      (
+        await db.query(
+          "select 1 from execution_checkpoint where intent_id = $1 and stage = 'signed'",
+          [signedRun],
+        )
+      ).rowCount,
+    ).toBe(1);
     await recordFillInventory(db, {
       mint: exitMint,
       runId: "gap-exit-fill",
