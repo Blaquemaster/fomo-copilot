@@ -109,6 +109,7 @@ export const PERMISSION_MAP = [
       "autobuy_intent",
       "execution_checkpoint",
       "execution_park",
+      "risk_reservation.purpose",
     ],
   },
   {

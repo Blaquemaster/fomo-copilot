@@ -1,5 +1,8 @@
 import { createPublicKey, generateKeyPairSync } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { afterAll, describe, expect, it } from "vitest";
 import type pg from "pg";
@@ -10,6 +13,7 @@ import {
   recordFillInventory,
   renewHeldExitLease,
   runExecutorOnce,
+  settleSimulatedFills,
   type ExecutorClients,
 } from "../workflow/servicePass.js";
 import { createPostgresAuthorizationStore, startAuthorizer } from "./authorizer.js";
@@ -379,5 +383,61 @@ describe.skipIf(!databaseUrl)("REL-013 acceptance corrections (packet 36)", () =
       [exitRun],
     );
     expect(signed.rowCount).toBe(0);
+  });
+
+  it("lets the product executor role settle a simulated fill with the shipped grants", async () => {
+    const db = await fresh("fomo_rel013_roles");
+    const role = "fomo_exec_rel013";
+    await db.query(`drop owned by ${role}`).catch(() => undefined);
+    await admin.query(`drop role if exists ${role}`).catch(() => undefined);
+    await admin.query(`create role ${role} login password 'password1'`);
+    await db.query(`grant usage on schema public to ${role}`);
+    // Apply exactly the fomo_exec statements from the shipped role file, renamed.
+    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+    const file = readFileSync(path.join(root, "infra/sql/fomo-product-roles.sql"), "utf8");
+    const statements = file
+      .replace(/^--.*$/gm, "")
+      .split(";")
+      .map((statement) => statement.trim())
+      .filter((statement) => /\b(TO|FROM) fomo_exec$/.test(statement));
+    expect(statements.length).toBeGreaterThan(5);
+    for (const statement of statements) {
+      await db.query(statement.replace(/\bfomo_exec\b/g, role));
+    }
+    const url = new URL(databaseUrl ?? "");
+    url.pathname = "/fomo_rel013_roles";
+    url.username = role;
+    url.password = "password1";
+    const exec = createPool(url.toString());
+    pools.push(exec);
+    const id = "exec:candidate:role-settle";
+    await db.query(
+      "insert into risk_reservation (id, mint, purpose, amount, created_at) values ($1,$2,'entry',5,now())",
+      [id, MINTS[0]],
+    );
+    await db.query(
+      `insert into cash_entry (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+       values ($1,$1,'sim-fill-role','fill',11500,'quantity=simulated','simulated',now())`,
+      [id],
+    );
+    expect(await settleSimulatedFills(exec, new Date())).toBe(1);
+    const reservation = await db.query<{ purpose: string; amount: number }>(
+      "select purpose, amount::float as amount from risk_reservation where id = $1",
+      [id],
+    );
+    expect(reservation.rows[0]).toEqual({ purpose: "simulated_holding", amount: 5 });
+    // The column grant does not let the executor change an amount or create a reservation.
+    await expect(
+      exec.query("update risk_reservation set amount = 0 where id = $1", [id]),
+    ).rejects.toThrow(/permission denied/);
+    await expect(
+      exec.query(
+        "insert into risk_reservation (id, mint, purpose, amount, created_at) values ('x','y','entry',1,now())",
+      ),
+    ).rejects.toThrow(/permission denied/);
+    await exec.end();
+    pools.splice(pools.indexOf(exec), 1);
+    await db.query(`drop owned by ${role}`);
+    await admin.query(`drop role ${role}`);
   });
 });
