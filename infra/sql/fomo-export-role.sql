@@ -86,6 +86,8 @@ DECLARE
     'execution_receipt',
     'execution_checkpoint',
     'execution_park',
+    'frozen_enrollment',
+    'execution_claim',
     'workflow_step',
     'diagnostic_spend',
     'diagnostic_spend_event'

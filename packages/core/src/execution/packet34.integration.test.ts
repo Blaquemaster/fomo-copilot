@@ -78,7 +78,7 @@ describe.skipIf(!databaseUrl)("packet 34 durable rules", () => {
     expect(opened.state).toBe("signed");
     expect(calls).toContain(`authorize:${insideRun}`);
     const frozen = await db.query<{ t0: Date; due: Date; deadline: Date }>(
-      "select t0, entry_due, entry_deadline as deadline from frozen_enrollment where id = $1",
+      "select t0, entry_due as due, entry_deadline as deadline from frozen_enrollment where id = $1",
       [insideRun],
     );
     const clock = frozen.rows[0];
