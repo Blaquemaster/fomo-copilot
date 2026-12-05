@@ -27,6 +27,7 @@ import {
   primaryReport,
 } from "../evaluation/primary.js";
 import { entryClock, entryTiming } from "../execution/entryWindow.js";
+import { EXIT_RENEW_MS } from "../execution/exitLease.js";
 import {
   FROZEN_LIST_VERSION,
   decisionTimes,
@@ -37,7 +38,7 @@ import {
 import { sizedFromRoute } from "../records/readiness.js";
 import type { EarlyBuy } from "../ingest/wallets.js";
 
-const finishedMints = new Set<string>();
+/** A finished mint is durable and shared. Process memory does not survive a restart or another worker. */
 
 export interface ServiceReport {
   service: string;
@@ -219,7 +220,7 @@ export async function runExecutorOnce(
            where w.mint = c.mint and w.step = 'opportunity' and w.detail = 'signing_halt'
          )
        )
-       and not (c.mint = any($3::text[]))
+       and not exists (select 1 from finished_mint fm where fm.mint = c.mint)
        and not (
          $2 in ('entries_paused', 'exits_only')
          and exists (
@@ -227,15 +228,15 @@ export async function runExecutorOnce(
            join frozen_enrollment e on e.id = d.id
            where d.id = 'exec:candidate:' || c.id::text
              and d.execution_state = 'unfilled_paused'
-             and e.entry_deadline >= $4
+             and e.entry_deadline >= $3
          )
        )
      order by pass_at asc
      limit 1`,
-    [workerId, mode, [...finishedMints], input.now],
+    [workerId, mode, input.now],
   );
   const row = found.rows[0];
-  if (!row || finishedMints.has(row.mint)) {
+  if (!row) {
     return {
       service: "executor",
       state: "idle",
@@ -586,6 +587,51 @@ export async function runExecutorOnce(
        on conflict (intent_id, stage) do nothing`,
       [runId, workerId, input.now],
     );
+    const still = await entryMaySign(pool, runId, input.now);
+    if (still === "expired") {
+      await input.clients.cancel?.(runId).catch(() => undefined);
+      const signedAlready = await pool.query(
+        `select 1 from execution_checkpoint
+         where intent_id = $1 and stage in ('signed', 'submitted', 'ambiguous')`,
+        [runId],
+      );
+      if ((signedAlready.rowCount ?? 0) > 0) {
+        return {
+          service: "executor",
+          state: "reconcile",
+          mint: row.mint,
+          policyVersion: POLICY_VERSION,
+          submit: false,
+          latencyMs: null,
+        };
+      }
+      await pool.query(
+        `insert into completion_decision
+           (id, mint, event_ids, list_version, readiness, recorded_at, stage, enrollment_id, arm, execution_state, policy_version)
+         values ($1,$2,$3,$4,'ready',$5,$6,$1,'wallet','expired_unfilled',$7)
+         on conflict (id) do update set execution_state = 'expired_unfilled', enrollment_id = excluded.enrollment_id`,
+        [
+          runId,
+          row.mint,
+          `${row.signature}:0`,
+          FROZEN_LIST_VERSION,
+          input.now,
+          candidateStage,
+          POLICY_VERSION,
+        ],
+      );
+      return markRefused("expired_unfilled");
+    }
+    if (still !== "sign") {
+      return {
+        service: "executor",
+        state: still,
+        mint: row.mint,
+        policyVersion: POLICY_VERSION,
+        submit: false,
+        latencyMs: null,
+      };
+    }
     try {
       signed = await input.clients.sign({ intentId: runId, txMessageBase64 });
     } catch {
@@ -739,7 +785,10 @@ export async function runExecutorOnce(
   } finally {
     client.release();
   }
-  finishedMints.add(row.mint);
+  await pool.query(
+    `insert into finished_mint (mint, recorded_at) values ($1, $2) on conflict (mint) do nothing`,
+    [row.mint, input.now],
+  );
   return {
     service: "executor",
     state: signed.reason,
@@ -764,6 +813,56 @@ const OUTCOMES = new Set(["none", "ambiguous", "confirmed", "rejected", "partial
 /** The process reads its control before signing. A failed read stays halted. */
 export async function startupControlMode(pool: pg.Pool): Promise<RiskMode> {
   return readControlMode(pool);
+}
+
+/** Deadline and controls are read again after authorization, immediately before the entry is signed. */
+async function entryMaySign(
+  pool: pg.Pool,
+  runId: string,
+  now: Date,
+): Promise<"sign" | "expired" | RiskMode> {
+  const mode = await readControlMode(pool);
+  if (mode !== "open") return mode;
+  const row = await pool.query<{ entry_deadline: Date }>(
+    "select entry_deadline from frozen_enrollment where id = $1",
+    [runId],
+  );
+  const deadline = row.rows[0]?.entry_deadline;
+  if (!deadline || now.getTime() > deadline.getTime()) return "expired";
+  return "sign";
+}
+
+/**
+ * Extends an exit lease only when database time says at least 30s of it has elapsed.
+ * A lost generation or a recorded signature does not renew.
+ */
+export async function renewHeldExitLease(
+  pool: pg.Pool,
+  input: { intentId: string; workerId: string; generation: number },
+): Promise<boolean> {
+  const renewed = await pool.query(
+    `update execution_claim
+     set leased_until = now() + interval '120 seconds'
+     where intent_id = $1 and worker_id = $2 and generation = $3
+       and signature is null
+       and leased_until <= now() + interval '90 seconds'
+     returning intent_id`,
+    [input.intentId, input.workerId, input.generation],
+  );
+  return (renewed.rowCount ?? 0) > 0;
+}
+
+function watchExitLease(
+  pool: pg.Pool,
+  intentId: string,
+  workerId: string,
+  generation: number,
+): () => void {
+  const timer = setInterval(() => {
+    void renewHeldExitLease(pool, { intentId, workerId, generation }).catch(() => undefined);
+  }, EXIT_RENEW_MS);
+  timer.unref();
+  return () => clearInterval(timer);
 }
 
 async function readControlMode(pool: pg.Pool): Promise<RiskMode> {
@@ -1544,105 +1643,110 @@ async function signSwap(
     );
     return (renewed.rowCount ?? 0) > 0;
   };
-  const decisionAt = Date.now();
-  const authorized = await clients.authorize({
-    intentId: input.runId,
-    mint: input.mint,
-    purpose: "exit",
-    txMessageBase64,
-    wallet: clients.signerWallet,
-    reservationUsd: input.reservationUsd,
-  });
-  let signed: SignResult;
-  if (attemptExists(authorized)) {
-    if (!(await fenced())) return lostFence;
-    try {
-      signed = await clients.sign({ intentId: input.runId, txMessageBase64 });
-    } catch {
-      // Unknown outcome: the claim and its lease stay; the same request is retried, and a
-      // successor that reclaims after expiry replays the identical deterministic signature.
-      return {
-        service: "executor",
-        state: "signer_unknown",
-        mint: input.mint,
-        policyVersion: POLICY_VERSION,
+  const stopRenew = watchExitLease(pool, input.runId, workerId, input.generation);
+  try {
+    const decisionAt = Date.now();
+    const authorized = await clients.authorize({
+      intentId: input.runId,
+      mint: input.mint,
+      purpose: "exit",
+      txMessageBase64,
+      wallet: clients.signerWallet,
+      reservationUsd: input.reservationUsd,
+    });
+    let signed: SignResult;
+    if (attemptExists(authorized)) {
+      if (!(await fenced())) return lostFence;
+      try {
+        signed = await clients.sign({ intentId: input.runId, txMessageBase64 });
+      } catch {
+        // Unknown outcome: the claim and its lease stay; the same request is retried, and a
+        // successor that reclaims after expiry replays the identical deterministic signature.
+        return {
+          service: "executor",
+          state: "signer_unknown",
+          mint: input.mint,
+          policyVersion: POLICY_VERSION,
+          submit: false,
+          latencyMs: null,
+        };
+      }
+    } else {
+      signed = {
+        ok: false,
+        signature: null,
+        reason: authorized.ok ? "not_admitted" : authorized.reason,
         submit: false,
-        latencyMs: null,
       };
     }
-  } else {
-    signed = {
-      ok: false,
-      signature: null,
-      reason: authorized.ok ? "not_admitted" : authorized.reason,
-      submit: false,
-    };
-  }
-  if (signed.submit !== false) throw new Error("submission boundary refused");
-  const latencyMs = Math.max(0, Date.now() - decisionAt);
-  const client = await pool.connect();
-  try {
-    await client.query("begin");
-    const own = await client.query(
-      signed.ok
-        ? `update execution_claim set signature = $4
+    if (signed.submit !== false) throw new Error("submission boundary refused");
+    const latencyMs = Math.max(0, Date.now() - decisionAt);
+    const client = await pool.connect();
+    try {
+      await client.query("begin");
+      const own = await client.query(
+        signed.ok
+          ? `update execution_claim set signature = $4
            where intent_id = $1 and worker_id = $2 and generation = $3
              and (signature is null or signature = $4)`
-        : `update execution_claim set leased_until = now()
+          : `update execution_claim set leased_until = now()
            where intent_id = $1 and worker_id = $2 and generation = $3 and signature is null`,
-      signed.ok
-        ? [input.runId, workerId, input.generation, signed.signature]
-        : [input.runId, workerId, input.generation],
-    );
-    if ((own.rowCount ?? 0) === 0) {
-      // A successor holds the claim: this late worker neither finalizes nor parks.
-      await client.query("rollback");
-      return lostFence;
-    }
-    await client.query(
-      `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+        signed.ok
+          ? [input.runId, workerId, input.generation, signed.signature]
+          : [input.runId, workerId, input.generation],
+      );
+      if ((own.rowCount ?? 0) === 0) {
+        // A successor holds the claim: this late worker neither finalizes nor parks.
+        await client.query("rollback");
+        return lostFence;
+      }
+      await client.query(
+        `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
        values ($1,'execution',$2,$3,$4,$5)
        on conflict (run_id, step) do update set state = excluded.state, detail = excluded.detail, recorded_at = excluded.recorded_at`,
-      [
-        input.runId,
-        input.mint,
-        signed.ok ? "authorized" : "refused",
-        `${signed.reason}:decision_to_sign_ms=${latencyMs}`,
-        now,
-      ],
-    );
-    if (!signed.ok) {
-      // Refused again: the same block keeps its episode and gets a new retry time. Processing
-      // ownership was released above; nothing about the position's inventory changes.
-      await parkBlocked(client, input.mint, signed.reason, "block_cleared", now);
-      await client.query("delete from risk_reservation where id = $1", [input.runId]);
-    } else {
-      await client.query(
-        `insert into execution_checkpoint
+        [
+          input.runId,
+          input.mint,
+          signed.ok ? "authorized" : "refused",
+          `${signed.reason}:decision_to_sign_ms=${latencyMs}`,
+          now,
+        ],
+      );
+      if (!signed.ok) {
+        // Refused again: the same block keeps its episode and gets a new retry time. Processing
+        // ownership was released above; nothing about the position's inventory changes.
+        await parkBlocked(client, input.mint, signed.reason, "block_cleared", now);
+        await client.query("delete from risk_reservation where id = $1", [input.runId]);
+      } else {
+        await client.query(
+          `insert into execution_checkpoint
            (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
          values ($1,'signed',$4,$2,'none',$3)
          on conflict (intent_id, stage) do nothing`,
-        [input.runId, signed.signature, now, workerId],
-      );
-      // The authorizer re-checked the restriction and allowed the exit, so the block is gone.
-      await client.query(
-        `update execution_park set resolved_at = $2 where mint = $1 and resolved_at is null`,
-        [input.mint, now],
-      );
+          [input.runId, signed.signature, now, workerId],
+        );
+        // The authorizer re-checked the restriction and allowed the exit, so the block is gone.
+        await client.query(
+          `update execution_park set resolved_at = $2 where mint = $1 and resolved_at is null`,
+          [input.mint, now],
+        );
+      }
+      await client.query("commit");
+    } catch (error) {
+      await client.query("rollback");
+      throw error;
+    } finally {
+      client.release();
     }
-    await client.query("commit");
-  } catch (error) {
-    await client.query("rollback");
-    throw error;
+    return {
+      service: "executor",
+      state: signed.reason,
+      mint: input.mint,
+      policyVersion: POLICY_VERSION,
+      submit: false,
+      latencyMs,
+    };
   } finally {
-    client.release();
+    stopRenew();
   }
-  return {
-    service: "executor",
-    state: signed.reason,
-    mint: input.mint,
-    policyVersion: POLICY_VERSION,
-    submit: false,
-    latencyMs,
-  };
 }

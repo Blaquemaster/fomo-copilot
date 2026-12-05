@@ -1296,6 +1296,12 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         signature text
       )
     `);
+    await client.query(`
+      create table if not exists finished_mint (
+        mint text primary key,
+        recorded_at timestamptz not null
+      )
+    `);
     await client.query(
       "alter table risk_authorization add column if not exists invalidated_at timestamptz",
     );
@@ -1337,6 +1343,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'grant select, insert, update on table execution_park to fomo_exec';
           execute 'grant select, insert, update on table frozen_enrollment to fomo_exec';
           execute 'grant select, insert, update on table execution_claim to fomo_exec';
+          execute 'grant select, insert on table finished_mint to fomo_exec';
           execute 'grant delete on table risk_reservation to fomo_exec';
         end if;
         if exists (select 1 from pg_roles where rolname = 'fomo_export') then
@@ -1346,6 +1353,8 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'revoke insert, update, delete, truncate on table frozen_enrollment from fomo_export';
           execute 'grant select on table execution_claim to fomo_export';
           execute 'revoke insert, update, delete, truncate on table execution_claim from fomo_export';
+          execute 'grant select on table finished_mint to fomo_export';
+          execute 'revoke insert, update, delete, truncate on table finished_mint from fomo_export';
         end if;
         if exists (select 1 from pg_roles where rolname = 'fomo_report') then
           execute 'grant select on table frozen_enrollment to fomo_report';
