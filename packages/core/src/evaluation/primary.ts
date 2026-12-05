@@ -82,7 +82,11 @@ export function inFrozenComparison(row: {
     row.policyVersion === "2026-11-28.3";
   if (!member) return false;
   if (row.candidateStage !== null && row.candidateStage !== "post_graduation") return false;
-  return row.readiness === "ready" || row.readiness === "enrolled_unfilled";
+  // Intention to treat: an enrollment with no executor decision yet (for example one recorded
+  // during a signing halt) is still a member; its outcome stays unresolved.
+  return (
+    row.readiness === null || row.readiness === "ready" || row.readiness === "enrolled_unfilled"
+  );
 }
 
 /** An unexecuted entry with no fee is zero. A fee is a loss. Uncertain execution stays unresolved. */

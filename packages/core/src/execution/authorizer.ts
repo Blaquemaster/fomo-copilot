@@ -35,7 +35,8 @@ export interface RiskControl {
 
 export interface AuthorizationStore {
   control(): Promise<RiskControl | null>;
-  reservedTotal(): Promise<number>;
+  /** Total reserved cash, excluding the named intent's own reservation when given. */
+  reservedTotal(excludeIntentId?: string): Promise<number>;
   save(input: {
     reservation: {
       id: string;
@@ -51,6 +52,16 @@ export interface AuthorizationStore {
     at: number,
     currentBlockHeight?: number | null,
   ): Promise<DurableAuthorization | null>;
+  /**
+   * Returns an authorization that was already consumed for this exact message and never
+   * invalidated, so a signer whose response was lost re-signs the same message (Ed25519 is
+   * deterministic, so the signature is identical). It never consumes anything.
+   */
+  replay(intentId: string, txHash: string): Promise<DurableAuthorization | null>;
+  /** Atomic competitor of consume: invalidates only an unconsumed, unsigned authorization. */
+  cancel(intentId: string): Promise<boolean>;
+  /** Records the signature the signer produced for a consumed authorization. */
+  recordSignature(intentId: string, txHash: string, signature: string): Promise<boolean>;
   refuse(intentId: string): Promise<boolean>;
   noteSigner(input: {
     intentId: string;
@@ -162,7 +173,7 @@ export async function authorizeIntent(
     input.slot ?? 0,
   );
   if (!reviewed.ok) return reviewed;
-  const issued = issueAuthorization(control, await store.reservedTotal(), {
+  const issued = issueAuthorization(control, await store.reservedTotal(input.intentId), {
     ...input,
     terms: reviewed.terms,
   });
@@ -186,8 +197,15 @@ export async function authorizeIntent(
 
 export async function consumeAuthorization(
   store: AuthorizationStore,
-  input: { intentId: string; txHash: string; at: number },
-): Promise<{ ok: true; authorization: DurableAuthorization } | { ok: false; reason: string }> {
+  input: { intentId: string; txHash: string; at: number; replay?: boolean },
+): Promise<
+  { ok: true; authorization: DurableAuthorization; replayed?: true } | { ok: false; reason: string }
+> {
+  if (input.replay) {
+    const replayed = await store.replay(input.intentId, input.txHash);
+    if (!replayed) return { ok: false, reason: "not_signed" };
+    return { ok: true, authorization: replayed, replayed: true };
+  }
   const row = await store.consume(input.intentId, input.txHash, input.at);
   if (!row) return { ok: false, reason: "authorization_not_usable" };
   return { ok: true, authorization: row };
@@ -206,6 +224,7 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
   private controlRow: RiskControl | null;
   private reserved = 0;
   private rows = new Map<string, MemoryGrant>();
+  private held = new Map<string, number>();
 
   constructor(control: RiskControl | null) {
     this.controlRow = control;
@@ -219,8 +238,15 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
     return Promise.resolve(this.controlRow);
   }
 
-  reservedTotal(): Promise<number> {
-    return Promise.resolve(this.reserved);
+  reservedTotal(excludeIntentId?: string): Promise<number> {
+    const own = excludeIntentId === undefined ? 0 : (this.held.get(excludeIntentId) ?? 0);
+    return Promise.resolve(this.reserved - own);
+  }
+
+  /** Test hook mirroring a reservation released by the executor (e.g. a terminal refusal). */
+  releaseReservation(intentId: string): void {
+    this.reserved -= this.held.get(intentId) ?? 0;
+    this.held.delete(intentId);
   }
 
   save(input: {
@@ -229,13 +255,24 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
   }): Promise<"created" | "exists"> {
     const existing = this.rows.get(input.authorization.intentId);
     if (existing) {
-      const recoverable =
+      const now = input.authorization.expiresAt - AUTHORIZATION_TTL_MS;
+      const refused =
         existing.invalidated &&
         existing.signer === "refused" &&
         existing.signature === null &&
         !existing.consumed;
+      // An unconsumed grant that expired by time (no block height recorded) never signed.
+      const lapsed =
+        !existing.invalidated &&
+        !existing.consumed &&
+        existing.signature === null &&
+        existing.lastValidBlockHeight === null &&
+        existing.expiresAt <= now;
+      const recoverable = refused || lapsed;
       if (!recoverable) return Promise.resolve("exists");
-      this.reserved += input.reservation.amount - existing.reservationAmount;
+      this.reserved +=
+        input.reservation.amount - (this.held.get(input.authorization.intentId) ?? 0);
+      this.held.set(input.authorization.intentId, input.reservation.amount);
       this.rows.set(input.authorization.intentId, {
         ...input.authorization,
         consumed: false,
@@ -257,7 +294,34 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
       reservationAmount: input.reservation.amount,
     });
     this.reserved += input.reservation.amount;
+    this.held.set(input.authorization.intentId, input.reservation.amount);
     return Promise.resolve("created");
+  }
+
+  replay(intentId: string, txHash: string): Promise<DurableAuthorization | null> {
+    const row = this.rows.get(intentId);
+    if (!row || !row.consumed || row.invalidated || row.txHash !== txHash)
+      return Promise.resolve(null);
+    return Promise.resolve({ ...row });
+  }
+
+  cancel(intentId: string): Promise<boolean> {
+    const row = this.rows.get(intentId);
+    if (!row || row.consumed || row.invalidated || row.signature !== null)
+      return Promise.resolve(false);
+    row.invalidated = true;
+    row.signer = "none";
+    return Promise.resolve(true);
+  }
+
+  recordSignature(intentId: string, txHash: string, signature: string): Promise<boolean> {
+    const row = this.rows.get(intentId);
+    if (!row || !row.consumed || row.invalidated || row.txHash !== txHash)
+      return Promise.resolve(false);
+    if (row.signature !== null && row.signature !== signature) return Promise.resolve(false);
+    row.signature = signature;
+    row.signer = "signed";
+    return Promise.resolve(true);
   }
 
   consume(
@@ -305,6 +369,40 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
   }
 }
 
+interface AuthorizationRow {
+  intent_id: string;
+  reservation_id: string;
+  tx_hash: string;
+  wallet: string;
+  assets: string;
+  max_spend: number;
+  max_fees: number;
+  min_out: number;
+  output_mint: string;
+  destination: string;
+  alt_pins: string;
+  programs: string;
+  expires_at: Date;
+}
+
+function fromAuthorizationRow(row: AuthorizationRow): DurableAuthorization {
+  return {
+    intentId: row.intent_id,
+    reservationId: row.reservation_id,
+    txHash: row.tx_hash,
+    wallet: row.wallet,
+    assets: row.assets.length === 0 ? [] : row.assets.split(","),
+    maxSpend: Number(row.max_spend),
+    maxFees: Number(row.max_fees),
+    minOut: Number(row.min_out),
+    outputMint: row.output_mint,
+    destination: row.destination,
+    altPins: row.alt_pins.length === 0 ? [] : row.alt_pins.split(","),
+    programs: row.programs.length === 0 ? [] : row.programs.split(","),
+    expiresAt: row.expires_at.getTime(),
+  };
+}
+
 export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationStore {
   return {
     async control() {
@@ -328,9 +426,10 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
         return { mode: "signing_halt", bankroll: 0, exitReserve: 0, maxFee: 0 };
       }
     },
-    async reservedTotal() {
+    async reservedTotal(excludeIntentId) {
       const result = await pool.query<{ total: string }>(
-        "select coalesce(sum(amount), 0)::text as total from risk_reservation",
+        "select coalesce(sum(amount), 0)::text as total from risk_reservation where $1::text is null or id <> $1",
+        [excludeIntentId ?? null],
       );
       return Number(result.rows[0]?.total ?? "0");
     },
@@ -358,25 +457,40 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
           signature: string | null;
           signer_status: string | null;
           consumed_at: Date | null;
+          lapsed: boolean;
         }>(
-          `select invalidated_at, signature, signer_status, consumed_at
+          `select invalidated_at, signature, signer_status, consumed_at,
+             (last_valid_block_height is null and expires_at <= now()) as lapsed
            from risk_authorization where intent_id = $1 for update`,
           [input.authorization.intentId],
         );
         const prior = existing.rows[0];
         if (prior) {
+          // A durable signer refusal, or an unconsumed grant that lapsed unsigned, may be
+          // replaced under the same intent; the row lock serializes this against consume.
           const recoverable =
-            prior.invalidated_at !== null &&
             prior.signature === null &&
-            prior.signer_status === "refused" &&
-            prior.consumed_at === null;
+            prior.consumed_at === null &&
+            ((prior.invalidated_at !== null && prior.signer_status === "refused") ||
+              (prior.invalidated_at === null && prior.lapsed));
           if (!recoverable) {
             await client.query("rollback");
             return "exists";
           }
+          // A refused attempt may already have released its reservation; a recovered
+          // attempt re-reserves under the same intent, so it can never run unreserved.
+          // fomo_auth holds INSERT (not UPDATE) on risk_reservation, and an intent's
+          // reservation amount is fixed by its purpose, so an existing row is kept as is.
           await client.query(
-            `update risk_reservation set amount = $2, purpose = $3 where id = $1`,
-            [input.reservation.id, input.reservation.amount, input.reservation.purpose],
+            `insert into risk_reservation (id, mint, purpose, amount, created_at)
+             values ($1,$2,$3,$4,now())
+             on conflict (id) do nothing`,
+            [
+              input.reservation.id,
+              input.reservation.mint,
+              input.reservation.purpose,
+              input.reservation.amount,
+            ],
           );
           await client.query(
             `update risk_authorization set
@@ -456,22 +570,39 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
         [intentId, txHash, at, currentBlockHeight],
       );
       const row = result.rows[0];
-      if (!row) return null;
-      return {
-        intentId: row.intent_id,
-        reservationId: row.reservation_id,
-        txHash: row.tx_hash,
-        wallet: row.wallet,
-        assets: row.assets.length === 0 ? [] : row.assets.split(","),
-        maxSpend: Number(row.max_spend),
-        maxFees: Number(row.max_fees),
-        minOut: Number(row.min_out),
-        outputMint: row.output_mint,
-        destination: row.destination,
-        altPins: row.alt_pins.length === 0 ? [] : row.alt_pins.split(","),
-        programs: row.programs.length === 0 ? [] : row.programs.split(","),
-        expiresAt: row.expires_at.getTime(),
-      };
+      return row ? fromAuthorizationRow(row) : null;
+    },
+    async replay(intentId, txHash) {
+      const result = await pool.query<AuthorizationRow>(
+        `select intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees,
+           min_out, output_mint, destination, alt_pins, programs, expires_at
+         from risk_authorization
+         where intent_id = $1 and tx_hash = $2 and consumed_at is not null and invalidated_at is null`,
+        [intentId, txHash],
+      );
+      const row = result.rows[0];
+      return row ? fromAuthorizationRow(row) : null;
+    },
+    async cancel(intentId) {
+      const result = await pool.query(
+        `update risk_authorization
+         set invalidated_at = now(), signer_status = 'cancelled'
+         where intent_id = $1 and consumed_at is null and invalidated_at is null and signature is null
+         returning intent_id`,
+        [intentId],
+      );
+      return (result.rowCount ?? 0) > 0;
+    },
+    async recordSignature(intentId, txHash, signature) {
+      const result = await pool.query(
+        `update risk_authorization
+         set signature = $3, signer_status = 'signed'
+         where intent_id = $1 and tx_hash = $2 and consumed_at is not null
+           and invalidated_at is null and (signature is null or signature = $3)
+         returning intent_id`,
+        [intentId, txHash, signature],
+      );
+      return (result.rowCount ?? 0) > 0;
     },
     async refuse(intentId) {
       const result = await pool.query(
@@ -545,7 +676,8 @@ async function handleAuthorizer(
     return;
   }
   const url = new URL(request.url ?? "/", "http://127.0.0.1");
-  if (request.method !== "POST" || (url.pathname !== "/authorize" && url.pathname !== "/consume")) {
+  const routes = ["/authorize", "/consume", "/refuse", "/cancel", "/signature"];
+  if (request.method !== "POST" || !routes.includes(url.pathname)) {
     json(response, 404, { ok: false, reason: "not_found" });
     return;
   }
@@ -562,6 +694,8 @@ async function handleAuthorizer(
     wallet?: string;
     txHash?: string;
     reservationUsd?: number;
+    replay?: boolean;
+    signature?: string;
   };
   try {
     parsed = JSON.parse(body) as typeof parsed;
@@ -581,8 +715,31 @@ async function handleAuthorizer(
         intentId: parsed.intentId,
         txHash: parsed.txHash,
         at: now(),
+        replay: parsed.replay === true,
       }),
     );
+    return;
+  }
+  if (url.pathname === "/refuse" || url.pathname === "/cancel") {
+    if (!parsed.intentId) {
+      json(response, 400, { ok: false, reason: "body" });
+      return;
+    }
+    const won =
+      url.pathname === "/refuse"
+        ? await store.refuse(parsed.intentId)
+        : await store.cancel(parsed.intentId);
+    json(response, 200, { ok: won });
+    return;
+  }
+  if (url.pathname === "/signature") {
+    if (!parsed.intentId || !parsed.txHash || !parsed.signature) {
+      json(response, 400, { ok: false, reason: "body" });
+      return;
+    }
+    json(response, 200, {
+      ok: await store.recordSignature(parsed.intentId, parsed.txHash, parsed.signature),
+    });
     return;
   }
   if (

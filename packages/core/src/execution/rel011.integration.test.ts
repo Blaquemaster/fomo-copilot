@@ -116,8 +116,9 @@ describe.skipIf(!databaseUrl)("REL-011 corrections", () => {
       { reason: "reserved_for_exit", retry_when: "block_cleared", resolved: false },
     ]);
 
-    // A second worker does not take the exit worker A holds and is not blocked by it:
-    // it executes a ready entry in the same pass.
+    // A parked exit released processing ownership but kept its reservation, so once the
+    // block is gone and the retry is due, whichever worker passes first signs it exactly once,
+    // and the other worker keeps making progress on a ready entry.
     const entry = await db.query<{ id: string }>(
       `insert into phasec_candidate
         (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
@@ -130,20 +131,18 @@ describe.skipIf(!databaseUrl)("REL-011 corrections", () => {
     const b = await asWorker("worker-b", () =>
       runExecutorOnce(db, { now: at(122_000), clients: executor }),
     );
-    expect(b.mint).toBe(entryMint);
-    expect(calls.sign).toEqual([{ intentId: entryRun, worker: "worker-b" }]);
-    expect(calls.authorize.filter((id) => id === exitRun)).toHaveLength(2);
+    expect(b.mint).toBe(exitMint);
+    expect(calls.sign).toEqual([{ intentId: exitRun, worker: "worker-b" }]);
+    expect(await episodes()).toEqual([
+      { reason: "reserved_for_exit", retry_when: "block_cleared", resolved: true },
+    ]);
 
-    // The block is gone: worker A's next due retry signs the exit once and closes the episode.
     const a = await asWorker("worker-a", () =>
       runExecutorOnce(db, { now: at(122_500), clients: executor }),
     );
-    expect(a.mint).toBe(exitMint);
+    expect(a.mint).toBe(entryMint);
     expect(calls.sign.filter((call) => call.intentId === exitRun)).toEqual([
-      { intentId: exitRun, worker: "worker-a" },
-    ]);
-    expect(await episodes()).toEqual([
-      { reason: "reserved_for_exit", retry_when: "block_cleared", resolved: true },
+      { intentId: exitRun, worker: "worker-b" },
     ]);
     const signed = await db.query<{ intent_id: string; worker_id: string }>(
       `select intent_id, worker_id from execution_checkpoint
@@ -151,8 +150,8 @@ describe.skipIf(!databaseUrl)("REL-011 corrections", () => {
     );
     expect(signed.rows).toEqual(
       [
-        { intent_id: exitRun, worker_id: "worker-a" },
-        { intent_id: entryRun, worker_id: "worker-b" },
+        { intent_id: exitRun, worker_id: "worker-b" },
+        { intent_id: entryRun, worker_id: "worker-a" },
       ].sort((x, y) => x.intent_id.localeCompare(y.intent_id)),
     );
     for (const worker of ["worker-a", "worker-b", "worker-a", "worker-b"]) {

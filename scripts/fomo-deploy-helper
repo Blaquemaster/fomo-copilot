@@ -3,6 +3,15 @@
 # It does not accept compose files, mounts, env files, or arbitrary commands.
 set -euo pipefail
 
+# `return` only succeeds in a sourced file. Executed (as root through sudo), the rehearsal
+# overrides are never honored and the helper always runs its checked main body.
+if (return 0 2>/dev/null); then
+  helper_sourced=yes
+else
+  helper_sourced=no
+  unset FOMO_ETC FOMO_BACKUP_DIR FOMO_BACKUP_OWNER FOMO_DEPLOY_HELPER_SOURCE_ONLY
+fi
+
 unset DOCKER_HOST DOCKER_CONTEXT COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES
 export DOCKER_CONTEXT=default
 export COMPOSE_PROJECT_NAME=fomo-copilot
@@ -33,7 +42,7 @@ backup_identity_ok() {
     echo "age does not run" >&2
     return 1
   fi
-  if [[ ! -f "$recipient_file" ]]; then
+  if [[ -L "$recipient_file" || ! -f "$recipient_file" ]]; then
     echo "backup recipient is missing" >&2
     return 1
   fi
@@ -47,6 +56,13 @@ backup_identity_ok() {
     echo "backup recipient is not an age public key" >&2
     return 1
   fi
+  local recipient_owner recipient_mode
+  recipient_owner=$(stat -c '%U' "$recipient_file")
+  recipient_mode=$(stat -c '%a' "$recipient_file")
+  if [[ "$recipient_owner" != "${FOMO_BACKUP_OWNER:-root}" ]] || (( 8#$recipient_mode & 0022 )); then
+    echo "backup recipient is not root-owned and protected" >&2
+    return 1
+  fi
   if [[ -e "$etc/backup-identity" ]]; then
     echo "private decryption key must stay off the droplet" >&2
     return 1
@@ -57,7 +73,7 @@ backup_identity_ok() {
 backup_dir_ok() {
   local dir="${FOMO_BACKUP_DIR:-/var/lib/fomo/backups}"
   local owner_expected="${FOMO_BACKUP_OWNER:-root}"
-  if [[ ! -d "$dir" ]]; then
+  if [[ -L "$dir" || ! -d "$dir" ]]; then
     echo "backup directory is missing" >&2
     return 1
   fi
@@ -154,7 +170,7 @@ write_allowlist_env() {
   done <"$env_file"
 }
 
-if [[ "${FOMO_DEPLOY_HELPER_SOURCE_ONLY:-}" != "1" && "${BASH_SOURCE[0]}" == "$0" ]]; then
+if [[ "$helper_sourced" == no ]]; then
 if [[ "$(id -u)" -ne 0 ]]; then
   reject "the helper runs as root through sudo"
 fi

@@ -86,13 +86,43 @@ describe("isolated signer", () => {
       headers: { authorization: "Bearer sign-token", "content-type": "application/json" },
       body,
     });
-    const second = (await again.json()) as { ok: boolean; reason: string; submit: boolean };
+    const second = (await again.json()) as {
+      ok: boolean;
+      reason: string;
+      submit: boolean;
+      signature: string | null;
+    };
+    // A repeated request for the consumed message (a lost response) replays the identical
+    // deterministic signature; it never creates a competing one.
     expect(second).toEqual({
-      ok: false,
-      signature: null,
-      reason: "authorization_not_usable",
+      ok: true,
+      signature: first.signature,
+      reason: "submission_boundary_held",
       submit: false,
     });
+    const other = await fetch(`${signer.url}/sign`, {
+      method: "POST",
+      headers: { authorization: "Bearer sign-token", "content-type": "application/json" },
+      body: JSON.stringify({
+        intentId: "intent-1",
+        txMessageBase64: Buffer.from(
+          buildDryRunSwap({
+            wallet: raw,
+            inputMint: decodeBase58("So11111111111111111111111111111111111111112"),
+            outputMint: decodeBase58("9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK"),
+            inputTokenProgram: tokenProgram,
+            outputTokenProgram: tokenProgram,
+            inAmount: 2_000_000,
+            quotedOut: 2_000_000,
+            slippageBps: 50,
+            side: "buy",
+          }),
+        ).toString("base64"),
+      }),
+    });
+    expect(((await other.json()) as { ok: boolean; reason: string }).reason).toBe(
+      "authorization_not_usable",
+    );
     await signer.close();
     await authorizer.close();
   });

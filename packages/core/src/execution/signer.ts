@@ -19,7 +19,14 @@ export async function signAuthorizedMessage(input: {
   consume: (
     intentId: string,
     txHash: string,
+    replay?: boolean,
   ) => Promise<{ ok: true; authorization: DurableAuthorization } | { ok: false; reason: string }>;
+  /** Durably invalidates the authorization after a definitive refusal with no signature. */
+  refuse?: (intentId: string) => Promise<unknown>;
+  /** Records the produced signature against the consumed authorization. */
+  recordSignature?: (intentId: string, txHash: string, signature: string) => Promise<unknown>;
+  /** Only re-sign an authorization that was already consumed; never consume a new one. */
+  replayOnly?: boolean;
   privateKey: KeyObject;
   signerWallet: string;
   resolver: LookupTableResolver;
@@ -31,11 +38,25 @@ export async function signAuthorizedMessage(input: {
   } catch {
     return refused("body");
   }
+  const definitive = async (reason: string): Promise<SignResult> => {
+    // Nothing was signed, so the authorization is invalidated and the executor may start a
+    // new attempt under the same intent after repeating its risk checks.
+    if (!input.replayOnly) await input.refuse?.(input.intentId).catch(() => undefined);
+    return refused(reason);
+  };
   const reviewed = await reviewSwapMessage(txMessage, input.resolver, input.slot ?? 0);
-  if (!reviewed.ok) return refused(reviewed.reason);
-  if (reviewed.terms.wallet !== input.signerWallet) return refused("wallet_mismatch");
-  const consumed = await input.consume(input.intentId, reviewed.terms.txHash);
-  if (!consumed.ok) return refused(consumed.reason);
+  if (!reviewed.ok) return definitive(reviewed.reason);
+  if (reviewed.terms.wallet !== input.signerWallet) return definitive("wallet_mismatch");
+  let consumed = input.replayOnly
+    ? await input.consume(input.intentId, reviewed.terms.txHash, true)
+    : await input.consume(input.intentId, reviewed.terms.txHash);
+  if (!consumed.ok && !input.replayOnly && consumed.reason === "authorization_not_usable") {
+    // A previous response may have been lost after this exact message was consumed:
+    // re-signing it yields the identical deterministic signature, never a competing one.
+    const replayed = await input.consume(input.intentId, reviewed.terms.txHash, true);
+    if (replayed.ok) consumed = replayed;
+  }
+  if (!consumed.ok) return refused(input.replayOnly ? "not_signed" : consumed.reason);
   const authorization = consumed.authorization;
   if (
     authorization.txHash !== reviewed.terms.txHash ||
@@ -51,6 +72,9 @@ export async function signAuthorizedMessage(input: {
   }
   maySubmitToNetwork();
   const signature = sign(null, txMessage, input.privateKey).toString("base64url");
+  await input
+    .recordSignature?.(input.intentId, reviewed.terms.txHash, signature)
+    .catch(() => undefined);
   return { ok: true, signature, reason: "submission_boundary_held", submit: false };
 }
 
@@ -116,7 +140,7 @@ async function handleSign(
     json(response, 400, refused("body"));
     return;
   }
-  let parsed: { intentId?: string; txMessageBase64?: string };
+  let parsed: { intentId?: string; txMessageBase64?: string; replayOnly?: boolean };
   try {
     parsed = JSON.parse(body) as typeof parsed;
   } catch {
@@ -134,19 +158,27 @@ async function handleSign(
     signerWallet: input.signerWallet,
     resolver: input.resolver,
     slot: input.slot,
-    consume: async (intentId, txHash) => {
-      const authorizer = await fetch(`${input.authorizerUrl}/consume`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${input.authorizerToken}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ intentId, txHash }),
-      });
-      return (await authorizer.json()) as
-        { ok: true; authorization: DurableAuthorization } | { ok: false; reason: string };
-    },
+    replayOnly: parsed.replayOnly === true,
+    consume: async (intentId, txHash, replay) =>
+      (await post(
+        "/consume",
+        replay ? { intentId, txHash, replay: true } : { intentId, txHash },
+      )) as { ok: true; authorization: DurableAuthorization } | { ok: false; reason: string },
+    refuse: (intentId) => post("/refuse", { intentId }),
+    recordSignature: (intentId, txHash, signature) =>
+      post("/signature", { intentId, txHash, signature }),
   });
+  async function post(path: string, payload: unknown): Promise<unknown> {
+    const authorizer = await fetch(`${input.authorizerUrl}${path}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${input.authorizerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+    return authorizer.json();
+  }
   json(response, 200, result);
 }
 

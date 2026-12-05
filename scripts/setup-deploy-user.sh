@@ -8,9 +8,13 @@
 #   /usr/local/lib/fomo/fomo-deploy-helper installed root:root mode 755
 #   rollback sources, preflight, and cutover report copied to root-owned paths
 #   /etc/fomo/docker-compose.yml and deploy-authorization.json installed root:root mode 644
-#   sudoers allows only that helper
-#   /home/fomo-deploy/backups created
+#   sudoers allows only that helper, with env_reset
 #   /var/lib/fomo/backups created root:root mode 0700
+#   /etc/fomo/backup-recipient installed root:root mode 644 from the supplied age public key,
+#     after age is verified by encrypting a probe to that recipient
+# Refused before any change: a missing or non-running age, a recipient that is not exactly one
+# age public key, any AGE-SECRET-KEY material, or a private identity at /etc/fomo/backup-identity.
+# The private decryption key never comes to this machine. No deploy-user backup directory exists.
 # Unchanged: root's account, root's authorized_keys, other users, the docker socket mode.
 # The export helper is installed by scripts/setup-export-user.sh, not by this script.
 set -euo pipefail
@@ -21,12 +25,36 @@ if [[ "$(id -u)" -ne 0 ]]; then
 fi
 
 key_src=${1:-}
-if [[ -z "$key_src" || ! -f "$key_src" ]]; then
-  echo "usage: sudo bash scripts/setup-deploy-user.sh /path/to/existing-key.pub" >&2
+recipient_src=${2:-}
+if [[ -z "$key_src" || ! -f "$key_src" || -z "$recipient_src" || ! -f "$recipient_src" ]]; then
+  echo "usage: sudo bash scripts/setup-deploy-user.sh /path/to/existing-key.pub /path/to/backup-recipient.pub" >&2
   exit 1
 fi
 if ! grep -Eq '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-|sk-ssh-) ' "$key_src"; then
   echo "authorized_keys source is not a public key" >&2
+  exit 1
+fi
+# Backup prerequisites are verified before anything on the machine changes.
+if grep -q 'AGE-SECRET-KEY' "$recipient_src"; then
+  echo "backup recipient must be a public key; the private key stays off the droplet" >&2
+  exit 1
+fi
+if [[ "$(grep -cv '^[[:space:]]*$' "$recipient_src")" -ne 1 ]] ||
+  ! grep -Eqx '[[:space:]]*age1[02-9ac-hj-np-z]{58}[[:space:]]*' "$recipient_src"; then
+  echo "backup recipient is not exactly one age public key" >&2
+  exit 1
+fi
+if [[ -e /etc/fomo/backup-identity ]]; then
+  echo "private decryption key must stay off the droplet: remove /etc/fomo/backup-identity" >&2
+  exit 1
+fi
+if ! command -v age >/dev/null 2>&1 || ! age --version >/dev/null 2>&1; then
+  echo "age is not installed or does not run; install age before the bootstrap" >&2
+  exit 1
+fi
+recipient=$(tr -d '[:space:]' <"$recipient_src")
+if ! printf 'fomo-backup-recipient-probe' | age --recipient "$recipient" >/dev/null 2>&1; then
+  echo "age cannot encrypt to the backup recipient" >&2
   exit 1
 fi
 
@@ -50,8 +78,10 @@ passwd -l fomo-deploy >/dev/null
 
 install -d -m 700 -o fomo-deploy -g fomo-deploy /home/fomo-deploy/.ssh
 install -m 600 -o fomo-deploy -g fomo-deploy "$key_src" /home/fomo-deploy/.ssh/authorized_keys
-install -d -m 750 -o fomo-deploy -g fomo-deploy /home/fomo-deploy/backups
+install -d -m 755 -o root -g root /var/lib/fomo
 install -d -m 700 -o root -g root /var/lib/fomo/backups
+chown root:root /var/lib/fomo/backups
+chmod 700 /var/lib/fomo/backups
 
 install -d -m 755 /etc/ssh/sshd_config.d
 cat >/etc/ssh/sshd_config.d/fomo-deploy.conf <<'EOF'
@@ -102,10 +132,14 @@ if [[ ! -f /etc/fomo/deploy-authorization.json ]]; then
 }
 EOF
 fi
+printf '%s\n' "$recipient" >/etc/fomo/backup-recipient.new
+install -m 644 -o root -g root /etc/fomo/backup-recipient.new /etc/fomo/backup-recipient
+rm -f /etc/fomo/backup-recipient.new
 chown root:root /etc/fomo/deploy-authorization.json /etc/fomo/docker-compose.yml /etc/fomo/rollback-manifest.json
 chmod 644 /etc/fomo/deploy-authorization.json /etc/fomo/docker-compose.yml /etc/fomo/rollback-manifest.json
 
 cat >/etc/sudoers.d/fomo-deploy <<'EOF'
+Defaults!/usr/local/lib/fomo/fomo-deploy-helper env_reset
 fomo-deploy ALL=(root) NOPASSWD: /usr/local/lib/fomo/fomo-deploy-helper
 EOF
 chmod 440 /etc/sudoers.d/fomo-deploy
@@ -134,6 +168,10 @@ fi
 echo "change helper /usr/local/lib/fomo/fomo-deploy-helper root:root mode 755"
 echo "change sudoers only /usr/local/lib/fomo/fomo-deploy-helper"
 echo "change backup dir /var/lib/fomo/backups root:root mode 700"
+echo "change backup recipient /etc/fomo/backup-recipient root:root mode 644 (age verified)"
+if [[ -d /home/fomo-deploy/backups ]]; then
+  echo "unchanged legacy /home/fomo-deploy/backups (not used; backups are root-only)"
+fi
 echo "change protected config /etc/fomo/docker-compose.yml"
 echo "change authorization manifest /etc/fomo/deploy-authorization.json"
 echo "unchanged root account"

@@ -47,25 +47,33 @@ run_check() {
 }
 
 printf '%s\n' 'AGE-SECRET-KEY-1test' >"$work/etc/backup-recipient"
+chmod 644 "$work/etc/backup-recipient"
 if run_check >/tmp/fomo-prereq-secret.txt 2>&1; then
   fail "a secret key was accepted as the recipient"
 fi
 grep -q 'public key' /tmp/fomo-prereq-secret.txt
 
 printf '%s\n' 'age1testrecipient' >"$work/etc/backup-recipient"
+chmod 644 "$work/etc/backup-recipient"
 touch "$work/etc/backup-identity"
 if run_check >/tmp/fomo-prereq-identity.txt 2>&1; then
   fail "a private decryption key was accepted on the machine"
 fi
 grep -q 'off the droplet' /tmp/fomo-prereq-identity.txt
 rm -f "$work/etc/backup-identity"
+chmod 666 "$work/etc/backup-recipient"
+if run_check >/tmp/fomo-prereq-writable.txt 2>&1; then
+  fail "a recipient writable by others was accepted"
+fi
+grep -q 'root-owned and protected' /tmp/fomo-prereq-writable.txt
+chmod 644 "$work/etc/backup-recipient"
 run_check >/tmp/fomo-prereq-ok.txt 2>&1 || {
   cat /tmp/fomo-prereq-ok.txt >&2
   fail "an approved public recipient was rejected"
 }
 
 rmdir "$work/backups"
-if PATH="$work/bin:$PATH" FOMO_ETC="$work/etc" FOMO_BACKUP_DIR="$work/backups" \
+if PATH="$work/bin:$PATH" FOMO_ETC="$work/etc" FOMO_BACKUP_DIR="$work/backups" FOMO_BACKUP_OWNER="$(id -un)" \
   FOMO_DEPLOY_HELPER_SOURCE_ONLY=1 \
   bash -c 'source "$0"; backup_identity_ok && echo reached && backup_dir_ok' "$helper" \
   >/tmp/fomo-prereq-missing.txt 2>&1; then

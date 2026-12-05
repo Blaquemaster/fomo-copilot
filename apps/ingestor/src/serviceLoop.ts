@@ -186,7 +186,22 @@ function executorClients(): ExecutorClients | null {
         },
         body: JSON.stringify(input),
       });
+      // Anything but a definitive answer leaves the signing outcome unknown; the executor keeps
+      // the reservation and retries the same request instead of treating it as a refusal.
+      if (!response.ok) throw new Error(`signer status ${response.status}`);
       return (await response.json()) as SignResult;
+    },
+    cancel: async (intentId) => {
+      const response = await fetch(`${authorizerUrl}/cancel`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${authorizerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ intentId }),
+      });
+      if (!response.ok) throw new Error(`authorizer status ${response.status}`);
+      return (await response.json()) as { ok: boolean };
     },
   };
 }

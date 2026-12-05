@@ -142,10 +142,20 @@ describe.skipIf(!databaseUrl)("REL-010 corrections", () => {
       "update execution_park set retry_at = $2 where mint = $1 and resolved_at is null",
       [blockedExitMint, at(0)],
     );
+    // A parked exit releases processing ownership (its reservation stays), so once the retry
+    // time passes another worker may ask again. Still refused: no signature, same episode.
     process.env["WORKER_ID"] = "worker-b";
     await runExecutorOnce(db, { now: at(70_000), clients: executor });
     delete process.env["WORKER_ID"];
-    expect(signCalls.filter((id) => id === `exit:${blockedExitMint}`)).toHaveLength(1);
+    expect(signCalls.filter((id) => id === `exit:${blockedExitMint}`)).toHaveLength(2);
+    expect(
+      (
+        await db.query(
+          "select 1 from execution_checkpoint where intent_id = $1 and stage = 'signed'",
+          [`exit:${blockedExitMint}`],
+        )
+      ).rowCount,
+    ).toBe(0);
     const episodes = await db.query<{ reason: string; resolved: boolean }>(
       `select reason, resolved_at is not null as resolved from execution_park
        where mint = $1 order by recorded_at`,

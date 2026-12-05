@@ -1099,6 +1099,7 @@ echo "$unbound" | grep -q "not bound"
 echo "deploy helper env harness"
 bash scripts/test-deploy-helper-env.sh
 bash scripts/test-deploy-prerequisites.sh
+bash scripts/test-deploy-bootstrap.sh
 rm -f "$tampered"
 docker pull "127.0.0.1:5000/fomo-ingestor@${recorded_digest}"
 echo "digest-pinned pull matches ${recorded_digest}"
@@ -1137,12 +1138,23 @@ echo "one-time deploy user"
 deploy_dir=$(mktemp -d)
 deploy_key="$deploy_dir/id_ed25519"
 ssh-keygen -t ed25519 -f "$deploy_key" -N '' -q
+# The backup identity is generated here, off the machine being bootstrapped; only its public
+# recipient is handed to the bootstrap.
+if ! command -v age >/dev/null 2>&1; then
+  sudo apt-get update -qq
+  sudo apt-get install -y -qq age
+fi
+age-keygen -o "$deploy_dir/backup-identity.txt" 2>/dev/null
+age-keygen -y "$deploy_dir/backup-identity.txt" >"$deploy_dir/backup-recipient.pub"
 root_before=""
 if sudo test -f /root/.ssh/authorized_keys; then
   root_before=$(sudo sha256sum /root/.ssh/authorized_keys | awk '{print $1}')
 fi
-sudo bash scripts/setup-deploy-user.sh "${deploy_key}.pub"
-sudo bash scripts/setup-deploy-user.sh "${deploy_key}.pub"
+sudo bash scripts/setup-deploy-user.sh "${deploy_key}.pub" "$deploy_dir/backup-recipient.pub"
+sudo bash scripts/setup-deploy-user.sh "${deploy_key}.pub" "$deploy_dir/backup-recipient.pub"
+test "$(stat -c '%U:%G %a' /etc/fomo/backup-recipient)" = "root:root 644"
+sudo test -e /etc/fomo/backup-identity && exit 1
+test "$(sudo stat -c '%U:%G %a' /var/lib/fomo/backups)" = "root:root 700"
 id fomo-deploy | grep -q 'fomo-deploy'
 if id -nG fomo-deploy | tr ' ' '\n' | grep -qx docker; then
   echo "deploy user must not be in the docker group" >&2
@@ -1207,7 +1219,7 @@ sudo -u fomo-deploy test -r /usr/local/sbin/fomo-export-helper && exit 1
 sudo -u fomo-deploy test -r /etc/fomo/export-role.password && exit 1
 bash scripts/test-export-helper.sh
 set +e
-bash scripts/setup-deploy-user.sh "${deploy_key}.pub" >/tmp/fomo-deploy-unprivileged.txt 2>&1
+bash scripts/setup-deploy-user.sh "${deploy_key}.pub" "$deploy_dir/backup-recipient.pub" >/tmp/fomo-deploy-unprivileged.txt 2>&1
 unprivileged=$?
 set -e
 test "$unprivileged" -ne 0

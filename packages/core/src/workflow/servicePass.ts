@@ -58,7 +58,22 @@ export interface ExecutorClients {
     wallet: string;
     reservationUsd: number;
   }) => Promise<{ ok: true; txHash: string } | { ok: false; reason: string }>;
-  sign: (input: { intentId: string; txMessageBase64: string }) => Promise<SignResult>;
+  /**
+   * Signs the authorized message. A thrown error means the outcome is unknown: the caller keeps
+   * the reservation and retries the same request. `replayOnly` never consumes a new grant.
+   */
+  sign: (input: {
+    intentId: string;
+    txMessageBase64: string;
+    replayOnly?: boolean;
+  }) => Promise<SignResult>;
+  /** Atomic competitor of consumption: invalidates an unconsumed, unsigned authorization. */
+  cancel?: (intentId: string) => Promise<{ ok: boolean }>;
+}
+
+/** An authorization already exists for this intent: retry the same signing request. */
+function attemptExists(authorized: { ok: boolean; reason?: string }): boolean {
+  return authorized.ok || authorized.reason === "single_intent";
 }
 
 async function writeLeg(
@@ -205,9 +220,19 @@ export async function runExecutorOnce(
          )
        )
        and not (c.mint = any($3::text[]))
+       and not (
+         $2 in ('entries_paused', 'exits_only')
+         and exists (
+           select 1 from completion_decision d
+           join frozen_enrollment e on e.id = d.id
+           where d.id = 'exec:candidate:' || c.id::text
+             and d.execution_state = 'unfilled_paused'
+             and e.entry_deadline >= $4
+         )
+       )
      order by pass_at asc
      limit 1`,
-    [workerId, mode, [...finishedMints]],
+    [workerId, mode, [...finishedMints], input.now],
   );
   const row = found.rows[0];
   if (!row || finishedMints.has(row.mint)) {
@@ -408,10 +433,17 @@ export async function runExecutorOnce(
        where intent_id = $1 and stage in ('signed', 'submitted', 'ambiguous')`,
       [runId],
     );
-    if ((executable.rowCount ?? 0) > 0) {
+    const reconcile = async (): Promise<ServiceReport> => {
       await pool.query(
         `update completion_decision set execution_state = 'unresolved' where id = $1`,
         [runId],
+      );
+      // Signed or possibly submitted: reconciliation owns it now, so it no longer takes the
+      // head of the entry queue on every pass.
+      await pool.query(
+        `update workflow_step set state = 'held', detail = 'reconcile_after_deadline', recorded_at = $2
+         where run_id = $1 and step = 'execution' and state = 'claimed'`,
+        [runId, input.now],
       );
       return {
         service: "executor",
@@ -421,6 +453,71 @@ export async function runExecutorOnce(
         submit: false,
         latencyMs: null,
       };
+    };
+    if ((executable.rowCount ?? 0) > 0) return reconcile();
+    const attempted = await pool.query(
+      `select 1 from execution_checkpoint where intent_id = $1 and stage = 'authorized'
+       and not exists (
+         select 1 from execution_checkpoint f where f.intent_id = $1 and f.stage = 'failed'
+       )`,
+      [runId],
+    );
+    if ((attempted.rowCount ?? 0) > 0) {
+      // A signing request was sent and its outcome is unknown. Before expiring, ask the signer
+      // to replay an already consumed grant; only a won cancellation proves nothing was signed.
+      const recordSigned = async (signature: string): Promise<ServiceReport> => {
+        await pool.query(
+          `insert into execution_checkpoint
+             (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
+           values ($1,'signed',$2,$3,'none',$4)
+           on conflict (intent_id, stage) do nothing`,
+          [runId, workerId, signature, input.now],
+        );
+        await pool.query(
+          `insert into completion_decision
+             (id, mint, event_ids, list_version, execution_id, readiness, recorded_at, stage, enrollment_id, arm, execution_state, policy_version)
+           values ($1,$2,$3,$4,$1,'ready',$5,$6,$1,'wallet','unresolved',$7)
+           on conflict (id) do update set execution_state = 'unresolved', execution_id = excluded.execution_id`,
+          [
+            runId,
+            row.mint,
+            `${row.signature}:0`,
+            FROZEN_LIST_VERSION,
+            input.now,
+            candidateStage,
+            POLICY_VERSION,
+          ],
+        );
+        return reconcile();
+      };
+      const signer = input.clients;
+      const replay = async (): Promise<SignResult | null> => {
+        try {
+          return await signer.sign({ intentId: runId, txMessageBase64, replayOnly: true });
+        } catch {
+          return null;
+        }
+      };
+      const first = await replay();
+      if (first === null) return reconcile();
+      if (first.ok && first.signature) return recordSigned(first.signature);
+      if (!input.clients.cancel) return reconcile();
+      let cancelled: { ok: boolean } | null;
+      try {
+        cancelled = await input.clients.cancel(runId);
+      } catch {
+        cancelled = null;
+      }
+      if (cancelled === null) return reconcile();
+      if (!cancelled.ok) {
+        // Consumption won the race, or the grant was already invalidated.
+        const second = await replay();
+        if (second === null) return reconcile();
+        if (second.ok && second.signature) return recordSigned(second.signature);
+      }
+    } else {
+      // No signing request was ever sent; retire any unconsumed grant before expiring.
+      await input.clients.cancel?.(runId).catch(() => undefined);
     }
     await pool.query(
       `insert into completion_decision
@@ -469,7 +566,7 @@ export async function runExecutorOnce(
     };
   }
   const decisionAt = Date.now();
-  const authorized =
+  const entryAuthorized =
     admission?.admitted && stage.open
       ? await input.clients.authorize({
           intentId: runId,
@@ -480,9 +577,36 @@ export async function runExecutorOnce(
           reservationUsd: 5,
         })
       : { ok: false as const, reason: "not_admitted" };
-  const signed = authorized.ok
-    ? await input.clients.sign({ intentId: runId, txMessageBase64 })
-    : { ok: false as const, signature: null, reason: authorized.reason, submit: false as const };
+  let signed: SignResult;
+  if (attemptExists(entryAuthorized)) {
+    // The attempt identity is durable before the signing request leaves.
+    await pool.query(
+      `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
+       values ($1,'authorized',$2,'none',$3)
+       on conflict (intent_id, stage) do nothing`,
+      [runId, workerId, input.now],
+    );
+    try {
+      signed = await input.clients.sign({ intentId: runId, txMessageBase64 });
+    } catch {
+      // Unknown outcome: keep the reservation and the claim, retry the same request next pass.
+      return {
+        service: "executor",
+        state: "signer_unknown",
+        mint: row.mint,
+        policyVersion: POLICY_VERSION,
+        submit: false,
+        latencyMs: null,
+      };
+    }
+  } else {
+    signed = {
+      ok: false,
+      signature: null,
+      reason: entryAuthorized.ok ? "not_admitted" : entryAuthorized.reason,
+      submit: false,
+    };
+  }
   if (signed.submit !== false || placed.sent !== false) {
     throw new Error("submission boundary refused");
   }
@@ -654,7 +778,7 @@ async function readControlMode(pool: pg.Pool): Promise<RiskMode> {
 }
 
 async function parkBlocked(
-  pool: pg.Pool,
+  pool: pg.Pool | pg.PoolClient,
   mint: string,
   reason: string,
   retryWhen: string,
@@ -1217,8 +1341,10 @@ export async function runEvaluationOnce(pool: pg.Pool): Promise<{
   assumptionsVersion: string;
   enrolled: number;
 }> {
-  // A decision belongs to the frozen comparison only when it is the executor's decision for a
-  // passing, executable candidate whose own recorded stage is post_graduation. Labels written by
+  // Membership is the frozen enrollment and its arm: one row per enrollment, so a second
+  // decision that points at an existing enrollment cannot double-count it, and an enrollment
+  // with no decision yet still counts (unresolved). The executor's decision has the
+  // enrollment's id; the candidate relationship is only a consistency check. Labels written by
   // another path (a simulated workflow, a CI cohort row, a replay) are not membership.
   const all = await pool.query<{
     id: string;
@@ -1232,14 +1358,16 @@ export async function runEvaluationOnce(pool: pg.Pool): Promise<{
     enrolled: boolean | null;
     execution_state: string | null;
   }>(
-    `select d.id, e.stage, e.list_version, e.policy_version, d.readiness,
+    `select e.id, e.stage, e.list_version, e.policy_version, d.readiness,
             c.stage as candidate_stage, e.id as enrollment_id, e.arm, e.enrolled,
             d.execution_state
-     from completion_decision d
-     join frozen_enrollment e on e.id = d.enrollment_id
+     from frozen_enrollment e
+     left join completion_decision d
+       on d.id = e.id
+      and d.enrollment_id = e.id
      left join phasec_candidate c
-       on d.id = 'exec:candidate:' || c.id::text
-      and d.mint = c.mint`,
+       on e.id = 'exec:candidate:' || c.id::text
+      and e.mint = c.mint`,
   );
   const decisions = {
     rows: all.rows.filter((row) =>
@@ -1398,6 +1526,24 @@ async function signSwap(
       latencyMs: null,
     };
   }
+  const lostFence: ServiceReport = {
+    service: "executor",
+    state: "lost_fence",
+    mint: input.mint,
+    policyVersion: POLICY_VERSION,
+    submit: false,
+    latencyMs: null,
+  };
+  // Every state change and every authorize or sign request needs the current generation.
+  // Renewing the lease on DB time is itself the fence check.
+  const fenced = async (): Promise<boolean> => {
+    const renewed = await pool.query(
+      `update execution_claim set leased_until = now() + interval '120 seconds'
+       where intent_id = $1 and worker_id = $2 and generation = $3 and signature is null`,
+      [input.runId, workerId, input.generation],
+    );
+    return (renewed.rowCount ?? 0) > 0;
+  };
   const decisionAt = Date.now();
   const authorized = await clients.authorize({
     intentId: input.runId,
@@ -1407,45 +1553,89 @@ async function signSwap(
     wallet: clients.signerWallet,
     reservationUsd: input.reservationUsd,
   });
-  const signed = authorized.ok
-    ? await clients.sign({ intentId: input.runId, txMessageBase64 })
-    : { ok: false as const, signature: null, reason: authorized.reason, submit: false as const };
+  let signed: SignResult;
+  if (attemptExists(authorized)) {
+    if (!(await fenced())) return lostFence;
+    try {
+      signed = await clients.sign({ intentId: input.runId, txMessageBase64 });
+    } catch {
+      // Unknown outcome: the claim and its lease stay; the same request is retried, and a
+      // successor that reclaims after expiry replays the identical deterministic signature.
+      return {
+        service: "executor",
+        state: "signer_unknown",
+        mint: input.mint,
+        policyVersion: POLICY_VERSION,
+        submit: false,
+        latencyMs: null,
+      };
+    }
+  } else {
+    signed = {
+      ok: false,
+      signature: null,
+      reason: authorized.ok ? "not_admitted" : authorized.reason,
+      submit: false,
+    };
+  }
   if (signed.submit !== false) throw new Error("submission boundary refused");
   const latencyMs = Math.max(0, Date.now() - decisionAt);
-  await pool.query(
-    `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
-     values ($1,'execution',$2,$3,$4,$5)
-     on conflict (run_id, step) do update set state = excluded.state, detail = excluded.detail, recorded_at = excluded.recorded_at`,
-    [
-      input.runId,
-      input.mint,
-      signed.ok ? "authorized" : "refused",
-      `${signed.reason}:decision_to_sign_ms=${latencyMs}`,
-      now,
-    ],
-  );
-  if (!signed.ok) {
-    // Refused again: the same block keeps its episode and gets a new retry time.
-    await parkBlocked(pool, input.mint, signed.reason, "block_cleared", now);
-    await pool.query("delete from risk_reservation where id = $1", [input.runId]);
-  } else {
-    await pool.query(
-      `update execution_claim set signature = $2
-       where intent_id = $1 and signature is null`,
-      [input.runId, signed.signature],
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const own = await client.query(
+      signed.ok
+        ? `update execution_claim set signature = $4
+           where intent_id = $1 and worker_id = $2 and generation = $3
+             and (signature is null or signature = $4)`
+        : `update execution_claim set leased_until = now()
+           where intent_id = $1 and worker_id = $2 and generation = $3 and signature is null`,
+      signed.ok
+        ? [input.runId, workerId, input.generation, signed.signature]
+        : [input.runId, workerId, input.generation],
     );
-    await pool.query(
-      `insert into execution_checkpoint
-         (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
-       values ($1,'signed',$4,$2,'none',$3)
-       on conflict (intent_id, stage) do nothing`,
-      [input.runId, signed.signature, now, process.env["WORKER_ID"] ?? "executor"],
+    if ((own.rowCount ?? 0) === 0) {
+      // A successor holds the claim: this late worker neither finalizes nor parks.
+      await client.query("rollback");
+      return lostFence;
+    }
+    await client.query(
+      `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+       values ($1,'execution',$2,$3,$4,$5)
+       on conflict (run_id, step) do update set state = excluded.state, detail = excluded.detail, recorded_at = excluded.recorded_at`,
+      [
+        input.runId,
+        input.mint,
+        signed.ok ? "authorized" : "refused",
+        `${signed.reason}:decision_to_sign_ms=${latencyMs}`,
+        now,
+      ],
     );
-    // The authorizer re-checked the restriction and allowed the exit, so the block is gone.
-    await pool.query(
-      `update execution_park set resolved_at = $2 where mint = $1 and resolved_at is null`,
-      [input.mint, now],
-    );
+    if (!signed.ok) {
+      // Refused again: the same block keeps its episode and gets a new retry time. Processing
+      // ownership was released above; nothing about the position's inventory changes.
+      await parkBlocked(client, input.mint, signed.reason, "block_cleared", now);
+      await client.query("delete from risk_reservation where id = $1", [input.runId]);
+    } else {
+      await client.query(
+        `insert into execution_checkpoint
+           (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
+         values ($1,'signed',$4,$2,'none',$3)
+         on conflict (intent_id, stage) do nothing`,
+        [input.runId, signed.signature, now, workerId],
+      );
+      // The authorizer re-checked the restriction and allowed the exit, so the block is gone.
+      await client.query(
+        `update execution_park set resolved_at = $2 where mint = $1 and resolved_at is null`,
+        [input.mint, now],
+      );
+    }
+    await client.query("commit");
+  } catch (error) {
+    await client.query("rollback");
+    throw error;
+  } finally {
+    client.release();
   }
   return {
     service: "executor",
