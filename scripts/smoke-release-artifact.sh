@@ -8,6 +8,7 @@ handoff=""
 digest=""
 run_id=""
 artifact_id=""
+artifact_json=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -16,6 +17,7 @@ while [[ $# -gt 0 ]]; do
     --digest) digest=$2; shift 2 ;;
     --run-id) run_id=$2; shift 2 ;;
     --artifact-id) artifact_id=$2; shift 2 ;;
+    --artifact-json) artifact_json=$2; shift 2 ;;
     *)
       echo "sequence stopped: unknown argument" >&2
       exit 1
@@ -32,7 +34,8 @@ bash "$root/scripts/verify-release-handoff.sh" \
   --archive "$archive" \
   --handoff "$handoff" \
   --run-id "$run_id" \
-  --artifact-id "$artifact_id"
+  --artifact-id "$artifact_id" \
+  ${artifact_json:+--artifact-json "$artifact_json"}
 
 node --input-type=module - "$digest" "$handoff" "$archive" <<'JS'
 import { execFileSync } from "node:child_process";

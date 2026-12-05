@@ -88,7 +88,8 @@ jobs:
             --archive release-oci.tar \
             --handoff release-handoff.json \
             --run-id "$PUBLISH_RUN" \
-            --artifact-id "$PUBLISH_ARTIFACT"
+            --artifact-id "$PUBLISH_ARTIFACT" \
+            --artifact-json artifact.json
           node --input-type=module - artifact.json release-handoff.json <<'JS'
           import { readFileSync } from "node:fs";
           const artifact = JSON.parse(readFileSync(process.argv[2], "utf8"));

@@ -3,7 +3,7 @@
   "files": {
     "infra/docker-compose.yml": "855f44f0d75bfc65d8f8a299e2086e095ca4a76925edc9261a987af098f8a00e",
     ".github/workflows/deploy.yml": "cea630ca2f69a24cf373e3570fe9261b8fc9455f1a25bb17496e9a5e25c47745",
-    ".github/workflows/publish.yml": "9a74192b28373e13c4c02fcd816d18ba0c31ed6515f776a56000bc3907290a6a",
+    ".github/workflows/publish.yml": "6794c7cc5d2a9194d3fcf9e6aeb403560b4044ca44e270bde09fd3ff0a23a9d9",
     "scripts/replace-ingestor.sh": "510252c8ecfdadebd7b72dbdbd102c5dae774ba62b3db7b83477a607718d658c",
     "scripts/approved-rollback.sh": "68df6c025d31720e1c66dba2578cd403ae05676bd8c8f95105ad055cbfaa58ec",
     "scripts/install-rollback-controller.sh": "fccf8188be7fb52837524bd5f2dbd6a512c4ee9e665665f9b5fbb1a156c94fc7",
@@ -20,7 +20,7 @@
     "scripts/fomo-deploy-helper": "b275a6a3df62758d4bf91934372584eb0cb56bbb500cd5f64808604b0f5f35ec",
     "scripts/cutover-report.sh": "857f3483bec8bcb8bdd963d7d3379d011a306d285a73dbedc68429e4015e1f38",
     "scripts/copy-tested-oci.sh": "ab2ba48b4a3defcf59acc63cd0f7f69c1094017d2e105818017ceecbe300a456",
-    "scripts/verify-release-handoff.sh": "af81acb4a5535a409ce78232684b4144cc48acbed4a71f6d811cf679c740458d",
+    "scripts/verify-release-handoff.sh": "2d1a77ae974a1057dea71d4b08282ba2c81dfdffb302c8f05fcc2f5e09d2986f",
     "scripts/check-deploy-triggers.mjs": "eb889547028abc31faf175430ba47d35f3903022cd652fb3642e593bdbad01f7",
     "scripts/hold-deploy-workflow.sh": "1d2c588ec01ca309ce23955bc629452bb857f83b70edc600e403628cac2fce82",
     "scripts/check-merged-tree.sh": "8170b1b0998fc9deb66e6f86a8e02940d654b396bb00bec9eb3b948c8d6c11d0",

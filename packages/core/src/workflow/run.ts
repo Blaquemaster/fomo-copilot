@@ -200,9 +200,9 @@ export async function runSimulatedWorkflow(
       [input.now],
     );
     await client.query(
-      `insert into completion_decision (id, mint, event_ids, list_version, execution_id, readiness, recorded_at)
-       values ($1,$2,$3,$4,$5,$6,$7)
-       on conflict (id) do update set readiness = excluded.readiness, recorded_at = excluded.recorded_at`,
+      `insert into completion_decision (id, mint, event_ids, list_version, execution_id, readiness, recorded_at, stage)
+       values ($1,$2,$3,$4,$5,$6,$7,'post_graduation')
+       on conflict (id) do update set readiness = excluded.readiness, recorded_at = excluded.recorded_at, stage = excluded.stage`,
       [
         input.runId,
         input.mint,
@@ -260,8 +260,9 @@ export async function runSimulatedWorkflow(
         mint: input.mint,
         from: input.now,
         to: input.now,
+        // Nothing in this run observes trades, so the minute is not covered.
         trades: [],
-        coveredMinutes: [input.now],
+        coveredMinutes: [],
       }),
       false,
     );

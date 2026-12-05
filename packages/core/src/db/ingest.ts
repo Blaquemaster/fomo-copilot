@@ -1263,6 +1263,10 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       "alter table execution_park add column if not exists resolved_at timestamptz",
     );
     await client.query(
+      "create index if not exists execution_park_open_idx on execution_park (mint) where resolved_at is null",
+    );
+    await client.query("alter table completion_decision add column if not exists stage text");
+    await client.query(
       "alter table owner_position add column if not exists holding text not null default 'none'",
     );
     await client.query(
@@ -1392,9 +1396,12 @@ export class IngestRepository {
     }
   }
 
-  async syncMarketMinutes(now: Date): Promise<{ universe: number }> {
+  async syncMarketMinutes(
+    now: Date,
+    observation: { tradesSubscribed: boolean },
+  ): Promise<{ universe: number; observed: boolean }> {
     const { syncMarketMinutes } = await import("../history/sync.js");
-    return syncMarketMinutes(this.pool, now);
+    return syncMarketMinutes(this.pool, now, observation);
   }
 
   async syncSocialObservations(now: Date): Promise<{ mints: number; chargedReads: number }> {

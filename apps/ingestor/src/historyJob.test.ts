@@ -14,9 +14,11 @@ describe("ingestor collectors", () => {
     await runHistoryMaintenance({
       repo: { syncMarketMinutes } as unknown as IngestRepository,
       signal: controller.signal,
+      tradesSubscribed: false,
       sleep: async () => undefined,
     });
     expect(syncMarketMinutes).toHaveBeenCalledOnce();
+    expect(syncMarketMinutes).toHaveBeenCalledWith(expect.any(Date), { tradesSubscribed: false });
   });
 
   it("the social loop writes observations until the process stops", async () => {

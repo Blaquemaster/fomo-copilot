@@ -3,8 +3,37 @@ import type pg from "pg";
 import { minuteAggregates } from "./minutes.js";
 import { monitoredUniverse } from "./universe.js";
 
-/** The ingestor calls this on a timer. It writes the current minute for the monitored universe. */
-export async function syncMarketMinutes(pool: pg.Pool, now: Date): Promise<{ universe: number }> {
+export interface MinuteObservation {
+  /** PUMP_SUBSCRIBE_TRADES. Without the trade stream no minute is observed. */
+  tradesSubscribed: boolean;
+}
+
+/**
+ * True only when the trade stream was subscribed and the ingestor reported itself connected
+ * after the minute ended. Otherwise a quiet minute is unknown, not volume 0.
+ */
+export async function minuteObserved(
+  pool: pg.Pool,
+  minuteEnd: Date,
+  observation: MinuteObservation,
+): Promise<boolean> {
+  if (!observation.tradesSubscribed) return false;
+  const status = await pool.query<{ live: boolean }>(
+    `select state = 'connected' and updated_at >= $1 as live from ingest_status where id = 1`,
+    [minuteEnd],
+  );
+  return status.rows[0]?.live === true;
+}
+
+/**
+ * The ingestor calls this on a timer. It writes the last complete minute for the monitored
+ * universe. A minute counts as covered only when minuteObserved says so.
+ */
+export async function syncMarketMinutes(
+  pool: pg.Pool,
+  now: Date,
+  observation: MinuteObservation,
+): Promise<{ universe: number; observed: boolean }> {
   const protectedRows = await pool.query<{ mint: string }>(
     `select mint from owner_position
      union
@@ -21,8 +50,9 @@ export async function syncMarketMinutes(pool: pg.Pool, now: Date): Promise<{ uni
     recent: recentRows.rows.map((row) => row.mint),
     protectedMints: protectedRows.rows.map((row) => row.mint),
   });
-  const minute = new Date(Math.floor(now.getTime() / 60_000) * 60_000);
-  const next = new Date(minute.getTime() + 60_000);
+  const next = new Date(Math.floor(now.getTime() / 60_000) * 60_000);
+  const minute = new Date(next.getTime() - 60_000);
+  const observed = await minuteObserved(pool, next, observation);
   for (const mint of universe) {
     const events = await pool.query<{ observed_at: Date; kind: string }>(
       `select received_at as observed_at, event_kind as kind
@@ -43,8 +73,8 @@ export async function syncMarketMinutes(pool: pg.Pool, now: Date): Promise<{ uni
       mint,
       from: minute,
       to: minute,
-      trades: events.rows.map((event) => ({ at: event.observed_at, volume: 1 })),
-      coveredMinutes: [minute],
+      trades: observed ? events.rows.map((event) => ({ at: event.observed_at, volume: 1 })) : [],
+      coveredMinutes: observed ? [minute] : [],
     });
     const bar = bars[0];
     if (!bar) continue;
@@ -55,5 +85,5 @@ export async function syncMarketMinutes(pool: pg.Pool, now: Date): Promise<{ uni
       [mint, bar.minute, bar.volume, bar.gap],
     );
   }
-  return { universe: universe.length };
+  return { universe: universe.length, observed };
 }

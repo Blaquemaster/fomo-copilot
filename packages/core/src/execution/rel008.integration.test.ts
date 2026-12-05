@@ -522,11 +522,11 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
       [waveNow],
     );
     await runReconcileOnce(pool, waveNow);
-    expect(await reservations(pool, waveMint)).toBe(1);
+    expect(await reservations(pool, waveMint)).toBe(2);
     const settled = await pool.query(
-      "select 1 from risk_reservation where id = 'exec:candidate:wave'",
+      "select purpose, amount from risk_reservation where id = 'exec:candidate:wave'",
     );
-    expect(settled.rows).toEqual([]);
+    expect(settled.rows).toEqual([{ purpose: "simulated_holding", amount: 5 }]);
     const uncertain = await pool.query(
       "select 1 from risk_reservation where id = 'uncertain-wave'",
     );

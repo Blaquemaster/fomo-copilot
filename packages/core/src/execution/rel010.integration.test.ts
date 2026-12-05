@@ -1,0 +1,273 @@
+import { afterAll, describe, expect, it } from "vitest";
+import type pg from "pg";
+
+import { createPool, migrate } from "../index.js";
+import { syncMarketMinutes } from "../history/sync.js";
+import {
+  recordFillInventory,
+  runEvaluationOnce,
+  runExecutorOnce,
+  runReconcileOnce,
+  type ExecutorClients,
+} from "../workflow/servicePass.js";
+import { TEST_SIGNER_WALLET } from "./testWallet.js";
+
+const databaseUrl = process.env["PHASEC_TEST_DATABASE_URL"];
+const databaseName = "fomo_rel010_test";
+const haltedExitMint = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s";
+const blockedExitMint = "EGedTSu2zdFNT1k7phURksCpcwHNyxepLzSMYGApump";
+const primaryMint = "9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK";
+const waveMint = "So11111111111111111111111111111111111111112";
+
+function clients(signCalls: string[]): ExecutorClients {
+  let n = 0;
+  return {
+    signerWallet: TEST_SIGNER_WALLET,
+    authorize: async () => ({ ok: true, txHash: "hash-1" }),
+    sign: async (input) => {
+      signCalls.push(input.intentId);
+      if (input.intentId === `exit:${blockedExitMint}`) {
+        return { ok: false, signature: null, reason: "exit_blocked", submit: false };
+      }
+      n += 1;
+      return { ok: true, signature: `sig-${n}-${input.intentId}`, reason: "signed", submit: false };
+    },
+  };
+}
+
+async function candidate(pool: pg.Pool, mint: string, at: Date, stage: string): Promise<string> {
+  const inserted = await pool.query<{ id: string }>(
+    `insert into phasec_candidate
+      (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
+     values ($1,$2,$3,'wallet','pass','synthetic',false,false,$1)
+     returning id::text`,
+    [at, mint, stage],
+  );
+  return inserted.rows[0]?.id ?? "";
+}
+
+async function setMode(pool: pg.Pool, mode: string): Promise<void> {
+  await pool.query("update risk_control set mode = $1 where id = 1", [mode]);
+}
+
+describe.skipIf(!databaseUrl)("REL-010 corrections", () => {
+  const admin = createPool(databaseUrl ?? "");
+  let pool: pg.Pool | undefined;
+
+  afterAll(async () => {
+    await pool?.end();
+    await admin.end();
+  });
+
+  it("clears parks, keeps second wave out of the comparison, settles simulated cost, and never invents minutes", async () => {
+    await admin.query(
+      `select pg_terminate_backend(pid) from pg_stat_activity
+       where datname = $1 and pid <> pg_backend_pid()`,
+      [databaseName],
+    );
+    await admin.query(`drop database if exists ${databaseName}`);
+    await admin.query(`create database ${databaseName}`);
+    const url = new URL(databaseUrl ?? "");
+    url.pathname = `/${databaseName}`;
+    pool = createPool(url.toString());
+    const db = pool;
+    await migrate(db);
+    const signCalls: string[] = [];
+    const executor = clients(signCalls);
+    const t0 = new Date("2026-12-05T12:00:00.000Z");
+    const at = (ms: number): Date => new Date(t0.getTime() + ms);
+
+    // A signing_halt park clears when control leaves signing_halt, and the exit is signed once.
+    await setMode(db, "signing_halt");
+    await recordFillInventory(db, {
+      mint: haltedExitMint,
+      runId: "confirmed-halted",
+      chainEventId: "confirmed-halted-sig",
+      quantity: 10,
+      kind: "confirmed",
+      now: t0,
+    });
+    await runExecutorOnce(db, { now: at(0), clients: executor });
+    expect(signCalls).toEqual([]);
+    const parked = await db.query<{ reason: string; resolved: boolean }>(
+      "select reason, resolved_at is not null as resolved from execution_park where mint = $1",
+      [haltedExitMint],
+    );
+    expect(parked.rows).toEqual([{ reason: "signing_halt", resolved: false }]);
+    await setMode(db, "open");
+    const exited = await runExecutorOnce(db, { now: at(1000), clients: executor });
+    expect(exited.mint).toBe(haltedExitMint);
+    expect(signCalls).toEqual([`exit:${haltedExitMint}`]);
+    const afterExit = await db.query<{ reason: string; resolved: boolean }>(
+      "select reason, resolved_at is not null as resolved from execution_park where mint = $1",
+      [haltedExitMint],
+    );
+    expect(afterExit.rows).toEqual([{ reason: "signing_halt", resolved: true }]);
+    const exitCheckpoint = await db.query<{ stage: string; signed: boolean }>(
+      `select stage, chain_event_id is not null as signed from execution_checkpoint
+       where intent_id = $1`,
+      [`exit:${haltedExitMint}`],
+    );
+    expect(exitCheckpoint.rows).toEqual([{ stage: "signed", signed: true }]);
+    await runExecutorOnce(db, { now: at(2000), clients: executor });
+    expect(signCalls.filter((id) => id === `exit:${haltedExitMint}`)).toHaveLength(1);
+
+    // Any other block waits for its retry time, then retries once and opens a new episode.
+    await recordFillInventory(db, {
+      mint: blockedExitMint,
+      runId: "confirmed-blocked",
+      chainEventId: "confirmed-blocked-sig",
+      quantity: 10,
+      kind: "confirmed",
+      now: t0,
+    });
+    await runExecutorOnce(db, { now: at(3000), clients: executor });
+    await runExecutorOnce(db, { now: at(4000), clients: executor });
+    expect(signCalls.filter((id) => id === `exit:${blockedExitMint}`)).toHaveLength(1);
+    await runExecutorOnce(db, { now: at(70_000), clients: executor });
+    expect(signCalls.filter((id) => id === `exit:${blockedExitMint}`)).toHaveLength(2);
+    const episodes = await db.query<{ reason: string; resolved: boolean }>(
+      `select reason, resolved_at is not null as resolved from execution_park
+       where mint = $1 order by recorded_at`,
+      [blockedExitMint],
+    );
+    expect(episodes.rows).toEqual([
+      { reason: "exit_blocked", resolved: true },
+      { reason: "exit_blocked", resolved: false },
+    ]);
+    await db.query(
+      `insert into autobuy_intent (kind, mint, arm, stage, size_usd, quote_price, reason, simulated, created_at)
+       values ('sell', $1, 'primary', 'post_graduation', 5, null, 'stop-blocked-exit', 'confirmed', $2)`,
+      [blockedExitMint, t0],
+    );
+
+    // Second wave keeps its stage and stays out of the frozen comparison.
+    const before = await runEvaluationOnce(db);
+    await candidate(db, primaryMint, at(80_000), "post_graduation");
+    await runExecutorOnce(db, { now: at(80_000), clients: executor });
+    const waveId = await candidate(db, waveMint, at(81_000), "second_wave");
+    await runExecutorOnce(db, { now: at(81_000), clients: executor });
+    const stages = await db.query<{ mint: string; stage: string }>(
+      "select mint, stage from completion_decision where mint in ($1,$2) order by mint",
+      [primaryMint, waveMint],
+    );
+    expect(stages.rows).toEqual(
+      [
+        { mint: primaryMint, stage: "post_graduation" },
+        { mint: waveMint, stage: "second_wave" },
+      ].sort((a, b) => a.mint.localeCompare(b.mint)),
+    );
+    const after = await runEvaluationOnce(db);
+    expect(after.enrolled).toBe(before.enrolled + 1);
+
+    // A simulated fill turns its reservation into the recorded cost and holding.
+    const runId = `exec:candidate:${waveId}`;
+    const signature = await db.query<{ sig: string }>(
+      "select chain_event_id as sig from execution_checkpoint where intent_id = $1 and stage = 'signed'",
+      [runId],
+    );
+    // The stub authorizer does not write reservations; the packaged authorizer does.
+    await db.query(
+      `insert into risk_reservation (id, mint, purpose, amount, created_at)
+       values ($1,$2,'entry',5,$3)`,
+      [runId, waveMint, at(81_000)],
+    );
+    const reservedBefore = await db.query<{ total: string }>(
+      "select coalesce(sum(amount),0)::text as total from risk_reservation",
+    );
+    await recordFillInventory(db, {
+      mint: waveMint,
+      runId,
+      chainEventId: signature.rows[0]?.sig ?? "",
+      quantity: 3,
+      kind: "simulated",
+      now: at(82_000),
+    });
+    await runReconcileOnce(db, at(83_000));
+    await runReconcileOnce(db, at(84_000));
+    const reservation = await db.query<{ purpose: string; amount: number }>(
+      "select purpose, amount from risk_reservation where id = $1",
+      [runId],
+    );
+    expect(reservation.rows).toEqual([{ purpose: "simulated_holding", amount: 5 }]);
+    const reservedAfter = await db.query<{ total: string }>(
+      "select coalesce(sum(amount),0)::text as total from risk_reservation",
+    );
+    expect(reservedAfter.rows[0]?.total).toBe(reservedBefore.rows[0]?.total);
+    const cost = await db.query<{ amount: number; kind: string }>(
+      "select amount, quantity_kind as kind from cash_entry where intent_id = $1 and kind = 'cost'",
+      [runId],
+    );
+    expect(cost.rows).toEqual([{ amount: 5, kind: "simulated" }]);
+    const held = await db.query<{ holding: string; quantity: number; reserved: number }>(
+      "select holding, quantity, reserved from owner_position where mint = $1",
+      [waveMint],
+    );
+    expect(held.rows).toEqual([{ holding: "simulated", quantity: 3, reserved: 5 }]);
+    const primaryRun = await db.query<{ id: string }>(
+      "select id::text from phasec_candidate where mint = $1",
+      [primaryMint],
+    );
+    await db.query(
+      `insert into risk_reservation (id, mint, purpose, amount, created_at)
+       values ($1,$2,'entry',5,$3)`,
+      [`exec:candidate:${primaryRun.rows[0]?.id}`, primaryMint, at(80_000)],
+    );
+    await db.query(
+      `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
+       values ($1,'submitted','executor','ambiguous',$2)`,
+      [`exec:candidate:${primaryRun.rows[0]?.id}`, at(85_000)],
+    );
+    await recordFillInventory(db, {
+      mint: primaryMint,
+      runId: `exec:candidate:${primaryRun.rows[0]?.id}`,
+      chainEventId: "uncertain-primary",
+      quantity: 2,
+      kind: "simulated",
+      now: at(85_000),
+    });
+    await runReconcileOnce(db, at(86_000));
+    const uncertain = await db.query<{ purpose: string }>(
+      "select purpose from risk_reservation where id = $1",
+      [`exec:candidate:${primaryRun.rows[0]?.id}`],
+    );
+    expect(uncertain.rows).toEqual([{ purpose: "entry" }]);
+
+    // With the trade stream off, a quiet minute is not observed: gap, volume null.
+    await db.query(
+      `insert into raw_events (signature, event_index, slot, program_id, event_kind, mint, pool, payload, byte_length, received_at)
+       values ('lifecycle-1', 0, 1, 'program', 'pump_create', $1, 'pool', '{}', 1, $2)`,
+      [waveMint, at(90_000)],
+    );
+    const minuteNow = new Date("2026-12-05T12:03:30.000Z");
+    const off = await syncMarketMinutes(db, minuteNow, { tradesSubscribed: false });
+    expect(off.observed).toBe(false);
+    const offRows = await db.query<{ minute: Date; volume: number | null; gap: boolean }>(
+      "select minute, volume, gap from minute_aggregate where mint = $1",
+      [waveMint],
+    );
+    expect(offRows.rows).toEqual([
+      { minute: new Date("2026-12-05T12:02:00.000Z"), volume: null, gap: true },
+    ]);
+    expect(
+      (await db.query("select 1 from minute_aggregate where gap = false and volume = 0")).rows,
+    ).toEqual([]);
+
+    // Subscribed but the ingestor did not report connected after the minute: still not observed.
+    const on = await syncMarketMinutes(db, minuteNow, { tradesSubscribed: true });
+    expect(on.observed).toBe(false);
+    await db.query(
+      `insert into ingest_status (id, state, ws_method, plan, mode, updated_at)
+       values (1, 'connected', 'parsed', 'developer', 'dry-run', $1)
+       on conflict (id) do update set state = excluded.state, updated_at = excluded.updated_at`,
+      [new Date("2026-12-05T12:03:05.000Z")],
+    );
+    const live = await syncMarketMinutes(db, minuteNow, { tradesSubscribed: true });
+    expect(live.observed).toBe(true);
+    const liveRow = await db.query<{ volume: number | null; gap: boolean }>(
+      "select volume, gap from minute_aggregate where mint = $1 and minute = $2",
+      [waveMint, new Date("2026-12-05T12:02:00.000Z")],
+    );
+    expect(liveRow.rows).toEqual([{ volume: 0, gap: false }]);
+  });
+});

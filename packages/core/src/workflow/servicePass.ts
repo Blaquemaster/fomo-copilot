@@ -19,7 +19,12 @@ import { EXPERIMENT_PROTOCOL } from "../phasec/experimentProtocol.js";
 import { screenCoin } from "../phasec/screen.js";
 import { secondWaveSignal } from "../phasec/secondWave.js";
 import { applyEntryPolicy, POLICY_VERSION, positionWriteAllowed } from "../phasec/policy.js";
-import { EXECUTION_ASSUMPTIONS, evaluationRunner, primaryReport } from "../evaluation/primary.js";
+import {
+  EXECUTION_ASSUMPTIONS,
+  evaluationRunner,
+  inFrozenComparison,
+  primaryReport,
+} from "../evaluation/primary.js";
 import {
   FROZEN_LIST_VERSION,
   decisionTimes,
@@ -60,7 +65,7 @@ async function writeLeg(
     runId: string;
     intentId: string;
     chainEventId: string | null;
-    kind: "attempt" | "fee" | "fill" | "correction";
+    kind: "attempt" | "fee" | "fill" | "correction" | "cost";
     amount: number;
     quantityKind: "quoted" | "simulated" | "confirmed";
     now: Date;
@@ -105,6 +110,7 @@ export async function runExecutorOnce(
   }
   const mode = await readControlMode(pool);
   const workerId = process.env["WORKER_ID"] ?? "executor";
+  await resolveDueParks(pool, mode, input.now);
   const openExit = await pool.query<{ mint: string }>(
     `select mint from owner_position p
      where p.holding = 'confirmed'
@@ -379,9 +385,9 @@ export async function runExecutorOnce(
       );
     }
     await client.query(
-      `insert into completion_decision (id, mint, event_ids, list_version, execution_id, readiness, recorded_at)
-       values ($1,$2,$3,$4,$5,$6,$7)
-       on conflict (id) do update set readiness = excluded.readiness, list_version = excluded.list_version, recorded_at = excluded.recorded_at`,
+      `insert into completion_decision (id, mint, event_ids, list_version, execution_id, readiness, recorded_at, stage)
+       values ($1,$2,$3,$4,$5,$6,$7,$8)
+       on conflict (id) do update set readiness = excluded.readiness, list_version = excluded.list_version, recorded_at = excluded.recorded_at, stage = excluded.stage`,
       [
         runId,
         row.mint,
@@ -390,6 +396,7 @@ export async function runExecutorOnce(
         signed.ok ? runId : null,
         allowed.written ? "ready" : "unavailable",
         input.now,
+        candidateStage,
       ],
     );
     await client.query(`update completion_decision set policy_version = $2 where id = $1`, [
@@ -473,15 +480,45 @@ async function parkBlocked(
   retryWhen: string,
   now: Date,
 ): Promise<void> {
+  const retryAt = new Date(now.getTime() + 60_000);
+  // A different block starts a new episode. The earlier reason stays as history.
+  await pool.query(
+    `update execution_park set resolved_at = $3
+     where mint = $1 and resolved_at is null and reason <> $2`,
+    [mint, reason, now],
+  );
+  const current = await pool.query(
+    `update execution_park
+     set retry_when = $2, retry_at = $3, recorded_at = $4
+     where mint = $1 and resolved_at is null`,
+    [mint, retryWhen, retryAt, now],
+  );
+  if ((current.rowCount ?? 0) > 0) return;
   await pool.query(
     `insert into execution_park (intent_id, mint, reason, retry_when, retry_at, recorded_at)
      values ($1,$2,$3,$4,$5,$6)
-     on conflict (intent_id) do update
-       set reason = excluded.reason, retry_when = excluded.retry_when,
-           retry_at = excluded.retry_at, recorded_at = excluded.recorded_at
-       where execution_park.resolved_at is null`,
-    [`park:${mint}`, mint, reason, retryWhen, new Date(now.getTime() + 60_000), now],
+     on conflict (intent_id) do nothing`,
+    [`park:${mint}:${now.getTime()}`, mint, reason, retryWhen, retryAt, now],
   );
+}
+
+/**
+ * Resolves a park once its retry condition holds. A signing_halt park clears when control
+ * leaves signing_halt. Any other block clears after its retry time. The row keeps its
+ * reason and stops blocking. A new block opens a new row.
+ */
+export async function resolveDueParks(pool: pg.Pool, mode: RiskMode, now: Date): Promise<number> {
+  const resolved = await pool.query(
+    `update execution_park
+     set resolved_at = $1
+     where resolved_at is null
+       and (
+         (retry_when = 'control_leaves_signing_halt' and $2 <> 'signing_halt')
+         or (retry_when <> 'control_leaves_signing_halt' and (retry_at is null or retry_at <= $1))
+       )`,
+    [now, mode],
+  );
+  return resolved.rowCount ?? 0;
 }
 
 /** Keeps the historical block and stops it from scheduling another attempt. */
@@ -492,6 +529,59 @@ export async function resolvePark(pool: pg.Pool, mint: string, now: Date): Promi
      where mint = $1 and resolved_at is null`,
     [mint, now],
   );
+}
+
+/**
+ * A simulated fill turns its entry reservation into the recorded simulated cost and holding.
+ * The money stays committed while the simulated tokens are held: the reservation becomes a
+ * holding reservation, a cost leg records the amount, and owner_position carries it.
+ * A submission that is still uncertain keeps its entry reservation.
+ */
+export async function settleSimulatedFills(pool: pg.Pool, now: Date): Promise<number> {
+  const due = await pool.query<{ id: string; mint: string; amount: number; fill: string }>(
+    `select r.id, r.mint, r.amount, min(c.chain_event_id) as fill
+     from risk_reservation r
+     join cash_entry c
+       on c.intent_id = r.id and c.kind = 'fill' and c.quantity_kind = 'simulated'
+     where r.purpose = 'entry'
+       and not exists (
+         select 1 from execution_checkpoint k
+         where k.intent_id = r.id
+           and (k.stage in ('submitted', 'ambiguous') or k.outcome = 'ambiguous')
+       )
+     group by r.id, r.mint, r.amount`,
+  );
+  for (const row of due.rows) {
+    const client = await pool.connect();
+    try {
+      await client.query("begin");
+      await writeLeg(client, {
+        runId: row.id,
+        intentId: row.id,
+        chainEventId: row.fill,
+        kind: "cost",
+        amount: Number(row.amount),
+        quantityKind: "simulated",
+        now,
+      });
+      await client.query(
+        `update risk_reservation set purpose = 'simulated_holding' where id = $1 and purpose = 'entry'`,
+        [row.id],
+      );
+      await client.query(
+        `update owner_position set reserved = reserved + $2, observed_at = $3
+         where mint = $1 and holding = 'simulated'`,
+        [row.mint, Number(row.amount), now],
+      );
+      await client.query("commit");
+    } catch (error) {
+      await client.query("rollback");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+  return due.rows.length;
 }
 
 /** Confirmed and simulated holdings stay apart. A repeated receipt does not add quantity. */
@@ -712,18 +802,7 @@ export async function runReconcileOnce(pool: pg.Pool, now: Date): Promise<Servic
       });
     }
   }
-  await pool.query(
-    `delete from risk_reservation r
-     where exists (
-       select 1 from cash_entry c
-       where c.intent_id = r.id and c.kind = 'fill' and c.quantity_kind = 'simulated'
-     )
-     and not exists (
-       select 1 from execution_checkpoint k
-       where k.intent_id = r.id
-         and (k.stage in ('submitted', 'ambiguous') or k.outcome = 'ambiguous')
-     )`,
-  );
+  await settleSimulatedFills(pool, now);
   for (const fee of feeOnly.rows) {
     if (!fee.chain_event_id) continue;
     await writeLeg(pool, {
@@ -747,10 +826,12 @@ export async function runReconcileOnce(pool: pg.Pool, now: Date): Promise<Servic
 }
 
 export async function runHistoryOnce(pool: pg.Pool, now: Date): Promise<ServiceReport> {
-  const result = await syncMarketMinutes(pool, now);
+  const result = await syncMarketMinutes(pool, now, {
+    tradesSubscribed: process.env["PUMP_SUBSCRIBE_TRADES"] === "true",
+  });
   return {
     service: "history",
-    state: `written:${result.universe}`,
+    state: `written:${result.universe}:${result.observed ? "observed" : "not_observed"}`,
     mint: null,
     policyVersion: null,
     submit: false,
@@ -959,7 +1040,11 @@ export async function runEvaluationOnce(pool: pg.Pool): Promise<{
   assumptionsVersion: string;
   enrolled: number;
 }> {
-  const decisions = await pool.query<{ id: string }>(`select id from completion_decision`);
+  const all = await pool.query<{ id: string; stage: string | null }>(
+    `select id, stage from completion_decision`,
+  );
+  // Only decisions recorded as post_graduation enter the frozen comparison.
+  const decisions = { rows: all.rows.filter((row) => inFrozenComparison(row.stage ?? "")) };
   const report = primaryReport(
     decisions.rows.map(() => ({ enrolled: true, filled: false, outcome: null })),
   );

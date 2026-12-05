@@ -13,7 +13,10 @@ export interface RawMarketEvent {
   kind: "swap" | "liquidity";
 }
 
-/** Covered minutes with no swap are volume 0. Minutes outside coverage are gaps. */
+/**
+ * Covered minutes with no swap are volume 0. Minutes outside coverage are gaps with volume
+ * null. A caller passes coveredMinutes only for minutes the trade stream actually observed.
+ */
 export function minuteAggregates(input: {
   mint: string;
   from: Date;
