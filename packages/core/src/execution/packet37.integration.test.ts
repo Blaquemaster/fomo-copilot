@@ -152,22 +152,22 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
   }
 
   async function spendable(db: pg.Pool, intentId?: string): Promise<number> {
-    const filter = intentId ? "where intent_id = $1" : "";
     const params = intentId ? [intentId] : [];
+    const andIntent = intentId ? "and intent_id = $1" : "";
     const reservations = await db.query<{ id: string; purpose: string; amount: number }>(
       `select id, purpose, amount::float as amount from risk_reservation ${intentId ? "where id = $1" : ""}`,
       params,
     );
     const costs = await db.query<{ intentId: string; amount: number }>(
-      `select intent_id as "intentId", amount::float as amount from cash_entry where kind = 'cost' ${intentId ? "and intent_id = $1" : ""}`,
+      `select intent_id as "intentId", amount::float as amount from cash_entry where kind = 'cost' ${andIntent}`,
       params,
     );
     const proceeds = await db.query<{ intentId: string; amount: number }>(
-      `select intent_id as "intentId", amount::float as amount from cash_entry where kind = 'proceeds' ${filter}`,
+      `select intent_id as "intentId", amount::float as amount from cash_entry where kind = 'proceeds' ${andIntent}`,
       params,
     );
     const fees = await db.query<{ intentId: string; amount: number }>(
-      `select intent_id as "intentId", amount::float as amount from cash_entry where kind = 'fee' ${filter}`,
+      `select intent_id as "intentId", amount::float as amount from cash_entry where kind = 'fee' ${andIntent}`,
       params,
     );
     return spendableCash({

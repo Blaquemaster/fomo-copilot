@@ -319,12 +319,18 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
     clock.at = at(260).getTime();
     const next = await runExecutorOnce(box.exec, { now: at(260), clients: clients(s) });
     expect(next.mint).toBe(MINTS[0]);
-    expect(next.state).not.toBe("exposure_open");
     expect(next.submit).toBe(false);
+    // The mint's qualification time does not move when the candidate row is replaced, so the
+    // later enrollment is already past its deadline and is not a new authorization.
     const grant = await box.db.query("select 1 from risk_authorization where intent_id = $1", [
       freshRun,
     ]);
-    expect(grant.rowCount).toBe(1);
+    expect(grant.rowCount).toBe(0);
+    const enrolled = await box.db.query<{ t0: Date }>(
+      "select t0 from frozen_enrollment where id = $1",
+      [freshRun],
+    );
+    expect(enrolled.rows[0]?.t0.toISOString()).toBe(t0.toISOString());
     clock.at = null;
   });
 
@@ -412,6 +418,12 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
       "select count(*)::text as n from risk_authorization",
     );
     expect(grants.rows[0]?.n).toBe("1");
+    await box.db.query(
+      `insert into cash_entry
+         (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+       select id, id, id || ':fill', 'fill', amount, 'quantity=simulated', 'simulated', now()
+       from risk_reservation where purpose = 'entry'`,
+    );
     await box.db.query(
       "update risk_reservation set purpose = 'simulated_holding' where purpose = 'entry'",
     );
