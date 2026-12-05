@@ -234,6 +234,12 @@ describe.skipIf(!databaseUrl)("packet 34 durable rules", () => {
     await db.query(
       "update risk_control set mode = 'open', bankroll = 1000, max_fee = 1000000000 where id = 1",
     );
+    await db.query(
+      `insert into frozen_enrollment
+         (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
+       values ('packet-auth','mint-a','wallet','post_graduation', now(), now() + interval '180 seconds',
+         to_timestamp(0), 'v3', '2026-11-28.3', true)`,
+    );
     const store = createPostgresAuthorizationStore(db);
     const wallet = encodeBase58(accountFromLabel("wallet"));
     const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);

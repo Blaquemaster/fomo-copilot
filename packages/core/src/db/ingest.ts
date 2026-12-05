@@ -1338,7 +1338,8 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       begin
         if exists (select 1 from pg_roles where rolname = 'fomo_exec') then
           execute 'grant select, insert, update on table execution_park to fomo_exec';
-          execute 'grant select, insert, update on table frozen_enrollment to fomo_exec';
+          execute 'grant select, insert on table frozen_enrollment to fomo_exec';
+          execute 'revoke update, delete, truncate on table frozen_enrollment from fomo_exec';
           execute 'grant select, insert, update on table execution_claim to fomo_exec';
           execute 'grant delete on table risk_reservation to fomo_exec';
         end if;
@@ -1349,6 +1350,9 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'revoke insert, update, delete, truncate on table frozen_enrollment from fomo_export';
           execute 'grant select on table execution_claim to fomo_export';
           execute 'revoke insert, update, delete, truncate on table execution_claim from fomo_export';
+        end if;
+        if exists (select 1 from pg_roles where rolname = 'fomo_auth') then
+          execute 'grant select on table frozen_enrollment to fomo_auth';
         end if;
         if exists (select 1 from pg_roles where rolname = 'fomo_report') then
           execute 'grant select on table frozen_enrollment to fomo_report';

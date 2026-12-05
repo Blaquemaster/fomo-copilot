@@ -3,6 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 
 import type pg from "pg";
 
+import { ENTRY_DEADLINE_MS } from "./entryWindow.js";
 import { readRiskMode, type RiskMode } from "./ledger.js";
 import { hashMessage } from "./message.js";
 import { reviewSwapMessage, type SwapTerms } from "./swapReview.js";
@@ -39,6 +40,8 @@ export interface RiskControl {
 
 export interface AuthorizationStore {
   control(): Promise<RiskControl | null>;
+  /** Frozen eligible-decision time for this intent. The authorizer derives the deadline from it. */
+  enrollmentT0(intentId: string): Promise<number | null>;
   /** Total reserved cash, excluding the named intent's own reservation when given. */
   reservedTotal(excludeIntentId?: string): Promise<number>;
   save(input: {
@@ -198,8 +201,19 @@ export async function authorizeIntent(
     input.slot ?? 0,
   );
   if (!reviewed.ok) return reviewed;
+  let entryDeadline: number | null = null;
+  if (input.purpose === "entry") {
+    let t0: number | null;
+    try {
+      t0 = await store.enrollmentT0(input.intentId);
+    } catch {
+      return { ok: false, reason: "control_unreadable" };
+    }
+    entryDeadline = t0 === null ? null : t0 + ENTRY_DEADLINE_MS;
+  }
   const issued = issueAuthorization(control, await store.reservedTotal(input.intentId), {
     ...input,
+    entryDeadline,
     terms: reviewed.terms,
   });
   if (!issued.ok) return issued;
@@ -255,6 +269,7 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
   private reserved = 0;
   private rows = new Map<string, MemoryGrant>();
   private held = new Map<string, number>();
+  private enrollmentT0s = new Map<string, number>();
 
   constructor(control: RiskControl | null) {
     this.controlRow = control;
@@ -262,6 +277,16 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
 
   setControl(control: RiskControl | null): void {
     this.controlRow = control;
+  }
+
+  /** Records the frozen T0. A deadline passed to authorize is ignored. */
+  setEnrollment(intentId: string, t0: number): void {
+    this.enrollmentT0s.set(intentId, t0);
+  }
+
+  enrollmentT0(intentId: string): Promise<number | null> {
+    const t0 = this.enrollmentT0s.get(intentId);
+    return Promise.resolve(t0 === undefined ? null : t0);
   }
 
   control(): Promise<RiskControl | null> {
@@ -463,6 +488,14 @@ function fromAuthorizationRow(row: AuthorizationRow): DurableAuthorization {
 
 export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationStore {
   return {
+    async enrollmentT0(intentId) {
+      const result = await pool.query<{ t0: Date }>(
+        "select t0 from frozen_enrollment where id = $1",
+        [intentId],
+      );
+      const t0 = result.rows[0]?.t0;
+      return t0 ? t0.getTime() : null;
+    },
     async control() {
       try {
         const result = await pool.query<{
@@ -853,7 +886,6 @@ async function handleAuthorizer(
       wallet: parsed.wallet,
       at: now(),
       reservationUsd: parsed.reservationUsd ?? (parsed.purpose === "entry" ? 5 : 0),
-      entryDeadline: parsed.entryDeadline ?? null,
       resolver,
       slot,
     }),

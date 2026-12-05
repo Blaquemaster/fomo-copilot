@@ -1,6 +1,8 @@
 /** Frozen entry timing. T0 is the original eligible decision and is never rewritten. */
 export const ENTRY_DUE_MS = 180_000;
 export const ENTRY_GRACE_MS = 60_000;
+/** Authoritative entry deadline: the frozen enrollment's T0 plus four minutes. */
+export const ENTRY_DEADLINE_MS = ENTRY_DUE_MS + ENTRY_GRACE_MS;
 
 export interface EntryClock {
   t0: Date;

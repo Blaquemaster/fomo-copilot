@@ -121,8 +121,10 @@ REVOKE UPDATE, DELETE, TRUNCATE ON TABLE
   FROM fomo_exec;
 GRANT SELECT, INSERT, UPDATE ON TABLE
   workflow_step, completion_decision, cash_entry, owner_position, owner_service,
-  execution_checkpoint, execution_park, frozen_enrollment, execution_claim
+  execution_checkpoint, execution_park, execution_claim
   TO fomo_exec;
+GRANT SELECT, INSERT ON TABLE frozen_enrollment TO fomo_exec;
+REVOKE UPDATE, DELETE, TRUNCATE ON TABLE frozen_enrollment FROM fomo_exec;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE
   risk_authorization, risk_reservation, risk_control
   FROM fomo_exec;
@@ -135,7 +137,7 @@ GRANT SELECT ON TABLE
   TO fomo_exec;
 
 -- fomo_auth issues one authorization and does not delete it.
-GRANT SELECT ON TABLE risk_control TO fomo_auth;
+GRANT SELECT ON TABLE risk_control, frozen_enrollment TO fomo_auth;
 GRANT SELECT, INSERT ON TABLE risk_reservation TO fomo_auth;
 GRANT SELECT, INSERT, UPDATE ON TABLE risk_authorization TO fomo_auth;
 REVOKE DELETE, TRUNCATE ON TABLE risk_reservation, risk_authorization FROM fomo_auth;

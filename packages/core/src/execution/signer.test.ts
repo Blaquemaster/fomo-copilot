@@ -37,6 +37,7 @@ describe("isolated signer", () => {
       side: "buy",
     });
     const store = new MemoryAuthorizationStore(control);
+    store.setEnrollment("intent-1", Date.now());
     const issued = await authorizeIntent(store, {
       intentId: "intent-1",
       mint: "mint-a",
@@ -171,6 +172,7 @@ describe("isolated signer", () => {
       side: "buy",
     });
     const store = new MemoryAuthorizationStore(control);
+    store.setEnrollment("crash-consume", Date.now());
     const issued = await authorizeIntent(store, {
       intentId: "crash-consume",
       mint: "mint-a",
@@ -221,6 +223,7 @@ describe("isolated signer", () => {
       side: "buy",
     });
     const store = new MemoryAuthorizationStore(control);
+    store.setEnrollment("crash-persist", Date.now());
     const issued = await authorizeIntent(store, {
       intentId: "crash-persist",
       mint: "mint-a",

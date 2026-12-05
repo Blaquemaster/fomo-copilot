@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
 import { authorizeIntent, consumeAuthorization, MemoryAuthorizationStore } from "./authorizer.js";
+import { ENTRY_DEADLINE_MS } from "./entryWindow.js";
 import { accountFromLabel, hashMessage } from "./message.js";
 import { TOKEN_PROGRAM_ID } from "./pda.js";
 import { buildDryRunSwap } from "./swapReview.js";
@@ -34,6 +35,7 @@ function message(wallet = accountFromLabel("wallet"), side: "buy" | "sell" = "bu
 describe("risk authorizer", () => {
   it("issues one durable authorization and consumes it once", async () => {
     const store = new MemoryAuthorizationStore(control);
+    store.setEnrollment("intent-1", 1_000);
     const txMessage = message();
     const wallet = encodeBase58(accountFromLabel("wallet"));
     const issued = await authorizeIntent(store, {
@@ -74,6 +76,7 @@ describe("risk authorizer", () => {
 
   it("does not consume a different message hash", async () => {
     const store = new MemoryAuthorizationStore(control);
+    store.setEnrollment("intent-2", 1_000);
     const wallet = encodeBase58(accountFromLabel("wallet"));
     const issued = await authorizeIntent(store, {
       intentId: "intent-2",
@@ -127,6 +130,7 @@ describe("risk authorizer", () => {
 
   it("refuses an entry that would spend the exit reserve", async () => {
     const store = new MemoryAuthorizationStore({ ...control, bankroll: 9, exitReserve: 5 });
+    store.setEnrollment("too-big", 1);
     const result = await authorizeIntent(store, {
       intentId: "too-big",
       mint: "mint-a",
@@ -138,5 +142,57 @@ describe("risk authorizer", () => {
       reservationUsd: 5,
     });
     expect(result).toEqual({ ok: false, reason: "reserved_for_exit" });
+  });
+
+  it("derives the entry deadline from the frozen T0 and ignores a supplied deadline", async () => {
+    const store = new MemoryAuthorizationStore(control);
+    store.setEnrollment("derived", 10_000);
+    const txMessage = message();
+    const wallet = encodeBase58(accountFromLabel("wallet"));
+    const issued = await authorizeIntent(store, {
+      intentId: "derived",
+      mint: "mint-a",
+      purpose: "entry",
+      txMessage,
+      wallet,
+      at: 10_000,
+      entryDeadline: 1,
+      reservationUsd: 5,
+    });
+    expect(issued.ok).toBe(true);
+    if (!issued.ok) return;
+    const consumed = await consumeAuthorization(store, {
+      intentId: "derived",
+      txHash: issued.txHash,
+      at: 10_100,
+    });
+    expect(consumed.ok).toBe(true);
+    if (!consumed.ok) return;
+    expect(consumed.authorization.entryDeadline).toBe(10_000 + ENTRY_DEADLINE_MS);
+    store.setEnrollment("late", 10_000);
+    expect(
+      await authorizeIntent(store, {
+        intentId: "late",
+        mint: "mint-a",
+        purpose: "entry",
+        txMessage,
+        wallet,
+        at: 10_000 + ENTRY_DEADLINE_MS + 1,
+        entryDeadline: 10_000 + ENTRY_DEADLINE_MS + 60_000,
+        reservationUsd: 5,
+      }),
+    ).toEqual({ ok: false, reason: "entry_deadline" });
+    expect(
+      await authorizeIntent(store, {
+        intentId: "missing-enrollment",
+        mint: "mint-a",
+        purpose: "entry",
+        txMessage,
+        wallet,
+        at: 10_000,
+        entryDeadline: 10_000 + 600_000,
+        reservationUsd: 5,
+      }),
+    ).toEqual({ ok: false, reason: "entry_deadline_missing" });
   });
 });

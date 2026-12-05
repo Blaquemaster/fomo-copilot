@@ -206,6 +206,14 @@ describe.skipIf(!databaseUrl)("REL-012 review gaps", () => {
     await db.query("grant select on risk_control to fomo_auth_gap");
     await db.query("grant select, insert on risk_reservation to fomo_auth_gap");
     await db.query("grant select, insert, update on risk_authorization to fomo_auth_gap");
+    await db.query("grant select on frozen_enrollment to fomo_auth_gap");
+    const enrolledAt = new Date();
+    await db.query(
+      `insert into frozen_enrollment
+         (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
+       values ('auth-role',$1,'wallet','post_graduation',$2,$3,to_timestamp(0),'v3','2026-11-28.3',true)`,
+      [entryMint, enrolledAt, new Date(enrolledAt.getTime() + 180_000)],
+    );
     const authUrl = new URL(url.toString());
     authUrl.username = "fomo_auth_gap";
     authUrl.password = "password1";
@@ -231,9 +239,16 @@ describe.skipIf(!databaseUrl)("REL-012 review gaps", () => {
       wallet,
       at: Date.now(),
       reservationUsd: 5,
-      entryDeadline: Date.now() + 60_000,
+      entryDeadline: 1,
     });
     expect(issued.ok).toBe(true);
+    const bound = await db.query<{ ms: string }>(
+      `select (extract(epoch from entry_deadline) * 1000)::bigint::text as ms
+       from risk_authorization where intent_id = 'auth-role'`,
+    );
+    expect(Math.abs(Number(bound.rows[0]?.ms) - (enrolledAt.getTime() + 240_000))).toBeLessThan(
+      5_000,
+    );
     if (!issued.ok) return;
     const consumed = await store.consume("auth-role", issued.txHash, Date.now());
     expect(consumed?.txHash).toBe(issued.txHash);

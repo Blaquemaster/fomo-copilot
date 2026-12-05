@@ -109,6 +109,7 @@ describe("immutable entry deadline", () => {
 describe("authorization lifecycle", () => {
   it("records a durable refusal and then allows one recovered attempt", async () => {
     const store = new MemoryAuthorizationStore(control);
+    store.setEnrollment("intent-1", 1_000);
     const wallet = encodeBase58(accountFromLabel("wallet"));
     const request = {
       intentId: "intent-1",
@@ -160,6 +161,7 @@ describe("authorization lifecycle", () => {
 
   it("lets cancellation and consumption beat each other, and retries an unknown response in place", async () => {
     const store = new MemoryAuthorizationStore(control);
+    store.setEnrollment("intent-2", 1_000);
     const wallet = encodeBase58(accountFromLabel("wallet"));
     const issued = await authorizeIntent(store, {
       intentId: "intent-2",
@@ -226,6 +228,7 @@ describe("authorization lifecycle", () => {
 
   it("reconciles a signature instead of replacing it, and expires on lastValidBlockHeight", async () => {
     const store = new MemoryAuthorizationStore(control);
+    store.setEnrollment("intent-3", 1_000);
     const wallet = encodeBase58(accountFromLabel("wallet"));
     const issued = await authorizeIntent(store, {
       intentId: "intent-3",
@@ -275,6 +278,7 @@ describe("authorization lifecycle", () => {
     );
 
     const expiring = new MemoryAuthorizationStore(control);
+    expiring.setEnrollment("intent-4", 1_000);
     const open = await authorizeIntent(expiring, {
       intentId: "intent-4",
       mint: "mint-a",
