@@ -645,7 +645,7 @@ time.sleep(0.5)
 if proc.poll() is not None:
     sys.stderr.write(f"signal {sig} already exited {proc.returncode}\n")
     sys.exit(1)
-if sig == signal.SIGINT:
+if sig in (signal.SIGINT, signal.SIGPIPE):
     os.killpg(proc.pid, sig)
 else:
     os.kill(proc.pid, sig)
@@ -656,6 +656,7 @@ if code != expect:
 PY
   sessions=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo -c "SELECT count(*) FROM pg_stat_activity WHERE usename = 'fomo_export'")
   [[ "$sessions" == "0" ]] || fail "signal ${sig} left fomo_export sessions ($sessions)"
+  docker exec fomo-export-snapshot psql -U fomo -d fomo -c "select pg_terminate_backend(pid) from pg_stat_activity where usename = 'fomo' and query like '%pg_sleep%'" >/dev/null
 }
 signal_exit 15 143
 echo "interrupt_exit=143"
