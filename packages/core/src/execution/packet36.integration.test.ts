@@ -573,7 +573,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
     await candidate(box.db, MINTS[1] ?? "", new Date(t0.getTime() + 20_000));
     seen.length = 0;
     const unknown = await runExecutorOnce(box.exec, {
-      now: new Date(t0.getTime() + 30_000),
+      now: new Date(t0.getTime() + 210_000),
       clients: clients(s),
       feeFunding: jsonRpcFeeFunding({ endpoint: `http://127.0.0.1:${port}/short` }),
     });

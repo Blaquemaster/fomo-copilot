@@ -1280,6 +1280,7 @@ export async function openEntryRun(
       : ((
           await pool.query<{ id: string }>(
             "select id from frozen_enrollment where mint = $1 order by id desc limit 1",
+            [mint],
           )
         ).rows[0]?.id ?? canonical);
   const clock = await pool.query<{ t0: Date; deadline: Date }>(

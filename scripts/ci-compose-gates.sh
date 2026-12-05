@@ -291,7 +291,7 @@ wait_log() {
 startup_mode=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select mode from risk_control where id = 1")
 test "$startup_mode" = "signing_halt"
 compose exec -T postgres psql -U fomo -d fomo -c "update risk_control set mode = 'open' where id = 1"
-compose exec -T postgres psql -U fomo -d fomo -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), '9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK', 'post_graduation', 'wallet', 'pass', 'admitted', false, false, now())"
+compose exec -T postgres psql -U fomo -d fomo -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now() - interval '190 seconds', '9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK', 'post_graduation', 'wallet', 'pass', 'admitted', false, false, now() - interval '190 seconds')"
 docker rm -f fomo-ci-fee >/dev/null 2>&1 || true
 docker run -d --name fomo-ci-fee --network "$network" --entrypoint node "$image" -e 'const http=require("node:http");http.createServer((req,res)=>{req.on("data",()=>{});req.on("end",()=>{res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify({jsonrpc:"2.0",id:1,result:{context:{slot:1},value:5000000}}));});}).listen(8792,"0.0.0.0");'
 compose --profile paper run -d --name fomo-ci-executor --no-deps --entrypoint node \
