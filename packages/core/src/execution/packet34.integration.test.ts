@@ -16,6 +16,11 @@ import { TEST_SIGNER_WALLET } from "./testWallet.js";
 
 const databaseUrl = process.env["PHASEC_TEST_DATABASE_URL"];
 const databaseName = "fomo_packet34_test";
+const insideMint = encodeBase58(accountFromLabel("packet-inside"));
+const outsideMint = encodeBase58(accountFromLabel("packet-outside"));
+const pausedMint = encodeBase58(accountFromLabel("packet-paused"));
+const ambiguousMint = encodeBase58(accountFromLabel("packet-ambiguous"));
+const exitMint = encodeBase58(accountFromLabel("packet-exit"));
 
 function clients(calls: string[]): ExecutorClients {
   return {
@@ -61,15 +66,16 @@ describe.skipIf(!databaseUrl)("packet 34 durable rules", () => {
     const inside = await db.query<{ id: string }>(
       `insert into phasec_candidate
          (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
-       values ($1,'inside-mint','post_graduation','wallet','pass','synthetic',false,false,$1)
+       values ($1,$2,'post_graduation','wallet','pass','synthetic',false,false,$1)
        returning id::text`,
-      [t0],
+      [t0, insideMint],
     );
     const insideRun = `exec:candidate:${inside.rows[0]?.id}`;
-    await runExecutorOnce(db, {
+    const opened = await runExecutorOnce(db, {
       now: new Date(t0.getTime() + 240_000),
       clients: executor,
     });
+    expect(opened.state).toBe("signed");
     expect(calls).toContain(`authorize:${insideRun}`);
     const frozen = await db.query<{ t0: Date; due: Date; deadline: Date }>(
       "select t0, entry_due, entry_deadline as deadline from frozen_enrollment where id = $1",
@@ -93,9 +99,9 @@ describe.skipIf(!databaseUrl)("packet 34 durable rules", () => {
     const outside = await db.query<{ id: string }>(
       `insert into phasec_candidate
          (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
-       values ($1,'outside-mint','post_graduation','wallet','pass','synthetic',false,false,$1)
+       values ($1,$2,'post_graduation','wallet','pass','synthetic',false,false,$1)
        returning id::text`,
-      [t0],
+      [t0, outsideMint],
     );
     const outsideRun = `exec:candidate:${outside.rows[0]?.id}`;
     const expired = await runExecutorOnce(db, {
@@ -119,9 +125,9 @@ describe.skipIf(!databaseUrl)("packet 34 durable rules", () => {
     const paused = await db.query<{ id: string }>(
       `insert into phasec_candidate
          (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
-       values ($1,'paused-mint','post_graduation','wallet','pass','synthetic',false,false,$1)
+       values ($1,$2,'post_graduation','wallet','pass','synthetic',false,false,$1)
        returning id::text`,
-      [new Date(t0.getTime() + 10_000)],
+      [new Date(t0.getTime() + 10_000), pausedMint],
     );
     const pausedRun = `exec:candidate:${paused.rows[0]?.id}`;
     await db.query("update risk_control set mode = 'entries_paused' where id = 1");
@@ -138,9 +144,9 @@ describe.skipIf(!databaseUrl)("packet 34 durable rules", () => {
     const ambiguous = await db.query<{ id: string }>(
       `insert into phasec_candidate
          (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
-       values ($1,'ambiguous-mint','post_graduation','wallet','pass','synthetic',false,false,$1)
+       values ($1,$2,'post_graduation','wallet','pass','synthetic',false,false,$1)
        returning id::text`,
-      [t0],
+      [t0, ambiguousMint],
     );
     const ambiguousRun = `exec:candidate:${ambiguous.rows[0]?.id}`;
     await db.query(
@@ -156,7 +162,7 @@ describe.skipIf(!databaseUrl)("packet 34 durable rules", () => {
     expect(calls.some((call) => call === `authorize:${ambiguousRun}`)).toBe(false);
 
     await recordFillInventory(db, {
-      mint: "exit-mint-packet",
+      mint: exitMint,
       runId: "confirmed-packet",
       chainEventId: "confirmed-packet-sig",
       quantity: 4,
@@ -168,40 +174,40 @@ describe.skipIf(!databaseUrl)("packet 34 durable rules", () => {
     delete process.env["WORKER_ID"];
     const lease = await db.query<{ worker_id: string; generation: string; held: boolean }>(
       `select worker_id, generation::text, leased_until > now() as held
-       from execution_claim where intent_id = 'exit:exit-mint-packet'`,
+       from execution_claim where intent_id = 'exit:${exitMint}'`,
     );
     expect(lease.rows[0]).toMatchObject({ worker_id: "worker-a", held: true });
     await db.query(
-      `delete from execution_checkpoint where intent_id = 'exit:exit-mint-packet' and stage = 'signed'`,
+      `delete from execution_checkpoint where intent_id = 'exit:${exitMint}' and stage = 'signed'`,
     );
     await db.query(
       `update execution_claim set signature = null, leased_until = now() - interval '1 second'
-       where intent_id = 'exit:exit-mint-packet'`,
+       where intent_id = 'exit:${exitMint}'`,
     );
     process.env["WORKER_ID"] = "worker-b";
     await runExecutorOnce(db, { now: new Date(t0.getTime() + 1_000), clients: executor });
     delete process.env["WORKER_ID"];
     const reclaimed = await db.query<{ worker_id: string; generation: string }>(
-      "select worker_id, generation::text from execution_claim where intent_id = 'exit:exit-mint-packet'",
+      `select worker_id, generation::text from execution_claim where intent_id = 'exit:${exitMint}'`,
     );
     expect(reclaimed.rows[0]?.worker_id).toBe("worker-b");
     expect(Number(reclaimed.rows[0]?.generation)).toBeGreaterThan(
       Number(lease.rows[0]?.generation),
     );
     await db.query(
-      `delete from execution_checkpoint where intent_id = 'exit:exit-mint-packet' and stage = 'signed'`,
+      `delete from execution_checkpoint where intent_id = 'exit:${exitMint}' and stage = 'signed'`,
     );
     await db.query(
       `update execution_claim
        set signature = 'already-signed', leased_until = now() - interval '1 second'
-       where intent_id = 'exit:exit-mint-packet'`,
+       where intent_id = 'exit:${exitMint}'`,
     );
     const beforeQty = await db.query<{ quantity: string }>(
-      "select quantity::text from owner_position where mint = 'exit-mint-packet'",
+      "select quantity::text from owner_position where mint = $1",
+      [exitMint],
     );
-    const signsBefore = calls.filter((call) =>
-      call.startsWith("sign:exit:exit-mint-packet"),
-    ).length;
+    const exitSign = `sign:exit:${exitMint}`;
+    const signsBefore = calls.filter((call) => call.startsWith(exitSign)).length;
     process.env["WORKER_ID"] = "worker-a";
     const late = await runExecutorOnce(db, {
       now: new Date(t0.getTime() + 2_000),
@@ -210,12 +216,11 @@ describe.skipIf(!databaseUrl)("packet 34 durable rules", () => {
     delete process.env["WORKER_ID"];
     expect(late.state).toBe("reconcile");
     const afterQty = await db.query<{ quantity: string }>(
-      "select quantity::text from owner_position where mint = 'exit-mint-packet'",
+      "select quantity::text from owner_position where mint = $1",
+      [exitMint],
     );
     expect(afterQty.rows[0]?.quantity).toBe(beforeQty.rows[0]?.quantity);
-    expect(calls.filter((call) => call.startsWith("sign:exit:exit-mint-packet"))).toHaveLength(
-      signsBefore,
-    );
+    expect(calls.filter((call) => call.startsWith(exitSign))).toHaveLength(signsBefore);
 
     await db.query(
       "update risk_control set mode = 'open', bankroll = 1000, max_fee = 1000000000 where id = 1",

@@ -143,7 +143,7 @@ GRANT SELECT ON TABLE
   autobuy_intent, diagnostic_spend, ingest_month,
   owner_service, owner_feed, owner_position, wallet_measure, wallet_movement,
   wallet_evidence_report, wallet_shared_funding, workflow_step, completion_decision,
-  cash_entry, minute_aggregate, social_observation
+  cash_entry, minute_aggregate, social_observation, frozen_enrollment
   TO fomo_report;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE
   raw_events, risk_authorization, risk_reservation, risk_control
