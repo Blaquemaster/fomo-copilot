@@ -1193,11 +1193,13 @@ async function nextSimulatedExit(
            and cl.leased_until > now() and cl.signature is null
        )
        -- Sixty minutes after the modeled fill. Persisted time is booked_at and does not
-       -- restart the hold. A fill without quote provenance does not start an exit.
+       -- restart the hold. Only a fill that matches a recorded, signed quote starts an exit;
+       -- a note is not provenance, so a legacy executor-written fill keeps its exposure.
        and (
          select min(coalesce(c.modeled_fill_at, c.recorded_at)) from cash_entry c
+         join simulated_quote q on q.intent_id = c.intent_id and q.out_amount = c.amount
+         join risk_authorization qa on qa.intent_id = c.intent_id and qa.signature = q.signature
          where c.intent_id = r.id and c.kind = 'fill' and c.quantity_kind = 'simulated'
-           and c.note like '%provenance=quote%'
        ) + ($2::double precision * interval '1 millisecond') <= $3
        -- A signed leg waits for its quote outcome. It is not signed again, and it does not hold
        -- up entries or other exits.

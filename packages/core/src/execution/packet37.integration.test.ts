@@ -765,6 +765,23 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
        values ('hold-1', 'hold-1', 'fill-hold', 'fill', 10, 'quantity=simulated provenance=quote',
                'simulated', now(), now(), now())`,
     );
+    // The fill is quote-backed: a signed entry and a recorded quote that matches it.
+    await box.db.query(
+      `insert into risk_authorization
+         (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at,
+          created_at, signature, signer_status, consumed_at)
+       values ('hold-1', 'hold-1', 'hash-hold-1', $1, 'fixture', 0, 0, now(), now(),
+               'fill-sig-hold-1', 'signed', now())`,
+      [wallet],
+    );
+    await box.db.query(
+      `insert into simulated_quote
+         (id, intent_id, signature, account, input_mint, output_mint, in_amount, out_amount,
+          other_amount_threshold, quote_observed_at, modeled_fill_at, route, model, provider)
+       values ('quote:hold-1', 'hold-1', 'fill-sig-hold-1', $1, $2, $3, 1, 10, 10, now(), now(),
+               'fixture', 'fixture-v1', 'test')`,
+      [wallet, WSOL, mint],
+    );
     // Exits follow the fixed 60-minute horizon from the persisted fill.
     const exitAt = (): Date => new Date(Date.now() + 61 * 60_000);
     const early = await runExecutorOnce(box.exec, { now: new Date(), clients });
@@ -776,7 +793,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     });
     expect(mismatch.state).toBe("domain_mismatch");
     expect(mismatch.submit).toBe(false);
-    const none = await box.db.query("select 1 from risk_authorization");
+    const none = await box.db.query("select 1 from risk_authorization where intent_id <> 'hold-1'");
     expect(none.rowCount).toBe(0);
     const noLeg = await box.db.query("select 1 from exit_leg");
     expect(noLeg.rowCount).toBe(0);
@@ -786,7 +803,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     expect(first.mint).toBe(mint);
     expect(first.submit).toBe(false);
     const firstSig = await box.db.query<{ signature: string; intent_id: string }>(
-      "select intent_id, signature from risk_authorization where signature is not null",
+      "select intent_id, signature from risk_authorization where signature is not null and intent_id <> 'hold-1'",
     );
     expect(firstSig.rows[0]?.intent_id).toBe("exit-leg:hold-1:1");
     await quoteExit(box.db, box.exec, {
@@ -803,7 +820,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     expect(second.mint).toBe(mint);
     expect(second.submit).toBe(false);
     const sigs = await box.db.query<{ intent_id: string }>(
-      "select intent_id from risk_authorization where signature is not null order by intent_id",
+      "select intent_id from risk_authorization where signature is not null and intent_id <> 'hold-1' order by intent_id",
     );
     expect(sigs.rows.map((row) => row.intent_id)).toEqual([
       "exit-leg:hold-1:1",

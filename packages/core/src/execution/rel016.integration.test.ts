@@ -156,7 +156,14 @@ describe.skipIf(!databaseUrl)(
 
     async function holding(
       db: pg.Pool,
-      input: { id: string; mint: string; wallet: string; quantity: number; t0?: Date },
+      input: {
+        id: string;
+        mint: string;
+        wallet: string;
+        quantity: number;
+        t0?: Date;
+        filledAt?: Date;
+      },
     ): Promise<void> {
       await db.query(
         `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
@@ -167,6 +174,31 @@ describe.skipIf(!databaseUrl)(
         `insert into owner_position (mint, reserved, observed_at, holding, quantity)
        values ($1, 0, now(), 'simulated', $2)`,
         [input.mint, input.quantity],
+      );
+      // A quote-backed fill: the signed entry, its recorded quote, and the fill that matches it.
+      const filledAt = input.filledAt ?? new Date();
+      await db.query(
+        `insert into risk_authorization
+         (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at,
+          created_at, signature, signer_status, consumed_at)
+       values ($1, $1, 'hash-' || $1, $2, 'fixture', 0, 0, $3, $3, 'fill-sig-' || $1, 'signed', $3)`,
+        [input.id, input.wallet, filledAt],
+      );
+      await db.query(
+        `insert into simulated_quote
+         (id, intent_id, signature, account, input_mint, output_mint, in_amount, out_amount,
+          other_amount_threshold, quote_observed_at, modeled_fill_at, route, model, provider)
+       values ('quote:' || $1, $1, 'fill-sig-' || $1, $2, 'So11111111111111111111111111111111111111112',
+               $3, 1, $4, $4, $5, $5, 'fixture', 'fixture-v1', 'test')`,
+        [input.id, input.wallet, input.mint, input.quantity, filledAt],
+      );
+      await db.query(
+        `insert into cash_entry
+           (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at,
+            quote_observed_at, modeled_fill_at)
+         values ($1, $1, 'fill-' || $1, 'fill', $2, 'quantity=simulated provenance=quote',
+                 'simulated', $3, $3, $3)`,
+        [input.id, input.quantity, filledAt],
       );
       if (input.t0) {
         await db.query(
@@ -296,13 +328,8 @@ describe.skipIf(!databaseUrl)(
       const box = await fresh("fomo_r16_legs");
       const { wallet } = walletKey();
       const mint = MINTS[1] ?? "";
+      // The holding helper records the entry's signed authorization (fill-sig-pos-1).
       await holding(box.db, { id: "pos-1", mint, wallet, quantity: 10 });
-      await signedAuthorization(box.db, {
-        intentId: "pos-1",
-        reservationId: "pos-1",
-        wallet,
-        signature: "sig-entry",
-      });
       // The entry's signed authorization cannot be borrowed as an exit leg.
       await expect(reserveExitLeg(box.exec, "pos-1", 10, "pos-1")).rejects.toThrow(/belong/);
       await expect(reserveExitLeg(box.exec, "pos-1", 10, "exit-leg:pos-1:")).rejects.toThrow(
@@ -447,15 +474,8 @@ describe.skipIf(!databaseUrl)(
         wallet,
         quantity: 10,
         t0: filledAt,
+        filledAt,
       });
-      await box.db.query(
-        `insert into cash_entry
-           (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at,
-            quote_observed_at, modeled_fill_at)
-         values ('pos-young', 'pos-young', 'fill-young', 'fill', 10,
-                 'quantity=simulated provenance=quote', 'simulated', $1, $1, $1)`,
-        [filledAt],
-      );
       await runExecutorOnce(box.exec, { now: new Date(), clients });
       expect(await legs()).toEqual([]);
       const later = new Date(Date.now() + 61 * 60_000);
@@ -475,6 +495,36 @@ describe.skipIf(!databaseUrl)(
       expect(next.mint).toBe(fresh2);
       expect(next.state).toBe("submission_boundary_held");
       expect(await legs()).toEqual(["exit-leg:pos-young:1"]);
+      // A legacy executor-written fill whose note claims provenance=quote, with no recorded
+      // quote: it starts no exit, the leg is refused, and the holding keeps its exposure.
+      const legacyMint = MINTS[0] ?? "";
+      await box.db.query(
+        `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
+         values ('pos-legacy', $1, 'simulated_holding', 5, now(), $2)`,
+        [legacyMint, wallet],
+      );
+      await box.db.query(
+        `insert into owner_position (mint, reserved, observed_at, holding, quantity)
+         values ($1, 0, now(), 'simulated', 10)`,
+        [legacyMint],
+      );
+      await box.db.query(
+        `insert into cash_entry
+           (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at,
+            quote_observed_at, modeled_fill_at)
+         values ('pos-legacy', 'pos-legacy', 'fill-legacy', 'fill', 10,
+                 'quantity=simulated provenance=quote', 'simulated', $1, $1, $1)`,
+        [new Date(Date.now() - 2 * 60 * 60_000)],
+      );
+      await runExecutorOnce(box.exec, { now: later, clients });
+      expect((await legs()).filter((id) => id.includes("pos-legacy"))).toEqual([]);
+      await expect(reserveExitLeg(box.exec, "pos-legacy", 10)).rejects.toThrow(
+        /no quote-backed fill/,
+      );
+      const kept = await box.db.query(
+        "select 1 from risk_reservation where id = 'pos-legacy' and purpose = 'simulated_holding'",
+      );
+      expect(kept.rowCount).toBe(1);
     });
 
     it("qualifies, reclaims, signs, quotes and settles through the services", async () => {

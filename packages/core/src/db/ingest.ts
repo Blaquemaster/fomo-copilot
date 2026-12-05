@@ -1895,6 +1895,17 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         if mint is null then
           raise exception 'no position for %', p_position using errcode = '42501';
         end if;
+        -- Only a quote-backed fill can be sold: the fill row must match a recorded quote for the same
+        -- intent, signed with the authorization's signature. A note that says provenance=quote is not
+        -- proof (a pre-REL-017 executor could write any note), so a legacy fill keeps its exposure.
+        if not exists (
+          select 1 from cash_entry c
+          join simulated_quote q on q.intent_id = c.intent_id and q.out_amount = c.amount
+          join risk_authorization a on a.intent_id = c.intent_id and a.signature = q.signature
+          where c.intent_id = p_position and c.kind = 'fill' and c.quantity_kind = 'simulated'
+        ) then
+          raise exception 'no quote-backed fill for %', p_position using errcode = '42501';
+        end if;
         select id, quantity into open_id, reserved from exit_leg
         where position_id = p_position and state in ('reserved', 'signed')
         order by recorded_at
@@ -1938,6 +1949,17 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         for update;
         if mint is null then
           raise exception 'no position for %', p_position using errcode = '42501';
+        end if;
+        -- Only a quote-backed fill can be sold: the fill row must match a recorded quote for the same
+        -- intent, signed with the authorization's signature. A note that says provenance=quote is not
+        -- proof (a pre-REL-017 executor could write any note), so a legacy fill keeps its exposure.
+        if not exists (
+          select 1 from cash_entry c
+          join simulated_quote q on q.intent_id = c.intent_id and q.out_amount = c.amount
+          join risk_authorization a on a.intent_id = c.intent_id and a.signature = q.signature
+          where c.intent_id = p_position and c.kind = 'fill' and c.quantity_kind = 'simulated'
+        ) then
+          raise exception 'no quote-backed fill for %', p_position using errcode = '42501';
         end if;
         -- A leg id names this position's exit. It cannot borrow another intent's id (for example
         -- the signed entry), because settlement looks for the signed authorization of the leg id.
@@ -2581,6 +2603,8 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'grant execute on function reserve_exit_leg(text, double precision) to fomo_exec';
           execute 'grant execute on function reserve_exit_leg(text, double precision, text) to fomo_exec';
           execute 'grant execute on function book_simulated_holding(text) to fomo_exec';
+          -- Read-only: the exit pass checks that a holding's fill matches a recorded quote.
+          execute 'grant select on table simulated_quote to fomo_exec';
           execute 'revoke execute on function record_fill_marker(text, text, double precision, text, text) from fomo_exec';
           -- Quantities, holdings, cash amounts and checkpoint outcomes are not executor-chosen.
           execute 'revoke update on table cash_entry from fomo_exec';

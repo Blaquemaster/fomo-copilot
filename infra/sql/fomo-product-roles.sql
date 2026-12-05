@@ -166,6 +166,8 @@ GRANT EXECUTE ON FUNCTION apply_simulated_settlement(text, text, double precisio
 GRANT EXECUTE ON FUNCTION reserve_exit_leg(text, double precision) TO fomo_exec;
 GRANT EXECUTE ON FUNCTION reserve_exit_leg(text, double precision, text) TO fomo_exec;
 GRANT EXECUTE ON FUNCTION book_simulated_holding(text) TO fomo_exec;
+-- Read-only: the exit pass checks that a holding's fill matches a recorded quote.
+GRANT SELECT ON TABLE simulated_quote TO fomo_exec;
 REVOKE EXECUTE ON FUNCTION record_fill_marker(text, text, double precision, text, text) FROM fomo_exec;
 GRANT EXECUTE ON FUNCTION apply_execution_receipt(text) TO fomo_exec;
 GRANT EXECUTE ON FUNCTION record_partial_marker(text, text) TO fomo_exec;
