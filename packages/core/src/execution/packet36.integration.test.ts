@@ -261,6 +261,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
 
   it("blocks a second buy of an uncertain mint and account, with no second authorization", async () => {
     const box = await uncertain("fomo_p36_block", MINTS[0] ?? "");
+    await box.db.query("delete from phasec_candidate where mint = $1", [MINTS[0]]);
     await candidate(box.db, MINTS[0] ?? "", box.at(21));
     clock.at = box.at(22).getTime();
     const blocked = await runExecutorOnce(box.exec, {
@@ -313,6 +314,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
       "select execution_state from completion_decision",
     );
     expect(decision.rows.some((row) => row.execution_state === "expired_unfilled")).toBe(true);
+    await box.db.query("delete from phasec_candidate where mint = $1", [MINTS[0]]);
     const freshRun = await candidate(box.db, MINTS[0] ?? "", at(250));
     clock.at = at(260).getTime();
     const next = await runExecutorOnce(box.exec, { now: at(260), clients: clients(s) });
