@@ -530,12 +530,15 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
     );
     expect(accounted.rows[0]?.detail).toBe("second_wave");
     await pool.query(
-      "insert into risk_reservation (id, mint, purpose, amount, created_at) values ('exec:candidate:wave',$1,'entry',5,$2)",
+      `insert into risk_reservation
+         (id, mint, purpose, amount, created_at, account)
+       values ('exec:candidate:wave',$1,'entry',5,$2,'wave-settled')`,
       [waveMint, waveNow],
     );
     await pool.query(
-      `insert into risk_reservation (id, mint, purpose, amount, created_at)
-       values ('uncertain-wave',$1,'entry',5,$2)`,
+      `insert into risk_reservation
+         (id, mint, purpose, amount, created_at, account)
+       values ('uncertain-wave',$1,'entry',5,$2,'wave-uncertain')`,
       [waveMint, waveNow],
     );
     await pool.query(

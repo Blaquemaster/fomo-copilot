@@ -27,6 +27,14 @@ import {
   primaryReport,
 } from "../evaluation/primary.js";
 import { entryClock, entryTiming } from "../execution/entryWindow.js";
+import { PRIMARY_CLUSTER, PRIMARY_EXECUTION_DOMAIN } from "../execution/exposure.js";
+import {
+  executionBoundary,
+  LIVE_FEE_RESERVE_LAMPORTS,
+  readFeeFunding,
+  type FeeFundingRpc,
+} from "../execution/feeFunding.js";
+import { maySubmitToNetwork } from "../execution/contract.js";
 import { EXIT_RENEW_MS } from "../execution/exitLease.js";
 import {
   FROZEN_LIST_VERSION,
@@ -117,7 +125,13 @@ async function writeLeg(
 
 export async function runExecutorOnce(
   pool: pg.Pool,
-  input: { now: Date; clock?: () => Date; clients: ExecutorClients | null },
+  input: {
+    now: Date;
+    clock?: () => Date;
+    clients: ExecutorClients | null;
+    /** Funding reader for the live-submission boundary. Omitted means the balance is unknown. */
+    feeFunding?: FeeFundingRpc;
+  },
 ): Promise<ServiceReport> {
   if (!input.clients) {
     return {
@@ -182,7 +196,7 @@ export async function runExecutorOnce(
          on conflict (intent_id, stage) do nothing`,
         [exitRun, workerId, input.now],
       );
-      return signSwap(pool, input.clients, input.now, {
+      return signSwap(pool, input.clients, input.now, input.feeFunding, {
         mint: exitMint,
         purpose: "exit",
         side: "sell",
@@ -207,7 +221,18 @@ export async function runExecutorOnce(
        and recorded_only = false
        and not exists (
          select 1 from workflow_step w
-         where w.mint = c.mint and w.step = 'execution' and w.state <> 'claimed'
+         where w.run_id = 'exec:candidate:' || c.id::text
+           and w.step = 'execution'
+           and w.state <> 'claimed'
+       )
+       and not exists (
+         select 1 from risk_reservation r
+         where r.mint = c.mint
+           and r.execution_domain = $3
+           and r.cluster = $4
+           and r.account = $5
+           and r.purpose in ('entry', 'simulated_holding')
+           and r.id <> 'exec:candidate:' || c.id::text
        )
        and not exists (
          select 1 from execution_checkpoint k
@@ -230,7 +255,7 @@ export async function runExecutorOnce(
        )
      order by pass_at asc
      limit 1`,
-    [workerId, mode],
+    [workerId, mode, PRIMARY_EXECUTION_DOMAIN, PRIMARY_CLUSTER, input.clients.signerWallet],
   );
   const row = found.rows[0];
   if (!row) {
@@ -619,15 +644,18 @@ export async function runExecutorOnce(
           txMessageBase64,
           wallet: input.clients.signerWallet,
           reservationUsd: 5,
-          entryDeadline:
-            (
-              await pool.query<{ entry_deadline: Date }>(
-                "select entry_deadline from frozen_enrollment where id = $1",
-                [runId],
-              )
-            ).rows[0]?.entry_deadline?.getTime() ?? null,
         })
       : { ok: false as const, reason: "not_admitted" };
+  if (!entryAuthorized.ok && entryAuthorized.reason === "exposure_open") {
+    return {
+      service: "executor",
+      state: "exposure_open",
+      mint: row.mint,
+      policyVersion: POLICY_VERSION,
+      submit: false,
+      latencyMs: null,
+    };
+  }
   let signed: SignResult;
   if (attemptExists(entryAuthorized)) {
     // The attempt identity is durable before the signing request leaves.
@@ -736,7 +764,17 @@ export async function runExecutorOnce(
       latencyMs: null,
     };
   }
-  if (signed.submit !== false || placed.sent !== false) {
+  const funding = await readFeeFunding(
+    input.feeFunding ?? { getBalanceLamports: () => Promise.resolve(null) },
+    input.clients.signerWallet,
+    LIVE_FEE_RESERVE_LAMPORTS,
+  );
+  const boundary = executionBoundary({
+    feeCapOk: true,
+    funding,
+    liveSubmission: maySubmitToNetwork(),
+  });
+  if (signed.submit !== false || placed.sent !== false || boundary.submit !== false) {
     throw new Error("submission boundary refused");
   }
   const times = decisionTimes({
@@ -774,6 +812,7 @@ export async function runExecutorOnce(
       `${signed.reason}:decision_to_sign_ms=${latencyMs}`,
     ],
     ["reconciliation", "held", "submission_boundary_held"],
+    ["fee_funding", boundary.ready ? "ready" : boundary.reason, "live_execution=disabled"],
     ["ledger", signed.ok ? "authorized" : "unavailable", runId],
   ] as const;
   const client = await pool.connect();
@@ -1626,6 +1665,7 @@ async function signSwap(
   pool: pg.Pool,
   clients: ExecutorClients,
   now: Date,
+  feeFunding: FeeFundingRpc | undefined,
   input: {
     mint: string;
     purpose: "exit";
@@ -1760,7 +1800,19 @@ async function signSwap(
         submit: false,
       };
     }
-    if (signed.submit !== false) throw new Error("submission boundary refused");
+    const exitFunding = await readFeeFunding(
+      feeFunding ?? { getBalanceLamports: () => Promise.resolve(null) },
+      clients.signerWallet,
+      LIVE_FEE_RESERVE_LAMPORTS,
+    );
+    const exitBoundary = executionBoundary({
+      feeCapOk: true,
+      funding: exitFunding,
+      liveSubmission: maySubmitToNetwork(),
+    });
+    if (signed.submit !== false || exitBoundary.submit !== false) {
+      throw new Error("submission boundary refused");
+    }
     const latencyMs = Math.max(0, Date.now() - decisionAt);
     const client = await pool.connect();
     try {

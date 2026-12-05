@@ -4,6 +4,7 @@ import { timingSafeEqual } from "node:crypto";
 import type pg from "pg";
 
 import { ENTRY_DEADLINE_MS } from "./entryWindow.js";
+import { exposureKey, PRIMARY_CLUSTER, PRIMARY_EXECUTION_DOMAIN } from "./exposure.js";
 import { readRiskMode, type RiskMode } from "./ledger.js";
 import { hashMessage } from "./message.js";
 import { reviewSwapMessage, type SwapTerms } from "./swapReview.js";
@@ -52,7 +53,7 @@ export interface AuthorizationStore {
       amount: number;
     };
     authorization: DurableAuthorization;
-  }): Promise<"created" | "exists">;
+  }): Promise<"created" | "exists" | "exposure">;
   consume(
     intentId: string,
     txHash: string,
@@ -227,6 +228,7 @@ export async function authorizeIntent(
     authorization: issued.authorization,
   });
   if (saved === "exists") return { ok: false, reason: "single_intent" };
+  if (saved === "exposure") return { ok: false, reason: "exposure_open" };
   return {
     ok: true,
     txHash: issued.authorization.txHash,
@@ -270,9 +272,17 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
   private rows = new Map<string, MemoryGrant>();
   private held = new Map<string, number>();
   private enrollmentT0s = new Map<string, number>();
+  private exposures = new Map<string, string>();
+  private readonly executionDomain: string;
+  private readonly cluster: string;
 
-  constructor(control: RiskControl | null) {
+  constructor(
+    control: RiskControl | null,
+    exposure?: { executionDomain?: string; cluster?: string },
+  ) {
     this.controlRow = control;
+    this.executionDomain = exposure?.executionDomain ?? PRIMARY_EXECUTION_DOMAIN;
+    this.cluster = exposure?.cluster ?? PRIMARY_CLUSTER;
   }
 
   setControl(control: RiskControl | null): void {
@@ -302,12 +312,33 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
   releaseReservation(intentId: string): void {
     this.reserved -= this.held.get(intentId) ?? 0;
     this.held.delete(intentId);
+    for (const [key, holder] of this.exposures) {
+      if (holder === intentId) this.exposures.delete(key);
+    }
   }
 
   save(input: {
-    reservation: { amount: number };
+    reservation: {
+      id: string;
+      mint: string;
+      purpose: "entry" | "exit" | "reconciliation";
+      amount: number;
+    };
     authorization: DurableAuthorization;
-  }): Promise<"created" | "exists"> {
+  }): Promise<"created" | "exists" | "exposure"> {
+    if (input.reservation.purpose === "entry") {
+      const key = exposureKey({
+        executionDomain: this.executionDomain,
+        cluster: this.cluster,
+        account: input.authorization.wallet,
+        mint: input.reservation.mint,
+      });
+      const holder = this.exposures.get(key);
+      if (holder !== undefined && holder !== input.authorization.intentId) {
+        return Promise.resolve("exposure");
+      }
+      this.exposures.set(key, input.authorization.intentId);
+    }
     const existing = this.rows.get(input.authorization.intentId);
     if (existing) {
       const now = input.authorization.expiresAt - AUTHORIZATION_TTL_MS;
@@ -486,7 +517,12 @@ function fromAuthorizationRow(row: AuthorizationRow): DurableAuthorization {
   };
 }
 
-export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationStore {
+export function createPostgresAuthorizationStore(
+  pool: pg.Pool,
+  exposure?: { executionDomain?: string; cluster?: string },
+): AuthorizationStore {
+  const executionDomain = exposure?.executionDomain ?? PRIMARY_EXECUTION_DOMAIN;
+  const cluster = exposure?.cluster ?? PRIMARY_CLUSTER;
   return {
     async enrollmentT0(intentId) {
       const result = await pool.query<{ t0: Date }>(
@@ -519,8 +555,10 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
     },
     async reservedTotal(excludeIntentId) {
       const result = await pool.query<{ total: string }>(
-        "select coalesce(sum(amount), 0)::text as total from risk_reservation where $1::text is null or id <> $1",
-        [excludeIntentId ?? null],
+        `select coalesce(sum(amount), 0)::text as total from risk_reservation
+         where execution_domain = $1 and cluster = $2
+           and ($3::text is null or id <> $3)`,
+        [executionDomain, cluster, excludeIntentId ?? null],
       );
       return Number(result.rows[0]?.total ?? "0");
     },
@@ -574,14 +612,18 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
           // fomo_auth holds INSERT (not UPDATE) on risk_reservation, and an intent's
           // reservation amount is fixed by its purpose, so an existing row is kept as is.
           await client.query(
-            `insert into risk_reservation (id, mint, purpose, amount, created_at)
-             values ($1,$2,$3,$4,now())
+            `insert into risk_reservation
+               (id, mint, purpose, amount, created_at, execution_domain, cluster, account)
+             values ($1,$2,$3,$4,now(),$5,$6,$7)
              on conflict (id) do nothing`,
             [
               input.reservation.id,
               input.reservation.mint,
               input.reservation.purpose,
               input.reservation.amount,
+              executionDomain,
+              cluster,
+              input.authorization.wallet,
             ],
           );
           await client.query(
@@ -598,14 +640,37 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
           await client.query("commit");
           return "created";
         }
+        if (input.reservation.purpose === "entry") {
+          const open = await client.query(
+            `select id from risk_reservation
+             where execution_domain = $1 and cluster = $2 and account = $3 and mint = $4
+               and purpose in ('entry', 'simulated_holding')
+               and id <> $5`,
+            [
+              executionDomain,
+              cluster,
+              input.authorization.wallet,
+              input.reservation.mint,
+              input.authorization.intentId,
+            ],
+          );
+          if ((open.rowCount ?? 0) > 0) {
+            await client.query("rollback");
+            return "exposure";
+          }
+        }
         await client.query(
-          `insert into risk_reservation (id, mint, purpose, amount, created_at)
-           values ($1,$2,$3,$4,now())`,
+          `insert into risk_reservation
+             (id, mint, purpose, amount, created_at, execution_domain, cluster, account)
+           values ($1,$2,$3,$4,now(),$5,$6,$7)`,
           [
             input.reservation.id,
             input.reservation.mint,
             input.reservation.purpose,
             input.reservation.amount,
+            executionDomain,
+            cluster,
+            input.authorization.wallet,
           ],
         );
         await client.query(
@@ -626,7 +691,8 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
           "code" in error &&
           error.code === "23505"
         ) {
-          return "exists";
+          const constraint = "constraint" in error ? String(error.constraint) : "";
+          return constraint === "risk_reservation_exposure_idx" ? "exposure" : "exists";
         }
         throw error;
       } finally {

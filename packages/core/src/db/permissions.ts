@@ -115,7 +115,7 @@ export const PERMISSION_MAP = [
   {
     process: "risk-authorizer",
     role: "fomo_auth",
-    reads: ["risk_control", "risk_reservation", "frozen_enrollment"],
+    reads: ["risk_control", "risk_reservation", "frozen_enrollment.id", "frozen_enrollment.t0"],
     writes: ["risk_reservation", "risk_authorization"],
   },
   {

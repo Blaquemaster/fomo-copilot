@@ -195,4 +195,28 @@ describe("risk authorizer", () => {
       }),
     ).toEqual({ ok: false, reason: "entry_deadline_missing" });
   });
+
+  it("blocks a second entry for the same account and mint without blocking its own intent", async () => {
+    const store = new MemoryAuthorizationStore(control);
+    const txMessage = message();
+    const wallet = encodeBase58(accountFromLabel("wallet"));
+    const open = (intentId: string) => {
+      store.setEnrollment(intentId, 10_000);
+      return authorizeIntent(store, {
+        intentId,
+        mint: "mint-a",
+        purpose: "entry",
+        txMessage,
+        wallet,
+        at: 10_000,
+        entryDeadline: 1,
+        reservationUsd: 5,
+      });
+    };
+    expect((await open("run-a")).ok).toBe(true);
+    expect(await open("run-a")).toEqual({ ok: false, reason: "single_intent" });
+    expect(await open("run-b")).toEqual({ ok: false, reason: "exposure_open" });
+    store.releaseReservation("run-a");
+    expect((await open("run-d")).ok).toBe(true);
+  });
 });

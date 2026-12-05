@@ -1309,6 +1309,20 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     await client.query(
       "alter table risk_authorization add column if not exists entry_deadline timestamptz",
     );
+    await client.query(
+      "alter table risk_reservation add column if not exists execution_domain text not null default 'simulated:primary'",
+    );
+    await client.query(
+      "alter table risk_reservation add column if not exists cluster text not null default 'solana'",
+    );
+    await client.query(
+      "alter table risk_reservation add column if not exists account text not null default ''",
+    );
+    await client.query(`
+      create unique index if not exists risk_reservation_exposure_idx
+      on risk_reservation (execution_domain, cluster, account, mint)
+      where purpose in ('entry', 'simulated_holding')
+    `);
     // Each raw trade event is evidence once, however often the minute sync runs.
     await client.query(
       "alter table raw_market_evidence add column if not exists event_signature text",
@@ -1340,6 +1354,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'grant select, insert, update on table execution_park to fomo_exec';
           execute 'grant select, insert on table frozen_enrollment to fomo_exec';
           execute 'revoke update, delete, truncate on table frozen_enrollment from fomo_exec';
+          execute 'revoke update (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled) on table frozen_enrollment from fomo_exec';
           execute 'grant select, insert, update on table execution_claim to fomo_exec';
           execute 'grant delete on table risk_reservation to fomo_exec';
         end if;
@@ -1352,7 +1367,8 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'revoke insert, update, delete, truncate on table execution_claim from fomo_export';
         end if;
         if exists (select 1 from pg_roles where rolname = 'fomo_auth') then
-          execute 'grant select on table frozen_enrollment to fomo_auth';
+          execute 'revoke select, insert, update, delete, truncate on table frozen_enrollment from fomo_auth';
+          execute 'grant select (id, t0) on table frozen_enrollment to fomo_auth';
         end if;
         if exists (select 1 from pg_roles where rolname = 'fomo_report') then
           execute 'grant select on table frozen_enrollment to fomo_report';

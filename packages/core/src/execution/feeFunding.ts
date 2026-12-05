@@ -31,6 +31,27 @@ export function liveExecutionReady(input: { feeCapOk: boolean; funding: FeeFundi
   return input.feeCapOk && input.funding.ready;
 }
 
+/** Lamports the execution boundary asks the funding gate to cover. */
+export const LIVE_FEE_RESERVE_LAMPORTS = 5_000;
+
+/**
+ * The execution boundary's submission decision. Live submission is held, so a ready
+ * balance is recorded and still does not submit.
+ */
+export function executionBoundary(input: {
+  feeCapOk: boolean;
+  funding: FeeFunding;
+  liveSubmission: false;
+}): { submit: false; ready: boolean; reason: "ready" | "unknown" | "shortfall" } {
+  const ready = liveExecutionReady({ feeCapOk: input.feeCapOk, funding: input.funding });
+  const reason = input.funding.ready
+    ? input.feeCapOk
+      ? "ready"
+      : "shortfall"
+    : input.funding.reason;
+  return { submit: input.liveSubmission, ready, reason };
+}
+
 /**
  * A Solana JSON-RPC `getBalance` reader for `readFeeFunding`. The caller supplies the endpoint;
  * nothing here picks or contacts a default. Any transport error, timeout, RPC error, or response

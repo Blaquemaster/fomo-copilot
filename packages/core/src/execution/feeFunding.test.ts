@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { finalizedUnfilledState } from "../evaluation/primary.js";
-import { liveExecutionReady, readFeeFunding } from "./feeFunding.js";
+import { executionBoundary, liveExecutionReady, readFeeFunding } from "./feeFunding.js";
 
 describe("fee funding", () => {
   it("does not treat an unknown balance as ready, and keeps the fee cap separate", async () => {
@@ -34,6 +34,15 @@ describe("fee funding", () => {
     expect(funded).toEqual({ ready: true, lamports: 9_000 });
     expect(liveExecutionReady({ feeCapOk: false, funding: funded })).toBe(false);
     expect(liveExecutionReady({ feeCapOk: true, funding: funded })).toBe(true);
+    const held = executionBoundary({ feeCapOk: true, funding: funded, liveSubmission: false });
+    expect(held.submit).toBe(false);
+    expect(held.ready).toBe(true);
+    const incomplete = executionBoundary({
+      feeCapOk: true,
+      funding: unknown,
+      liveSubmission: false,
+    });
+    expect(incomplete).toEqual({ submit: false, ready: false, reason: "unknown" });
   });
 });
 
