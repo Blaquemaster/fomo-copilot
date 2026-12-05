@@ -167,7 +167,7 @@ async function handleSign(
     json(response, 400, refused("body"));
     return;
   }
-  let parsed: { intentId?: string; txMessageBase64?: string; replayOnly?: boolean };
+  let parsed: { intentId?: string; txMessageBase64?: string; replayOnly?: boolean; now?: number };
   try {
     parsed = JSON.parse(body) as typeof parsed;
   } catch {
@@ -186,6 +186,7 @@ async function handleSign(
     resolver: input.resolver,
     slot: input.slot,
     replayOnly: parsed.replayOnly === true,
+    now: typeof parsed.now === "number" ? parsed.now : Date.now(),
     consume: async (intentId, txHash, replay) =>
       (await post(
         "/consume",

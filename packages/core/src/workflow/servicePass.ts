@@ -68,6 +68,7 @@ export interface ExecutorClients {
     intentId: string;
     txMessageBase64: string;
     replayOnly?: boolean;
+    now?: number;
   }) => Promise<SignResult>;
   /** Atomic competitor of consumption: invalidates an unconsumed, unsigned authorization. */
   cancel?: (intentId: string) => Promise<{ ok: boolean }>;
@@ -225,11 +226,6 @@ export async function runExecutorOnce(
          select 1 from completion_decision d
          where d.id = 'exec:candidate:' || c.id::text
            and d.execution_state = 'unfilled_paused'
-       )
-       and not exists (
-         select 1 from execution_checkpoint k
-         where k.intent_id = 'exec:candidate:' || c.id::text
-           and k.stage in ('signed', 'submitted', 'ambiguous')
        )
      order by pass_at asc
      limit 1`,
@@ -494,7 +490,12 @@ export async function runExecutorOnce(
       const signer = input.clients;
       const replay = async (): Promise<SignResult | null> => {
         try {
-          return await signer.sign({ intentId: runId, txMessageBase64, replayOnly: true });
+          return await signer.sign({
+            intentId: runId,
+            txMessageBase64,
+            replayOnly: true,
+            now: (input.clock ?? (() => input.now))().getTime(),
+          });
         } catch {
           return null;
         }
@@ -665,7 +666,11 @@ export async function runExecutorOnce(
       };
     }
     try {
-      signed = await input.clients.sign({ intentId: runId, txMessageBase64 });
+      signed = await input.clients.sign({
+        intentId: runId,
+        txMessageBase64,
+        now: (input.clock ?? (() => input.now))().getTime(),
+      });
     } catch {
       // Unknown outcome: keep the reservation and the claim, retry the same request next pass.
       return {
