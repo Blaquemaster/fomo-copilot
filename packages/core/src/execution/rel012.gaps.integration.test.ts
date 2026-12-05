@@ -43,16 +43,20 @@ describe.skipIf(!databaseUrl)("REL-012 review gaps", () => {
   let authPool: pg.Pool | undefined;
 
   afterAll(async () => {
+    if (pool) {
+      await pool
+        .query(
+          `do $$ begin
+             if exists (select 1 from pg_roles where rolname = 'fomo_auth_gap') then
+               execute 'drop owned by fomo_auth_gap';
+             end if;
+           end $$`,
+        )
+        .catch(() => undefined);
+    }
     await authPool?.end();
     await pool?.end();
-    await admin.query(`
-      do $$ begin
-        if exists (select 1 from pg_roles where rolname = 'fomo_auth_gap') then
-          execute 'drop owned by fomo_auth_gap';
-          execute 'drop role fomo_auth_gap';
-        end if;
-      end $$
-    `);
+    await admin.query("drop role if exists fomo_auth_gap").catch(() => undefined);
     await admin.end();
   });
 
@@ -186,14 +190,16 @@ describe.skipIf(!databaseUrl)("REL-012 review gaps", () => {
     delete process.env["WORKER_ID"];
     expect(reclaimed.mint).toBe(exitMint);
 
-    await admin.query(`
-      do $$ begin
-        if exists (select 1 from pg_roles where rolname = 'fomo_auth_gap') then
-          execute 'drop owned by fomo_auth_gap';
-          execute 'drop role fomo_auth_gap';
-        end if;
-      end $$
-    `);
+    await db
+      .query(
+        `do $$ begin
+           if exists (select 1 from pg_roles where rolname = 'fomo_auth_gap') then
+             execute 'drop owned by fomo_auth_gap';
+           end if;
+         end $$`,
+      )
+      .catch(() => undefined);
+    await admin.query("drop role if exists fomo_auth_gap").catch(() => undefined);
     await db.query("create role fomo_auth_gap login password 'password1'");
     await db.query(`grant connect on database ${databaseName} to fomo_auth_gap`);
     await db.query("grant usage on schema public to fomo_auth_gap");
