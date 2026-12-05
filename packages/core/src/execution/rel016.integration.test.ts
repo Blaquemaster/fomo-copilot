@@ -372,7 +372,7 @@ describe.skipIf(!databaseUrl)(
       await expect(insert("fee", -5)).rejects.toThrow(
         /cash amounts are not chosen by the executor/,
       );
-      await insert("fee", 1);
+      await expect(insert("fee", 1)).rejects.toThrow(/cash amounts are not chosen by the executor/);
     });
 
     it("exits a simulated holding at the fixed horizon and does not let a signed leg hold up entries", async () => {
