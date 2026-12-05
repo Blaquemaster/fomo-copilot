@@ -787,6 +787,30 @@ export function scenarioFills(input: {
  * Recoverable value and opportunity return stay unknown. Loss-pause does not
  * treat that unknown as a realized loss. This does not admit or reject a shadow enrollment.
  */
+/**
+ * Spendable cash counts each intent once. A simulated holding reservation is the committed
+ * cash; its cost leg is the same commitment, not a second subtraction. Token inventory is
+ * not cash. Dropping the reservation early would leave the whole bankroll spendable.
+ */
+export function spendableCash(input: {
+  bankroll: number;
+  reservations: readonly { id: string; purpose: string; amount: number }[];
+  costs: readonly { intentId: string; amount: number }[];
+}): number {
+  const committed = new Map<string, number>();
+  for (const row of input.reservations) {
+    if (row.purpose === "entry" || row.purpose === "simulated_holding" || row.purpose === "exit") {
+      committed.set(row.id, Number(row.amount));
+    }
+  }
+  for (const cost of input.costs) {
+    if (!committed.has(cost.intentId)) committed.set(cost.intentId, Number(cost.amount));
+  }
+  let held = 0;
+  for (const amount of committed.values()) held += amount;
+  return input.bankroll - held;
+}
+
 export function valueUnresolvedFill(input: {
   bankroll: number;
   notional: number;

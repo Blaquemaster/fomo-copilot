@@ -15,11 +15,11 @@ diagnostic-start
 diagnostic-stop
 migrate
 
-backup, promote, diagnostic-start and migrate pass /etc/fomo/production.env to containers. The
-helper refuses that file when it is not root-owned, when it sets AUTOBUY_LIVE_CONFIRMED,
-AUTHORIZER_TOKEN, any SIGNER_* variable, SIGNING_KEY or WALLET_PRIVATE_KEY, or when it sets
-AUTOBUY_MODE to anything other than off or dry_run. install-rollback refuses rollback sources
-that are not root-owned.
+backup, promote, preflight, report, diagnostic-start and migrate write a per-command env
+allowlist. Bare names are not copied. Duplicate keys and signer settings are refused.
+Backups are age ciphertext under /var/lib/fomo/backups, root-owned mode 0700, files mode 0600.
+The role dump keeps passwords inside that ciphertext and is not written with --no-role-passwords.
+Nothing from the backup is placed in the deploy home.
 
 promote, diagnostic-start and migrate pull ghcr.io/blaquemaster/fomo-copilot/ingestor@<digest>
 from the root-owned authorization manifest. A release with pushed:false needs the separately

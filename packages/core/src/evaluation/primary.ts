@@ -59,9 +59,23 @@ export function evaluationRunner(input: {
   };
 }
 
-/** The frozen comparison is the post-graduation arm. Second wave stays outside it. */
-export function inFrozenComparison(stage: string): boolean {
-  return stage === "post_graduation";
+/**
+ * Frozen-comparison membership. A post_graduation label is not enough: the row also has to
+ * be the frozen list, the frozen policy, and a ready decision. Second wave, unknown stages,
+ * legacy stages, and unrelated runs stay out.
+ */
+export function inFrozenComparison(row: {
+  stage: string | null;
+  listVersion: string | null;
+  policyVersion: string | null;
+  readiness: string | null;
+}): boolean {
+  return (
+    row.stage === "post_graduation" &&
+    row.listVersion === "v3" &&
+    row.policyVersion === "2026-11-28.3" &&
+    row.readiness === "ready"
+  );
 }
 
 export function primaryReport(rows: readonly PrimaryRow[]): {

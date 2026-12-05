@@ -486,8 +486,22 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
       [waveMint],
     );
     expect(waveStage.rows[0]?.detail).toBe("second_wave");
-    expect(inFrozenComparison("second_wave")).toBe(false);
-    expect(inFrozenComparison("post_graduation")).toBe(true);
+    expect(
+      inFrozenComparison({
+        stage: "second_wave",
+        listVersion: "v3",
+        policyVersion: "2026-11-28.3",
+        readiness: "ready",
+      }),
+    ).toBe(false);
+    expect(
+      inFrozenComparison({
+        stage: "post_graduation",
+        listVersion: null,
+        policyVersion: null,
+        readiness: null,
+      }),
+    ).toBe(false);
     expect(
       await recordFillInventory(pool, {
         mint: waveMint,

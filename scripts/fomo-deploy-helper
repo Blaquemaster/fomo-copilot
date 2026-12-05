@@ -30,18 +30,54 @@ root_owned() {
   [[ $((8#$mode & 0022)) -eq 0 ]] || reject "$file is writable by someone other than root"
 }
 
-# --env-file passes every key in the file to the container. Unsetting a variable in this shell
-# does not remove it from the file, so signer or authorizer settings, a live confirmation, or an
-# AUTOBUY_MODE other than off or dry_run there are refused.
-env_file_clean() {
+# Each command gets a new file with only its allowlist. Bare names are not copied, because an
+# env file would inherit them from the process. Duplicate keys and signer settings are refused.
+filtered_env=""
+forbidden_name() {
+  [[ "$1" =~ ^(AUTOBUY_LIVE_CONFIRMED|AUTHORIZER_TOKEN|SIGNER_[A-Z0-9_]*|SIGNING_KEY|WALLET_PRIVATE_KEY)$ ]]
+}
+allowlist_for() {
+  case "$1" in
+    backup) printf '%s' "POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB" ;;
+    promote | migrate | diagnostic-start | preflight | report)
+      printf '%s' "POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB DATABASE_URL HELIUS_API_KEY NODE_ENV"
+      ;;
+    *) printf '%s' "" ;;
+  esac
+}
+write_allowlist_env() {
+  local command=$1 line name value allow
   root_owned "$env_file"
-  if grep -Eq '^[[:space:]]*(export[[:space:]]+)?(AUTOBUY_LIVE_CONFIRMED|AUTHORIZER_TOKEN|SIGNER_[A-Z_]*|SIGNING_KEY|WALLET_PRIVATE_KEY)[[:space:]]*=' "$env_file"; then
-    reject "$env_file carries a signer or authorizer setting or a live confirmation"
-  fi
-  if grep -Eq '^[[:space:]]*(export[[:space:]]+)?AUTOBUY_MODE[[:space:]]*=' "$env_file" &&
-    ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?AUTOBUY_MODE[[:space:]]*=[[:space:]]*"?(off|dry_run)"?[[:space:]]*$' "$env_file"; then
-    reject "$env_file sets AUTOBUY_MODE to something other than off or dry_run"
-  fi
+  allow=" $(allowlist_for "$command") "
+  filtered_env=$(mktemp /run/fomo-allow-XXXXXX)
+  chmod 600 "$filtered_env"
+  declare -A seen=()
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]] && continue
+    if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*$ ]]; then
+      name=${BASH_REMATCH[2]}
+      if forbidden_name "$name"; then
+        reject "bare ${name} would inherit a secret into a container"
+      fi
+      continue
+    fi
+    if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=(.*)$ ]]; then
+      name=${BASH_REMATCH[2]}
+      value=${BASH_REMATCH[3]}
+      if [[ -n "${seen[$name]:-}" ]]; then
+        reject "duplicate key ${name}"
+      fi
+      seen[$name]=1
+      if forbidden_name "$name"; then
+        reject "$env_file carries ${name}"
+      fi
+      if [[ "$allow" == *" ${name} "* ]]; then
+        printf '%s=%s\n' "$name" "$value" >>"$filtered_env"
+      fi
+      continue
+    fi
+    reject "env file line is not a name or an assignment"
+  done <"$env_file"
 }
 
 if [[ "$(id -u)" -ne 0 ]]; then
@@ -101,18 +137,25 @@ case "$command" in
     echo "rehearse targets the existing postgres stack"
     ;;
   backup)
-    env_file_clean
+    write_allowlist_env backup
+    root_owned /etc/fomo/backup-recipient
+    command -v age >/dev/null 2>&1 || reject "age is not installed"
+    recipient=$(tr -d '[:space:]' </etc/fomo/backup-recipient)
+    [[ "$recipient" == age1* ]] || reject "backup recipient is not an age public key"
     stamp=$(date -u +%Y%m%dT%H%M%SZ)
-    install -d -m 750 -o fomo-deploy -g fomo-deploy /home/fomo-deploy/backups
-    docker compose --project-name "$project" --env-file "$env_file" -f "$compose_file" exec -T postgres \
-      pg_dump -U fomo -d fomo -Fc >"/home/fomo-deploy/backups/fomo-${stamp}.dump"
-    docker compose --project-name "$project" --env-file "$env_file" -f "$compose_file" exec -T postgres \
-      pg_dumpall -U fomo --roles-only >"/home/fomo-deploy/backups/fomo-roles-${stamp}.sql"
-    chown fomo-deploy:fomo-deploy "/home/fomo-deploy/backups/fomo-${stamp}.dump" "/home/fomo-deploy/backups/fomo-roles-${stamp}.sql"
-    echo "backup written under /home/fomo-deploy/backups"
+    install -d -m 700 -o root -g root /var/lib/fomo/backups
+    docker compose --project-name "$project" --env-file "$filtered_env" -f "$compose_file" exec -T postgres \
+      pg_dump -U fomo -d fomo -Fc \
+      | age --recipient "$recipient" --output "/var/lib/fomo/backups/fomo-${stamp}.dump.age"
+    docker compose --project-name "$project" --env-file "$filtered_env" -f "$compose_file" exec -T postgres \
+      pg_dumpall -U fomo --roles-only \
+      | age --recipient "$recipient" --output "/var/lib/fomo/backups/fomo-roles-${stamp}.sql.age"
+    chown root:root "/var/lib/fomo/backups/fomo-${stamp}.dump.age" "/var/lib/fomo/backups/fomo-roles-${stamp}.sql.age"
+    chmod 600 "/var/lib/fomo/backups/fomo-${stamp}.dump.age" "/var/lib/fomo/backups/fomo-roles-${stamp}.sql.age"
+    echo "backup written under /var/lib/fomo/backups"
     ;;
   promote)
-    env_file_clean
+    write_allowlist_env "$command"
     ref="ghcr.io/blaquemaster/fomo-copilot/ingestor@${manifest_digest}"
     docker pull "$ref"
     cat >/etc/fomo/ingestor-image.yml <<EOF
@@ -123,9 +166,9 @@ services:
 EOF
     chmod 644 /etc/fomo/ingestor-image.yml
     chown root:root /etc/fomo/ingestor-image.yml
-    docker compose --project-name "$project" --env-file "$env_file" -f "$compose_file" -f /etc/fomo/ingestor-image.yml \
+    docker compose --project-name "$project" --env-file "$filtered_env" -f "$compose_file" -f /etc/fomo/ingestor-image.yml \
       stop screener alerter
-    docker compose --project-name "$project" --env-file "$env_file" -f "$compose_file" -f /etc/fomo/ingestor-image.yml \
+    docker compose --project-name "$project" --env-file "$filtered_env" -f "$compose_file" -f /etc/fomo/ingestor-image.yml \
       up -d --no-deps --no-build --pull never ingestor
     echo "promoted ${ref}"
     ;;
@@ -140,18 +183,20 @@ EOF
     echo "rollback controller installed from the root-owned source"
     ;;
   preflight)
+    write_allowlist_env preflight
     bash /usr/local/lib/fomo/host/scripts/preflight.sh --live \
       --accepted /etc/fomo/preflight-accepted.json \
       --project "$project" \
-      --env-file "$env_file" \
+      --env-file "$filtered_env" \
       --file "$compose_file" \
       --service ingestor \
       --shadow-user fomo_shadow
     ;;
   report)
+    write_allowlist_env report
     bash /usr/local/lib/fomo/host/scripts/cutover-report.sh \
       --project "$project" \
-      --env-file "$env_file" \
+      --env-file "$filtered_env" \
       --file "$compose_file" \
       --approved-image "$manifest_digest" \
       --require-image
@@ -168,7 +213,7 @@ EOF
     if docker ps --filter "name=^/${diagnostic_name}$" --format '{{.Names}}' | grep -qx "$diagnostic_name"; then
       reject "diagnostic is already running"
     fi
-    env_file_clean
+    write_allowlist_env "$command"
     ref="ghcr.io/blaquemaster/fomo-copilot/ingestor@${manifest_digest}"
     docker pull "$ref"
     docker rm -f "$diagnostic_name" >/dev/null 2>&1 || true
@@ -177,7 +222,7 @@ EOF
       --label com.docker.compose.project=fomo-copilot \
       --label com.docker.compose.service=diagnostic \
       --label fomo.runtime=diagnostic \
-      --env-file "$env_file" \
+      --env-file "$filtered_env" \
       -e AUTOBUY_MODE=dry_run \
       -e BSC_INGEST=off \
       --entrypoint node \
@@ -196,7 +241,7 @@ EOF
     ;;
   migrate)
     [[ "$postgres_present" == "present" && "$volume_present" == "yes" ]] || reject "the fixed postgres container or volume is not the existing one"
-    env_file_clean
+    write_allowlist_env "$command"
     ref="ghcr.io/blaquemaster/fomo-copilot/ingestor@${manifest_digest}"
     docker pull "$ref"
     docker rm -f fomo-copilot-migrate >/dev/null 2>&1 || true
@@ -205,7 +250,7 @@ EOF
       --label com.docker.compose.project=fomo-copilot \
       --label com.docker.compose.service=migrate \
       --label fomo.runtime=migrate \
-      --env-file "$env_file" \
+      --env-file "$filtered_env" \
       -e AUTOBUY_MODE=dry_run \
       -e BSC_INGEST=off \
       --entrypoint node \

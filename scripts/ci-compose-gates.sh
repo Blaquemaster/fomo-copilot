@@ -1086,6 +1086,18 @@ set -e
 test "$wrong_code" -ne 0
 test "$missing_handoff_code" -ne 0
 echo "$wrong_log" | grep -q "different run"
+set +e
+unbound=$(bash scripts/verify-release-handoff.sh \
+  --archive "$root/release-oci.tar" \
+  --handoff "$root/release-handoff.json" \
+  --run-id "${GITHUB_RUN_ID:-local}" \
+  --artifact-id 999 2>&1)
+unbound_code=$?
+set -e
+test "$unbound_code" -ne 0
+echo "$unbound" | grep -q "not bound"
+echo "deploy helper env harness"
+bash scripts/test-deploy-helper-env.sh
 rm -f "$tampered"
 docker pull "127.0.0.1:5000/fomo-ingestor@${recorded_digest}"
 echo "digest-pinned pull matches ${recorded_digest}"

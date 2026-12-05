@@ -132,6 +132,33 @@ export async function runExecutorOnce(
   );
   const exitMint = openExit.rows[0]?.mint;
   if (exitMint && mode !== "signing_halt") {
+    const exitRun = `exit:${exitMint}`;
+    await pool.query(
+      `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
+       values ($1,'reserved',$2,'none',$3)
+       on conflict (intent_id, stage) do nothing`,
+      [exitRun, workerId, input.now],
+    );
+    const exitHolder = await pool.query<{ worker_id: string }>(
+      `select worker_id from execution_checkpoint where intent_id = $1 and stage = 'reserved'`,
+      [exitRun],
+    );
+    const exitClaim = claimWork({
+      holder: exitHolder.rows[0]?.worker_id ?? null,
+      workerId,
+      leaseExpired: false,
+      outcome: "none",
+    });
+    if (!exitClaim.ok) {
+      return {
+        service: "executor",
+        state: exitClaim.reason,
+        mint: exitMint,
+        policyVersion: null,
+        submit: false,
+        latencyMs: null,
+      };
+    }
     return signSwap(pool, input.clients, input.now, {
       mint: exitMint,
       purpose: "exit",
@@ -508,14 +535,15 @@ async function parkBlocked(
  * reason and stops blocking. A new block opens a new row.
  */
 export async function resolveDueParks(pool: pg.Pool, mode: RiskMode, now: Date): Promise<number> {
+  // A past retry time does not clear the block. The recorded condition has to be gone too.
   const resolved = await pool.query(
     `update execution_park
      set resolved_at = $1
      where resolved_at is null
-       and (
-         (retry_when = 'control_leaves_signing_halt' and $2 <> 'signing_halt')
-         or (retry_when <> 'control_leaves_signing_halt' and (retry_at is null or retry_at <= $1))
-       )`,
+       and retry_at is not null
+       and retry_at <= $1
+       and retry_when = 'control_leaves_signing_halt'
+       and $2 <> 'signing_halt'`,
     [now, mode],
   );
   return resolved.rowCount ?? 0;
@@ -567,11 +595,6 @@ export async function settleSimulatedFills(pool: pg.Pool, now: Date): Promise<nu
       await client.query(
         `update risk_reservation set purpose = 'simulated_holding' where id = $1 and purpose = 'entry'`,
         [row.id],
-      );
-      await client.query(
-        `update owner_position set reserved = reserved + $2, observed_at = $3
-         where mint = $1 and holding = 'simulated'`,
-        [row.mint, Number(row.amount), now],
       );
       await client.query("commit");
     } catch (error) {
@@ -1040,11 +1063,23 @@ export async function runEvaluationOnce(pool: pg.Pool): Promise<{
   assumptionsVersion: string;
   enrolled: number;
 }> {
-  const all = await pool.query<{ id: string; stage: string | null }>(
-    `select id, stage from completion_decision`,
-  );
-  // Only decisions recorded as post_graduation enter the frozen comparison.
-  const decisions = { rows: all.rows.filter((row) => inFrozenComparison(row.stage ?? "")) };
+  const all = await pool.query<{
+    id: string;
+    stage: string | null;
+    list_version: string | null;
+    policy_version: string | null;
+    readiness: string | null;
+  }>(`select id, stage, list_version, policy_version, readiness from completion_decision`);
+  const decisions = {
+    rows: all.rows.filter((row) =>
+      inFrozenComparison({
+        stage: row.stage,
+        listVersion: row.list_version,
+        policyVersion: row.policy_version,
+        readiness: row.readiness,
+      }),
+    ),
+  };
   const report = primaryReport(
     decisions.rows.map(() => ({ enrolled: true, filled: false, outcome: null })),
   );

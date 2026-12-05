@@ -9,20 +9,15 @@ export interface MinuteObservation {
 }
 
 /**
- * True only when the trade stream was subscribed and the ingestor reported itself connected
- * after the minute ended. Otherwise a quiet minute is unknown, not volume 0.
+ * Connection after a minute ends is not mint or venue coverage. Without that evidence a
+ * minute stays a gap and volume stays null, including when the trade stream is subscribed.
  */
 export async function minuteObserved(
-  pool: pg.Pool,
-  minuteEnd: Date,
-  observation: MinuteObservation,
+  _pool: pg.Pool,
+  _minuteEnd: Date,
+  _observation: MinuteObservation,
 ): Promise<boolean> {
-  if (!observation.tradesSubscribed) return false;
-  const status = await pool.query<{ live: boolean }>(
-    `select state = 'connected' and updated_at >= $1 as live from ingest_status where id = 1`,
-    [minuteEnd],
-  );
-  return status.rows[0]?.live === true;
+  return false;
 }
 
 /**

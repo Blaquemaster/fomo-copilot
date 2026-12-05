@@ -61,6 +61,11 @@ jobs:
           if (String(doc.workflow_run?.id) !== runId) fail("artifact is from a different run");
           if (doc.name !== "release-oci") fail("artifact is not release-oci");
           if (doc.expired) fail("artifact is expired");
+          if (!doc.archive_download_url) fail("artifact download url is missing");
+          if (!/^sha256:[0-9a-f]{64}$/.test(doc.digest ?? "")) fail("artifact digest is missing");
+          if (!/^[0-9a-f]{40}$/.test(doc.workflow_run?.head_sha ?? "")) {
+            fail("artifact run commit is missing");
+          }
           JS
 
       - name: Download that artifact
@@ -69,11 +74,15 @@ jobs:
           PUBLISH_ARTIFACT: ${{ inputs.artifact_id }}
         run: |
           set -euo pipefail
+          url=$(node --input-type=module -e "import {readFileSync} from 'node:fs'; process.stdout.write(JSON.parse(readFileSync('artifact.json','utf8')).archive_download_url)")
           curl -fsSL \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             -o release-oci.zip \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts/${PUBLISH_ARTIFACT}/zip"
+            "$url"
+          expected=$(node --input-type=module -e "import {readFileSync} from 'node:fs'; process.stdout.write(JSON.parse(readFileSync('artifact.json','utf8')).digest)")
+          actual=sha256:$(sha256sum release-oci.zip | awk '{print $1}')
+          test "$actual" = "$expected"
           unzip -o release-oci.zip
           test -s release-oci.tar
           test -s release-handoff.json
