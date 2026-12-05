@@ -1266,6 +1266,17 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       "create index if not exists execution_park_open_idx on execution_park (mint) where resolved_at is null",
     );
     await client.query("alter table completion_decision add column if not exists stage text");
+    // Each raw trade event is evidence once, however often the minute sync runs.
+    await client.query(
+      "alter table raw_market_evidence add column if not exists event_signature text",
+    );
+    await client.query(
+      "alter table raw_market_evidence add column if not exists event_index integer",
+    );
+    await client.query(
+      `create unique index if not exists raw_market_evidence_event_idx
+       on raw_market_evidence (event_signature, event_index)`,
+    );
     await client.query(
       "alter table owner_position add column if not exists holding text not null default 'none'",
     );

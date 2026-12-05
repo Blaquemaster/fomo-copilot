@@ -783,11 +783,6 @@ export function scenarioFills(input: {
 }
 
 /**
- * An unresolved fill is not equity. The $20 is unavailable for a new entry.
- * Recoverable value and opportunity return stay unknown. Loss-pause does not
- * treat that unknown as a realized loss. This does not admit or reject a shadow enrollment.
- */
-/**
  * Spendable cash counts each intent once. A simulated holding reservation is the committed
  * cash; its cost leg is the same commitment, not a second subtraction. Token inventory is
  * not cash. Dropping the reservation early would leave the whole bankroll spendable.
@@ -811,6 +806,11 @@ export function spendableCash(input: {
   return input.bankroll - held;
 }
 
+/**
+ * An unresolved fill is not equity. The $20 is unavailable for a new entry.
+ * Recoverable value and opportunity return stay unknown. Loss-pause does not
+ * treat that unknown as a realized loss. This does not admit or reject a shadow enrollment.
+ */
 export function valueUnresolvedFill(input: {
   bankroll: number;
   notional: number;

@@ -33,13 +33,27 @@ root_owned() {
 # Each command gets a new file with only its allowlist. Bare names are not copied, because an
 # env file would inherit them from the process. Duplicate keys and signer settings are refused.
 filtered_env=""
+dump_part=""
+roles_part=""
+# The filtered env holds database passwords and partial backups are not backups: neither outlives the helper.
+cleanup() {
+  rm -f -- ${filtered_env:+"$filtered_env"} ${dump_part:+"$dump_part"} ${roles_part:+"$roles_part"}
+}
+trap cleanup EXIT
 forbidden_name() {
   [[ "$1" =~ ^(AUTOBUY_LIVE_CONFIRMED|AUTHORIZER_TOKEN|SIGNER_[A-Z0-9_]*|SIGNING_KEY|WALLET_PRIVATE_KEY)$ ]]
 }
+# docker compose interpolates the whole protected compose file for every compose command, so a
+# compose command needs every ${VAR:?} the file requires, even for a service it does not touch.
+# Those values only fill the file; containers still get only their own environment: entries.
+compose_keys="POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB INGEST_ROLE_PASSWORD INGEST_DATABASE_URL"
 allowlist_for() {
   case "$1" in
-    backup) printf '%s' "POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB" ;;
-    promote | migrate | diagnostic-start | preflight | report)
+    backup) printf '%s' "$compose_keys" ;;
+    promote | preflight | report)
+      printf '%s' "$compose_keys DATABASE_URL HELIUS_API_KEY NODE_ENV"
+      ;;
+    migrate | diagnostic-start)
       printf '%s' "POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB DATABASE_URL HELIUS_API_KEY NODE_ENV"
       ;;
     *) printf '%s' "" ;;
@@ -144,14 +158,29 @@ case "$command" in
     [[ "$recipient" == age1* ]] || reject "backup recipient is not an age public key"
     stamp=$(date -u +%Y%m%dT%H%M%SZ)
     install -d -m 700 -o root -g root /var/lib/fomo/backups
-    docker compose --project-name "$project" --env-file "$filtered_env" -f "$compose_file" exec -T postgres \
-      pg_dump -U fomo -d fomo -Fc \
-      | age --recipient "$recipient" --output "/var/lib/fomo/backups/fomo-${stamp}.dump.age"
-    docker compose --project-name "$project" --env-file "$filtered_env" -f "$compose_file" exec -T postgres \
-      pg_dumpall -U fomo --roles-only \
-      | age --recipient "$recipient" --output "/var/lib/fomo/backups/fomo-roles-${stamp}.sql.age"
-    chown root:root "/var/lib/fomo/backups/fomo-${stamp}.dump.age" "/var/lib/fomo/backups/fomo-roles-${stamp}.sql.age"
-    chmod 600 "/var/lib/fomo/backups/fomo-${stamp}.dump.age" "/var/lib/fomo/backups/fomo-roles-${stamp}.sql.age"
+    # Ciphertext is written under a partial name with mode 0600 and only renamed into place after
+    # both dumps succeed. A failed dump leaves no file that looks like a backup. set -e does not
+    # apply inside a subshell on the left of ||, so each pipeline checks its own status.
+    dump_final="/var/lib/fomo/backups/fomo-${stamp}.dump.age"
+    roles_final="/var/lib/fomo/backups/fomo-roles-${stamp}.sql.age"
+    dump_part="${dump_final}.partial"
+    roles_part="${roles_final}.partial"
+    (
+      umask 077
+      docker compose --project-name "$project" --env-file "$filtered_env" -f "$compose_file" exec -T postgres \
+        pg_dump -U fomo -d fomo -Fc \
+        | age --recipient "$recipient" --output "$dump_part" || exit 1
+      docker compose --project-name "$project" --env-file "$filtered_env" -f "$compose_file" exec -T postgres \
+        pg_dumpall -U fomo --roles-only \
+        | age --recipient "$recipient" --output "$roles_part" || exit 1
+    ) || reject "backup failed; no backup was written"
+    [[ -s "$dump_part" && -s "$roles_part" ]] || reject "backup produced an empty file; no backup was written"
+    chown root:root "$dump_part" "$roles_part"
+    chmod 600 "$dump_part" "$roles_part"
+    mv "$dump_part" "$dump_final"
+    mv "$roles_part" "$roles_final"
+    dump_part=""
+    roles_part=""
     echo "backup written under /var/lib/fomo/backups"
     ;;
   promote)

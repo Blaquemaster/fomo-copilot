@@ -84,7 +84,7 @@ Dispatch Publish with that push run's id and the `release-oci` artifact id, and 
 sudo -u fomo-deploy sudo -n /usr/local/lib/fomo/fomo-deploy-helper backup
 ```
 
-The dump is written under `/home/fomo-deploy/backups`. Copy both files off the machine. A dump is a snapshot: restoring it later discards ingestion that happened after the dump.
+The helper encrypts both dumps with `age` to the public key in root-owned `/etc/fomo/backup-recipient` and writes them under root-owned `/var/lib/fomo/backups` (directory 0700, files 0600). Nothing is written to the deploy home and the role dump keeps its passwords inside the ciphertext. Copy both `.age` files off the machine as root. The private key never belongs on the droplet. A failed dump leaves no file. A dump is a snapshot: restoring it later discards ingestion that happened after the dump.
 
 4. Install the rollback controller outside the checkout. Do not load a rebuilt image in place of the recorded reference:
 

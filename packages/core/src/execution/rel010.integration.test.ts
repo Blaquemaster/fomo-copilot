@@ -182,7 +182,8 @@ describe.skipIf(!databaseUrl)("REL-010 corrections", () => {
          ('unknown-stage','unknown-mint','','v3','ready',$1,'trench','2026-11-28.3'),
          ('other-list','other-list','','v2','ready',$1,'post_graduation','2026-11-28.3'),
          ('other-policy','other-policy','','v3','ready',$1,'post_graduation','other'),
-         ('unrelated-run','unrelated','','v0','unavailable',$1,'post_graduation',null)`,
+         ('unrelated-run','unrelated','','v0','unavailable',$1,'post_graduation',null),
+         ('simulated-run','simulated-mint','','v3','ready',$1,'post_graduation','2026-11-28.3')`,
       [at(82_000)],
     );
     const after = await runEvaluationOnce(db);
@@ -193,14 +194,26 @@ describe.skipIf(!databaseUrl)("REL-010 corrections", () => {
         listVersion: "v3",
         policyVersion: "2026-11-28.3",
         readiness: "ready",
+        candidateStage: "post_graduation",
       }),
     ).toBe(true);
+    // The labels alone, without the executor's own post_graduation candidate row, are not membership.
+    expect(
+      inFrozenComparison({
+        stage: "post_graduation",
+        listVersion: "v3",
+        policyVersion: "2026-11-28.3",
+        readiness: "ready",
+        candidateStage: null,
+      }),
+    ).toBe(false);
     expect(
       inFrozenComparison({
         stage: "second_wave",
         listVersion: "v3",
         policyVersion: "2026-11-28.3",
         readiness: "ready",
+        candidateStage: "post_graduation",
       }),
     ).toBe(false);
 

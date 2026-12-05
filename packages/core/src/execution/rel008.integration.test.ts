@@ -492,6 +492,7 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
         listVersion: "v3",
         policyVersion: "2026-11-28.3",
         readiness: "ready",
+        candidateStage: "post_graduation",
       }),
     ).toBe(false);
     expect(
@@ -500,6 +501,7 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
         listVersion: null,
         policyVersion: null,
         readiness: null,
+        candidateStage: "post_graduation",
       }),
     ).toBe(false);
     expect(

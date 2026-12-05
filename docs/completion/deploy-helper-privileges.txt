@@ -17,7 +17,15 @@ migrate
 
 backup, promote, preflight, report, diagnostic-start and migrate write a per-command env
 allowlist. Bare names are not copied. Duplicate keys and signer settings are refused.
+Commands that run docker compose (backup, promote, preflight, report) also get the values the
+protected compose file requires for interpolation: POSTGRES_USER, POSTGRES_PASSWORD,
+POSTGRES_DB, INGEST_ROLE_PASSWORD, INGEST_DATABASE_URL. backup gets only those. migrate and
+diagnostic-start use docker run and get POSTGRES_*, DATABASE_URL, HELIUS_API_KEY, NODE_ENV.
+The filtered env file is removed when the helper exits.
 Backups are age ciphertext under /var/lib/fomo/backups, root-owned mode 0700, files mode 0600.
+They are written as .partial files with umask 077 and renamed only after both dumps succeed;
+a failed dump leaves no backup file. The recipient is the root-owned age public key in
+/etc/fomo/backup-recipient, and age must be installed on the host.
 The role dump keeps passwords inside that ciphertext and is not written with --no-role-passwords.
 Nothing from the backup is placed in the deploy home.
 

@@ -49,8 +49,13 @@ export async function syncMarketMinutes(
   const minute = new Date(next.getTime() - 60_000);
   const observed = await minuteObserved(pool, next, observation);
   for (const mint of universe) {
-    const events = await pool.query<{ observed_at: Date; kind: string }>(
-      `select received_at as observed_at, event_kind as kind
+    const events = await pool.query<{
+      observed_at: Date;
+      kind: string;
+      signature: string;
+      event_index: number;
+    }>(
+      `select received_at as observed_at, event_kind as kind, signature, event_index
        from raw_events
        where mint = $1 and received_at >= $2 and received_at < $3
          and (event_kind like '%buy%' or event_kind like '%sell%' or event_kind like '%swap%'
@@ -59,9 +64,12 @@ export async function syncMarketMinutes(
     );
     for (const event of events.rows) {
       const kind = event.kind.includes("liquidity") ? "liquidity" : "swap";
+      // volume is 1 per event: an event count, not traded volume.
       await pool.query(
-        `insert into raw_market_evidence (mint, observed_at, volume, kind) values ($1,$2,1,$3)`,
-        [mint, event.observed_at, kind],
+        `insert into raw_market_evidence (mint, observed_at, volume, kind, event_signature, event_index)
+         values ($1,$2,1,$3,$4,$5)
+         on conflict (event_signature, event_index) do nothing`,
+        [mint, event.observed_at, kind, event.signature, event.event_index],
       );
     }
     const bars = minuteAggregates({

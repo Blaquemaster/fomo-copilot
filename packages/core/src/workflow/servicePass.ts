@@ -120,15 +120,24 @@ export async function runExecutorOnce(
        )
        and not exists (
          select 1 from execution_park k
-         where k.mint = p.mint and k.resolved_at is null
+         where k.mint = p.mint
+           and k.resolved_at is null
+           and not (k.retry_when = 'block_cleared' and k.retry_at is not null and k.retry_at <= $1)
        )
        and not exists (
          select 1 from execution_checkpoint c
          where c.intent_id = 'exit:' || p.mint
            and c.stage in ('signed', 'submitted', 'ambiguous')
        )
+       and not exists (
+         select 1 from execution_checkpoint c
+         where c.intent_id = 'exit:' || p.mint
+           and c.stage = 'reserved'
+           and c.worker_id <> $2
+       )
      order by observed_at asc
      limit 1`,
+    [input.now, workerId],
   );
   const exitMint = openExit.rows[0]?.mint;
   if (exitMint && mode !== "signing_halt") {
@@ -273,9 +282,9 @@ export async function runExecutorOnce(
     await pool.query(
       `insert into execution_checkpoint
          (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
-       values ($1,'failed','executor',null,'rejected',$2)
+       values ($1,'failed',$3,null,'rejected',$2)
        on conflict (intent_id, stage) do nothing`,
-      [runId, input.now],
+      [runId, input.now, workerId],
     );
     return {
       service: "executor",
@@ -442,7 +451,7 @@ export async function runExecutorOnce(
     await client.query(
       `insert into execution_checkpoint
          (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
-       values ($1,$2,'executor',$3,$4,$5)
+       values ($1,$2,$6,$3,$4,$5)
        on conflict (intent_id, stage) do nothing`,
       [
         runId,
@@ -450,6 +459,7 @@ export async function runExecutorOnce(
         signed.ok ? signed.signature : null,
         signed.ok ? "none" : "rejected",
         input.now,
+        workerId,
       ],
     );
     if (!signed.ok) {
@@ -530,9 +540,10 @@ async function parkBlocked(
 }
 
 /**
- * Resolves a park once its retry condition holds. A signing_halt park clears when control
- * leaves signing_halt. Any other block clears after its retry time. The row keeps its
- * reason and stops blocking. A new block opens a new row.
+ * Resolves a signing_halt park once control has left signing_halt and its retry time passed.
+ * Any other block is never cleared by its timer alone: after its retry time the holder asks the
+ * authorizer again, a refusal keeps the episode open with a new retry time, and only an
+ * authorized exit resolves it. The row keeps its reason. A different block opens a new row.
  */
 export async function resolveDueParks(pool: pg.Pool, mode: RiskMode, now: Date): Promise<number> {
   // A past retry time does not clear the block. The recorded condition has to be gone too.
@@ -1063,13 +1074,25 @@ export async function runEvaluationOnce(pool: pg.Pool): Promise<{
   assumptionsVersion: string;
   enrolled: number;
 }> {
+  // A decision belongs to the frozen comparison only when it is the executor's decision for a
+  // passing, executable candidate whose own recorded stage is post_graduation. Labels written by
+  // another path (a simulated workflow, a CI cohort row, a replay) are not membership.
   const all = await pool.query<{
     id: string;
     stage: string | null;
     list_version: string | null;
     policy_version: string | null;
     readiness: string | null;
-  }>(`select id, stage, list_version, policy_version, readiness from completion_decision`);
+    candidate_stage: string | null;
+  }>(
+    `select d.id, d.stage, d.list_version, d.policy_version, d.readiness, c.stage as candidate_stage
+     from completion_decision d
+     left join phasec_candidate c
+       on d.id = 'exec:candidate:' || c.id::text
+      and d.mint = c.mint
+      and c.verdict = 'pass'
+      and c.recorded_only = false`,
+  );
   const decisions = {
     rows: all.rows.filter((row) =>
       inFrozenComparison({
@@ -1077,6 +1100,7 @@ export async function runEvaluationOnce(pool: pg.Pool): Promise<{
         listVersion: row.list_version,
         policyVersion: row.policy_version,
         readiness: row.readiness,
+        candidateStage: row.candidate_stage,
       }),
     ),
   };
@@ -1169,15 +1193,21 @@ async function signSwap(
     ],
   );
   if (!signed.ok) {
+    // Refused again: the same block keeps its episode and gets a new retry time.
     await parkBlocked(pool, input.mint, signed.reason, "block_cleared", now);
     await pool.query("delete from risk_reservation where id = $1", [input.runId]);
   } else {
     await pool.query(
       `insert into execution_checkpoint
          (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
-       values ($1,'signed','executor',$2,'none',$3)
+       values ($1,'signed',$4,$2,'none',$3)
        on conflict (intent_id, stage) do nothing`,
-      [input.runId, signed.signature, now],
+      [input.runId, signed.signature, now, process.env["WORKER_ID"] ?? "executor"],
+    );
+    // The authorizer re-checked the restriction and allowed the exit, so the block is gone.
+    await pool.query(
+      `update execution_park set resolved_at = $2 where mint = $1 and resolved_at is null`,
+      [input.mint, now],
     );
   }
   return {

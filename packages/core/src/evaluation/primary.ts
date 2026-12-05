@@ -61,17 +61,21 @@ export function evaluationRunner(input: {
 
 /**
  * Frozen-comparison membership. A post_graduation label is not enough: the row also has to
- * be the frozen list, the frozen policy, and a ready decision. Second wave, unknown stages,
- * legacy stages, and unrelated runs stay out.
+ * be the frozen list, the frozen policy, a ready decision, and the executor's decision for a
+ * candidate whose own recorded stage is post_graduation (candidateStage comes from that
+ * candidate row, not from the decision). Second wave, unknown stages, legacy stages, and
+ * unrelated runs stay out.
  */
 export function inFrozenComparison(row: {
   stage: string | null;
   listVersion: string | null;
   policyVersion: string | null;
   readiness: string | null;
+  candidateStage: string | null;
 }): boolean {
   return (
     row.stage === "post_graduation" &&
+    row.candidateStage === "post_graduation" &&
     row.listVersion === "v3" &&
     row.policyVersion === "2026-11-28.3" &&
     row.readiness === "ready"
