@@ -1,0 +1,493 @@
+import { createPublicKey, generateKeyPairSync } from "node:crypto";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { afterAll, describe, expect, it } from "vitest";
+import type pg from "pg";
+
+import { createPool, migrate } from "../index.js";
+import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
+import { spendableCash } from "../phasec/review3.js";
+import {
+  admitQualifiedCandidate,
+  openEntryRun,
+  recordFillInventory,
+  runExecutorOnce,
+  settleSimulatedExit,
+  settleSimulatedFills,
+  type ExecutorClients,
+} from "../workflow/servicePass.js";
+import { accountFromLabel } from "./message.js";
+import {
+  authorizeIntent,
+  createPostgresAuthorizationStore,
+  startAuthorizer,
+} from "./authorizer.js";
+import { serviceExposureConfig } from "./exposure.js";
+import { TOKEN_PROGRAM_ID } from "./pda.js";
+import { buildDryRunSwap } from "./swapReview.js";
+
+const databaseUrl = process.env["PHASEC_TEST_DATABASE_URL"];
+const AUTH_ROLE = "fomo_auth_p37";
+const EXEC_ROLE = "fomo_exec_p37";
+const WSOL = "So11111111111111111111111111111111111111112";
+const MINTS = [
+  "F5qb4aVp8uf3bqXdnqduMou1cpwSoHZPoWyUf1kHHpGf",
+  "4wxEz6jyNFrzMa5P6UaNLsX8ew6bHyEowHW6SvcK6HZ1",
+  "GSpJ2VBBbQQTbaw7fp1uXdEKphxrGD98bYmP1ZYfuN69",
+  encodeBase58(accountFromLabel("packet37-mint")),
+];
+
+function walletKey(): {
+  privateKey: ReturnType<typeof generateKeyPairSync>["privateKey"];
+  wallet: string;
+} {
+  const pair = generateKeyPairSync("ed25519");
+  const der = createPublicKey(pair.privateKey).export({ type: "spki", format: "der" });
+  return {
+    privateKey: pair.privateKey,
+    wallet: encodeBase58(new Uint8Array(der.subarray(der.length - 32))),
+  };
+}
+
+function buyMessage(wallet: string, mint: string): Uint8Array {
+  const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
+  return buildDryRunSwap({
+    wallet: decodeBase58(wallet),
+    inputMint: decodeBase58(WSOL),
+    outputMint: decodeBase58(mint),
+    inputTokenProgram: tokenProgram,
+    outputTokenProgram: tokenProgram,
+    inAmount: 1_000_000,
+    quotedOut: 1_000_000,
+    slippageBps: 50,
+    side: "buy",
+  });
+}
+
+function roleStatements(role: "fomo_auth" | "fomo_exec"): string[] {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+  const file = readFileSync(path.join(root, "infra/sql/fomo-product-roles.sql"), "utf8");
+  return file
+    .replace(/^--.*$/gm, "")
+    .split(";")
+    .map((statement) => statement.trim())
+    .filter((statement) => new RegExp(`\\b(TO|FROM) ${role}$`).test(statement));
+}
+
+async function post(url: string, body: unknown): Promise<{ ok: boolean; reason?: string }> {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { authorization: "Bearer at", "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return response.json() as Promise<{ ok: boolean; reason?: string }>;
+}
+
+describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+  const admin = createPool(databaseUrl ?? "");
+  const pools: pg.Pool[] = [];
+  const databases: string[] = [];
+  const closers: Array<() => Promise<void>> = [];
+
+  afterAll(async () => {
+    for (const close of closers) await close();
+    for (const name of databases) {
+      const url = new URL(databaseUrl ?? "");
+      url.pathname = `/${name}`;
+      const db = createPool(url.toString());
+      await db.query(`drop owned by ${AUTH_ROLE}, ${EXEC_ROLE}`).catch(() => undefined);
+      await db.end();
+    }
+    for (const p of pools) await p.end();
+    await admin.query(`drop role if exists ${AUTH_ROLE}`).catch(() => undefined);
+    await admin.query(`drop role if exists ${EXEC_ROLE}`).catch(() => undefined);
+    await admin.end();
+  });
+
+  async function fresh(name: string): Promise<{ db: pg.Pool; exec: pg.Pool; auth: pg.Pool }> {
+    for (const role of [AUTH_ROLE, EXEC_ROLE]) {
+      await admin.query(`
+        do $$ begin
+          if not exists (select 1 from pg_roles where rolname = '${role}') then
+            create role ${role} login password 'password1';
+          end if;
+        end $$
+      `);
+    }
+    await admin.query(
+      `select pg_terminate_backend(pid) from pg_stat_activity where datname = $1 and pid <> pg_backend_pid()`,
+      [name],
+    );
+    await admin.query(`drop database if exists ${name}`);
+    await admin.query(`create database ${name}`);
+    databases.push(name);
+    const url = new URL(databaseUrl ?? "");
+    url.pathname = `/${name}`;
+    const db = createPool(url.toString());
+    pools.push(db);
+    await migrate(db);
+    await db.query(
+      "update risk_control set mode = 'open', bankroll = 1000, exit_reserve = 5, max_fee = 1000000000 where id = 1",
+    );
+    await db.query(`grant connect on database ${name} to ${AUTH_ROLE}, ${EXEC_ROLE}`);
+    await db.query(`grant usage on schema public to ${AUTH_ROLE}, ${EXEC_ROLE}`);
+    for (const role of ["fomo_auth", "fomo_exec"] as const) {
+      const renamed = role === "fomo_auth" ? AUTH_ROLE : EXEC_ROLE;
+      for (const statement of roleStatements(role)) {
+        await db.query(statement.replaceAll(role, renamed));
+      }
+    }
+    const authUrl = new URL(url.toString());
+    authUrl.username = AUTH_ROLE;
+    authUrl.password = "password1";
+    const execUrl = new URL(url.toString());
+    execUrl.username = EXEC_ROLE;
+    execUrl.password = "password1";
+    const auth = createPool(authUrl.toString());
+    const exec = createPool(execUrl.toString());
+    pools.push(auth, exec);
+    return { db, exec, auth };
+  }
+
+  async function spendable(db: pg.Pool, intentId?: string): Promise<number> {
+    const filter = intentId ? "where intent_id = $1" : "";
+    const params = intentId ? [intentId] : [];
+    const reservations = await db.query<{ id: string; purpose: string; amount: number }>(
+      `select id, purpose, amount::float as amount from risk_reservation ${intentId ? "where id = $1" : ""}`,
+      params,
+    );
+    const costs = await db.query<{ intentId: string; amount: number }>(
+      `select intent_id as "intentId", amount::float as amount from cash_entry where kind = 'cost' ${intentId ? "and intent_id = $1" : ""}`,
+      params,
+    );
+    const proceeds = await db.query<{ intentId: string; amount: number }>(
+      `select intent_id as "intentId", amount::float as amount from cash_entry where kind = 'proceeds' ${filter}`,
+      params,
+    );
+    const fees = await db.query<{ intentId: string; amount: number }>(
+      `select intent_id as "intentId", amount::float as amount from cash_entry where kind = 'fee' ${filter}`,
+      params,
+    );
+    return spendableCash({
+      bankroll: 1000,
+      reservations: reservations.rows,
+      costs: costs.rows,
+      proceeds: proceeds.rows,
+      fees: fees.rows,
+    });
+  }
+
+  it("runs admission, funding, settlement, and a later enrollment under the shipped roles", async () => {
+    const box = await fresh("fomo_p37_life");
+    const { wallet } = walletKey();
+    const funded = {
+      getBalanceLamports: () => Promise.resolve(5_000_000),
+      getBalance: () => Promise.resolve({ lamports: 5_000_000, slot: 9 }),
+    };
+    const unknown = {
+      getBalanceLamports: () => Promise.resolve(null),
+      getBalance: () => Promise.resolve(null),
+    };
+    const authorizer = await startAuthorizer({
+      token: "at",
+      store: createPostgresAuthorizationStore(box.auth),
+      feeFunding: funded,
+    });
+    closers.push(() => authorizer.close());
+    const previous = process.env["EXECUTION_DOMAIN"];
+    process.env["EXECUTION_DOMAIN"] = "simulated:alpha";
+    const configured = serviceExposureConfig();
+    delete process.env["EXECUTION_DOMAIN"];
+    if (previous !== undefined) process.env["EXECUTION_DOMAIN"] = previous;
+    expect(configured.executionDomain).toBe("simulated:alpha");
+
+    const denied = await post(`${authorizer.url}/authorize`, {
+      intentId: "no-funds",
+      mint: MINTS[0],
+      purpose: "entry",
+      txMessageBase64: Buffer.from(buyMessage(wallet, MINTS[0] ?? "")).toString("base64"),
+      wallet,
+      reservationUsd: 20,
+      ready: true,
+      executionDomain: "escape",
+    });
+    // This authorizer is funded, so the ready flag is irrelevant and the domain stays the server's.
+    await admitQualifiedCandidate(box.db, { mint: MINTS[0] ?? "", at: new Date() });
+    const opened = await openEntryRun(box.exec, MINTS[0] ?? "");
+    const issued = await post(`${authorizer.url}/authorize`, {
+      intentId: opened.runId,
+      mint: MINTS[0],
+      purpose: "entry",
+      txMessageBase64: Buffer.from(buyMessage(wallet, MINTS[0] ?? "")).toString("base64"),
+      wallet,
+      reservationUsd: 20,
+      ready: true,
+      executionDomain: "escape",
+    });
+    expect(denied).toEqual({ ok: false, reason: "entry_deadline_missing" });
+    expect(issued.ok).toBe(true);
+    const domain = await box.db.query<{ execution_domain: string; slot: string | null }>(
+      "select execution_domain, fee_slot::text as slot from risk_reservation r join risk_authorization a on a.intent_id = r.id where r.id = $1",
+      [opened.runId],
+    );
+    expect(domain.rows[0]?.execution_domain).toBe("simulated:primary");
+    expect(domain.rows[0]?.slot).toBe("9");
+    const forged = await box.exec.query(
+      `insert into frozen_enrollment
+         (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
+       values ($1,$2,'wallet','post_graduation', now() + interval '10 days', now(), now(), 'v3', '2026-11-28.3', true)`,
+      [`${opened.runId}:forged`, MINTS[0]],
+    );
+    expect(forged.rowCount).toBe(1);
+    const clocks = await box.db.query<{ id: string; t0: Date }>(
+      "select id, t0 from frozen_enrollment where mint = $1 order by id",
+      [MINTS[0]],
+    );
+    expect(clocks.rows.every((row) => row.t0.getTime() === opened.t0.getTime())).toBe(true);
+
+    await recordFillInventory(box.exec, {
+      mint: MINTS[0] ?? "",
+      runId: opened.runId,
+      chainEventId: "fill-open",
+      quantity: 10,
+      kind: "simulated",
+      now: new Date(),
+    });
+    expect(await settleSimulatedFills(box.exec, new Date())).toBe(1);
+    expect(await spendable(box.db, opened.runId)).toBe(980);
+    await box.db.query(
+      `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+       values ($1,'execution',$2,'requested','close_requested',now())
+       on conflict (run_id, step) do nothing`,
+      [`close:${opened.runId}`, MINTS[0]],
+    );
+    expect(await spendable(box.db, opened.runId)).toBe(980);
+    const stillHeld = await box.db.query(
+      "select 1 from risk_reservation where id = $1 and purpose = 'simulated_holding'",
+      [opened.runId],
+    );
+    expect(stillHeld.rowCount).toBe(1);
+
+    const book = async (mint: string, event: string) => {
+      const at = new Date();
+      await admitQualifiedCandidate(box.db, { mint, at });
+      const run = await openEntryRun(box.exec, mint);
+      const result = await post(`${authorizer.url}/authorize`, {
+        intentId: run.runId,
+        mint,
+        purpose: "entry",
+        txMessageBase64: Buffer.from(buyMessage(wallet, mint)).toString("base64"),
+        wallet,
+        reservationUsd: 20,
+        ready: true,
+      });
+      expect(result.ok).toBe(true);
+      await recordFillInventory(box.exec, {
+        mint,
+        runId: run.runId,
+        chainEventId: `fill-${event}`,
+        quantity: 10,
+        kind: "simulated",
+        now: at,
+      });
+      expect(await settleSimulatedFills(box.exec, at)).toBe(1);
+      expect(await spendable(box.db, run.runId)).toBe(980);
+      return run.runId;
+    };
+
+    const fullLoss = await book(MINTS[1] ?? "", "loss");
+    expect(
+      await settleSimulatedExit(box.exec, {
+        intentId: fullLoss,
+        eventId: "exit-loss",
+        proceeds: 15,
+        fee: 3,
+        quantity: 10,
+      }),
+    ).toBe(true);
+    expect(await spendable(box.db, fullLoss)).toBe(992);
+    const again = createPool(
+      (() => {
+        const url = new URL(databaseUrl ?? "");
+        url.pathname = "/fomo_p37_life";
+        url.username = EXEC_ROLE;
+        url.password = "password1";
+        return url.toString();
+      })(),
+    );
+    pools.push(again);
+    expect(
+      await settleSimulatedExit(again, {
+        intentId: fullLoss,
+        eventId: "exit-loss",
+        proceeds: 15,
+        fee: 3,
+        quantity: 10,
+      }),
+    ).toBe(false);
+    expect(await spendable(box.db, fullLoss)).toBe(992);
+    const proceeds = await box.db.query(
+      "select 1 from cash_entry where chain_event_id = 'exit-loss' and kind = 'proceeds'",
+    );
+    expect(proceeds.rowCount).toBe(1);
+
+    const fullGain = await book(MINTS[2] ?? "", "gain");
+    expect(
+      await settleSimulatedExit(box.exec, {
+        intentId: fullGain,
+        eventId: "exit-gain",
+        proceeds: 30,
+        fee: 2,
+        quantity: 10,
+      }),
+    ).toBe(true);
+    expect(await spendable(box.db, fullGain)).toBe(1008);
+
+    const partial = await book(MINTS[3] ?? "", "part");
+    expect(
+      await settleSimulatedExit(box.exec, {
+        intentId: partial,
+        eventId: "exit-part",
+        proceeds: 8,
+        fee: 2,
+        quantity: 4,
+      }),
+    ).toBe(true);
+    expect(await spendable(box.db, partial)).toBe(986);
+    const qty = await box.db.query<{ quantity: number }>(
+      "select quantity::float as quantity from owner_position where mint = $1",
+      [MINTS[3]],
+    );
+    expect(qty.rows[0]?.quantity).toBe(6);
+    const kept = await box.db.query(
+      "select 1 from risk_reservation where id = $1 and purpose = 'simulated_holding'",
+      [partial],
+    );
+    expect(kept.rowCount).toBe(1);
+
+    await expect(
+      box.exec.query("delete from risk_reservation where id = $1", [partial]),
+    ).rejects.toThrow(/permission denied/);
+    const audits = await box.db.query<{ n: string }>(
+      "select count(*)::text as n from risk_reservation_audit where reservation_id = $1",
+      [fullLoss],
+    );
+    expect(Number(audits.rows[0]?.n)).toBeGreaterThan(0);
+
+    const later = await openEntryRun(box.exec, MINTS[0] ?? "");
+    const candidates = await box.db.query<{ n: string }>(
+      "select count(*)::text as n from phasec_candidate where mint = $1",
+      [MINTS[0]],
+    );
+    expect(candidates.rows[0]?.n).toBe("1");
+    expect(later.runId).not.toBe(opened.runId);
+    expect(later.t0.getTime()).toBe(opened.t0.getTime());
+
+    const staleAt = new Date(Date.now() - 300_000);
+    await admitQualifiedCandidate(box.db, { mint: MINTS[1] ?? "", at: staleAt });
+    // MINTS[1] was already admitted, so its qualification stays at the first pass.
+    const freshMint = encodeBase58(accountFromLabel("packet37-stale"));
+    await admitQualifiedCandidate(box.db, { mint: freshMint, at: staleAt });
+    const staleRun = await openEntryRun(box.exec, freshMint);
+    expect(staleRun.t0.getTime()).toBe(staleAt.getTime());
+    const revived = await authorizeIntent(createPostgresAuthorizationStore(box.auth), {
+      intentId: staleRun.runId,
+      mint: freshMint,
+      purpose: "entry",
+      txMessage: buyMessage(wallet, freshMint),
+      wallet,
+      at: Date.now(),
+      reservationUsd: 20,
+      entryDeadline: Date.now() + 600_000,
+    });
+    expect(revived).toEqual({ ok: false, reason: "entry_deadline" });
+
+    const blind = await startAuthorizer({
+      token: "at",
+      store: createPostgresAuthorizationStore(box.auth),
+      feeFunding: unknown,
+    });
+    closers.push(() => blind.close());
+    const blocked = await post(`${blind.url}/authorize`, {
+      intentId: "blind-entry",
+      mint: freshMint,
+      purpose: "entry",
+      txMessageBase64: Buffer.from(buyMessage(wallet, freshMint)).toString("base64"),
+      wallet,
+      reservationUsd: 20,
+      ready: true,
+    });
+    expect(blocked).toEqual({ ok: false, reason: "fee_funding_unknown" });
+    const blindRow = await box.db.query(
+      "select 1 from risk_authorization where intent_id = 'blind-entry'",
+    );
+    expect(blindRow.rowCount).toBe(0);
+
+    const queued = await fresh("fomo_p37_uncertain");
+    const signer = walletKey();
+    const gate = await startAuthorizer({
+      token: "at",
+      store: createPostgresAuthorizationStore(queued.auth),
+      feeFunding: funded,
+    });
+    closers.push(() => gate.close());
+    const firstMint = encodeBase58(accountFromLabel("packet37-uncertain"));
+    const otherMint = encodeBase58(accountFromLabel("packet37-other"));
+    await admitQualifiedCandidate(queued.db, { mint: firstMint, at: new Date() });
+    await admitQualifiedCandidate(queued.db, {
+      mint: otherMint,
+      at: new Date(Date.now() + 1_000),
+    });
+    let txHash = "";
+    let firstIntent = "";
+    let consumed = false;
+    const clients: ExecutorClients = {
+      signerWallet: signer.wallet,
+      authorize: async (input) => {
+        if (!firstIntent) firstIntent = input.intentId;
+        const result = (await post(`${gate.url}/authorize`, {
+          ...input,
+          ready: true,
+          executionDomain: "escape",
+        })) as { ok: true; txHash: string } | { ok: false; reason: string };
+        if (result.ok) txHash = result.txHash;
+        return result;
+      },
+      sign: async (input) => {
+        if (input.intentId !== firstIntent) {
+          return {
+            ok: true,
+            signature: "other-sig",
+            reason: "submission_boundary_held",
+            submit: false,
+          };
+        }
+        if (!consumed) {
+          await post(`${gate.url}/consume`, { intentId: input.intentId, txHash });
+          consumed = true;
+          throw new Error("signer crashed");
+        }
+        return { ok: false, signature: null, reason: "signing_unknown", submit: false };
+      },
+      cancel: async (intentId) =>
+        (await post(`${gate.url}/cancel`, { intentId })) as { ok: boolean },
+    };
+    const crashed = await runExecutorOnce(queued.exec, { now: new Date(), clients });
+    expect(crashed.state).toBe("signer_unknown");
+    const held = await runExecutorOnce(queued.exec, { now: new Date(), clients });
+    expect(held.state).toBe("signing_unknown");
+    const competing = await runExecutorOnce(queued.exec, { now: new Date(), clients });
+    expect(competing.mint).toBe(otherMint);
+    expect(competing.submit).toBe(false);
+    const auths = await queued.db.query<{ n: string }>(
+      "select count(*)::text as n from risk_authorization where intent_id like 'exec:candidate:%'",
+    );
+    expect(Number(auths.rows[0]?.n)).toBe(2);
+    const firstReservation = await queued.db.query(
+      "select 1 from risk_reservation where purpose = 'entry'",
+    );
+    expect((firstReservation.rowCount ?? 0) >= 1).toBe(true);
+  });
+});

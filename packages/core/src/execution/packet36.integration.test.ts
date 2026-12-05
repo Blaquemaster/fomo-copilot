@@ -509,7 +509,13 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
         const funded = !(request.url ?? "").includes("short");
         response.writeHead(funded ? 200 : 500, { "content-type": "application/json" });
         response.end(
-          funded ? JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: 100_000 } }) : "{}",
+          funded
+            ? JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                result: { context: { slot: 1 }, value: 100_000 },
+              })
+            : "{}",
         );
       });
     });
@@ -546,7 +552,12 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
       feeFunding: jsonRpcFeeFunding({ endpoint: `http://127.0.0.1:${port}/short` }),
     });
     expect(unknown.submit).toBe(false);
+    expect(unknown.state).toBe("fee_funding_unknown");
     expect(unknown.mint).toBe(MINTS[1]);
+    const auths = await box.db.query<{ n: string }>(
+      "select count(*)::text as n from risk_authorization",
+    );
+    expect(auths.rows[0]?.n).toBe("1");
     const steps = await box.db.query<{ state: string }>(
       "select state from workflow_step where step = 'fee_funding' order by recorded_at",
     );

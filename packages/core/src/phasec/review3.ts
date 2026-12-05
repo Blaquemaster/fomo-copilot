@@ -791,6 +791,10 @@ export function spendableCash(input: {
   bankroll: number;
   reservations: readonly { id: string; purpose: string; amount: number }[];
   costs: readonly { intentId: string; amount: number }[];
+  /** Cash returned by a simulated exit, recorded once per receipt. */
+  proceeds?: readonly { intentId: string; amount: number }[];
+  /** Fees taken on those receipts, recorded once. */
+  fees?: readonly { intentId: string; amount: number }[];
 }): number {
   const committed = new Map<string, number>();
   for (const row of input.reservations) {
@@ -801,9 +805,12 @@ export function spendableCash(input: {
   for (const cost of input.costs) {
     if (!committed.has(cost.intentId)) committed.set(cost.intentId, Number(cost.amount));
   }
+  let returned = 0;
+  for (const row of input.proceeds ?? []) returned += Number(row.amount);
+  for (const row of input.fees ?? []) returned -= Number(row.amount);
   let held = 0;
   for (const amount of committed.values()) held += amount;
-  return input.bankroll - held;
+  return input.bankroll - held + returned;
 }
 
 /**

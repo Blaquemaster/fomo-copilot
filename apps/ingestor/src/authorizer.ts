@@ -1,7 +1,9 @@
 import {
   createPool,
   createPostgresAuthorizationStore,
+  jsonRpcFeeFunding,
   rpcLookupResolver,
+  serviceExposureConfig,
   startAuthorizer,
 } from "@fomo/core";
 
@@ -13,11 +15,16 @@ if (!token || !databaseUrl) {
 }
 
 const pool = createPool(databaseUrl);
+const exposure = serviceExposureConfig();
+const feeRpcUrl = process.env["SOLANA_RPC_URL"];
 const server = await startAuthorizer({
   port: 8791,
   token,
-  store: createPostgresAuthorizationStore(pool),
-  resolver: rpcLookupResolver(process.env["SOLANA_RPC_URL"]),
+  store: createPostgresAuthorizationStore(pool, exposure),
+  resolver: rpcLookupResolver(feeRpcUrl),
+  feeFunding: feeRpcUrl
+    ? jsonRpcFeeFunding({ endpoint: feeRpcUrl })
+    : { getBalanceLamports: () => Promise.resolve(null), getBalance: () => Promise.resolve(null) },
 });
 process.stdout.write(`authorizer listening ${server.url}\n`);
 await new Promise<void>((resolve) => {

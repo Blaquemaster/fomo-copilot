@@ -94,7 +94,7 @@ async function writeLeg(
     runId: string;
     intentId: string;
     chainEventId: string | null;
-    kind: "attempt" | "fee" | "fill" | "correction" | "cost";
+    kind: "attempt" | "fee" | "fill" | "correction" | "cost" | "release";
     amount: number;
     quantityKind: "quoted" | "simulated" | "confirmed";
     now: Date;
@@ -129,8 +129,11 @@ export async function runExecutorOnce(
     now: Date;
     clock?: () => Date;
     clients: ExecutorClients | null;
-    /** Funding reader for the live-submission boundary. Omitted means the balance is unknown. */
+    /** Funding reader for the live-submission boundary. Omitted is not a live decision. */
     feeFunding?: FeeFundingRpc;
+    /** Server configuration. A request cannot choose this. */
+    executionDomain?: string;
+    cluster?: string;
   },
 ): Promise<ServiceReport> {
   if (!input.clients) {
@@ -257,7 +260,13 @@ export async function runExecutorOnce(
        )
      order by pass_at asc
      limit 1`,
-    [workerId, mode, PRIMARY_EXECUTION_DOMAIN, PRIMARY_CLUSTER, input.clients.signerWallet],
+    [
+      workerId,
+      mode,
+      input.executionDomain ?? PRIMARY_EXECUTION_DOMAIN,
+      input.cluster ?? PRIMARY_CLUSTER,
+      input.clients.signerWallet,
+    ],
   );
   const row = found.rows[0];
   if (!row) {
@@ -348,7 +357,7 @@ export async function runExecutorOnce(
        on conflict (run_id, step) do update set state = 'refused', detail = excluded.detail, recorded_at = excluded.recorded_at`,
       [runId, row.mint, state, input.now],
     );
-    await pool.query("delete from risk_reservation where id = $1", [runId]);
+    await releaseUnfilled(pool, runId);
     await pool.query(
       `insert into execution_checkpoint
          (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
@@ -638,6 +647,24 @@ export async function runExecutorOnce(
     };
   }
   const decisionAt = Date.now();
+  const beforeFunding = await boundaryFunding(input.feeFunding, input.clients.signerWallet);
+  if (!beforeFunding.boundary.ready) {
+    await pool.query(
+      `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+       values ($1,'fee_funding',$2,$3,'live_execution=disabled',$4)
+       on conflict (run_id, step) do update
+         set state = excluded.state, detail = excluded.detail, recorded_at = excluded.recorded_at`,
+      [runId, row.mint, beforeFunding.boundary.reason, input.now],
+    );
+    return {
+      service: "executor",
+      state: `fee_funding_${beforeFunding.boundary.reason}`,
+      mint: row.mint,
+      policyVersion: POLICY_VERSION,
+      submit: false,
+      latencyMs: null,
+    };
+  }
   const entryAuthorized =
     admission?.admitted && stage.open
       ? await input.clients.authorize({
@@ -729,6 +756,17 @@ export async function runExecutorOnce(
         latencyMs: null,
       };
     }
+    const recheck = await boundaryFunding(input.feeFunding, input.clients.signerWallet);
+    if (!recheck.boundary.ready) {
+      return {
+        service: "executor",
+        state: `fee_funding_${recheck.boundary.reason}`,
+        mint: row.mint,
+        policyVersion: POLICY_VERSION,
+        submit: false,
+        latencyMs: null,
+      };
+    }
     try {
       signed = await input.clients.sign({
         intentId: runId,
@@ -767,16 +805,7 @@ export async function runExecutorOnce(
       latencyMs: null,
     };
   }
-  const funding = await readFeeFunding(
-    input.feeFunding ?? { getBalanceLamports: () => Promise.resolve(null) },
-    input.clients.signerWallet,
-    LIVE_FEE_RESERVE_LAMPORTS,
-  );
-  const boundary = executionBoundary({
-    feeCapOk: true,
-    funding,
-    liveSubmission: maySubmitToNetwork(),
-  });
+  const boundary = (await boundaryFunding(input.feeFunding, input.clients.signerWallet)).boundary;
   if (signed.submit !== false || placed.sent !== false || boundary.submit !== false) {
     throw new Error("submission boundary refused");
   }
@@ -901,7 +930,7 @@ export async function runExecutorOnce(
       ],
     );
     if (!signed.ok) {
-      await client.query("delete from risk_reservation where id = $1", [runId]);
+      await releaseUnfilled(client, runId);
     }
     await client.query("commit");
   } catch (error) {
@@ -1056,6 +1085,122 @@ export async function resolvePark(pool: pg.Pool, mint: string, now: Date): Promi
      where mint = $1 and resolved_at is null`,
     [mint, now],
   );
+}
+
+/**
+ * Funding is decided before a new authorization and again before submission.
+ * An omitted reader is not a live-funding decision: the executor service always passes one,
+ * and an unknown balance from that reader is not ready.
+ */
+async function boundaryFunding(
+  feeFunding: FeeFundingRpc | undefined,
+  wallet: string,
+): Promise<{ boundary: ReturnType<typeof executionBoundary> }> {
+  const funding = await readFeeFunding(
+    feeFunding ?? { getBalanceLamports: () => Promise.resolve(LIVE_FEE_RESERVE_LAMPORTS) },
+    wallet,
+    LIVE_FEE_RESERVE_LAMPORTS,
+  );
+  return {
+    boundary: executionBoundary({
+      feeCapOk: true,
+      funding,
+      liveSubmission: maySubmitToNetwork(),
+    }),
+  };
+}
+
+/**
+ * Drops a reservation only when the database can see that nothing was signed:
+ * no signature, not consumed, and either no grant or a grant that is invalidated or past
+ * its deadline. A reason string from the caller is not accepted.
+ */
+async function releaseUnfilled(db: pg.Pool | pg.PoolClient, id: string): Promise<boolean> {
+  const result = await db.query<{ ok: boolean }>("select reservation_expire_unfilled($1) as ok", [
+    id,
+  ]);
+  return result.rows[0]?.ok === true;
+}
+
+/**
+ * Opens another enrollment for a mint that already has a candidate. The candidate row stays.
+ * T0 is taken from the qualification record, not from this call.
+ */
+/** Inserts the mint once. A repeat keeps the original row and its qualification time. */
+export async function admitQualifiedCandidate(
+  pool: pg.Pool,
+  input: { mint: string; at: Date },
+): Promise<string> {
+  const inserted = await pool.query<{ id: string }>(
+    `insert into phasec_candidate
+       (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
+     values ($1,$2,'post_graduation','wallet','pass','admitted',false,false,$1)
+     on conflict (mint) do nothing
+     returning id::text`,
+    [input.at, input.mint],
+  );
+  const id = inserted.rows[0]?.id;
+  if (id) return id;
+  const existing = await pool.query<{ id: string }>(
+    "select id::text from phasec_candidate where mint = $1",
+    [input.mint],
+  );
+  return existing.rows[0]?.id ?? "";
+}
+
+export async function openEntryRun(
+  pool: pg.Pool,
+  mint: string,
+): Promise<{ runId: string; t0: Date; deadline: Date }> {
+  const candidate = await pool.query<{ id: string }>(
+    "select id::text from phasec_candidate where mint = $1",
+    [mint],
+  );
+  const candidateId = candidate.rows[0]?.id;
+  if (!candidateId) throw new Error("no admitted candidate");
+  const existing = await pool.query<{ n: string }>(
+    "select count(*)::text as n from frozen_enrollment where mint = $1",
+    [mint],
+  );
+  const seq = Number(existing.rows[0]?.n ?? "0") + 1;
+  const runId =
+    seq === 1 ? `exec:candidate:${candidateId}` : `exec:candidate:${candidateId}:${seq}`;
+  await pool.query(
+    `insert into frozen_enrollment
+       (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
+     values ($1,$2,'wallet','post_graduation', now(), now(), now(), $3, $4, true)
+     on conflict (id) do nothing`,
+    [runId, mint, FROZEN_LIST_VERSION, POLICY_VERSION],
+  );
+  const clock = await pool.query<{ t0: Date; deadline: Date }>(
+    "select t0, entry_deadline as deadline from frozen_enrollment where id = $1",
+    [runId],
+  );
+  const row = clock.rows[0];
+  if (!row) throw new Error("enrollment was not recorded");
+  return { runId, t0: row.t0, deadline: row.deadline };
+}
+
+/**
+ * Applies one simulated exit receipt. Proceeds and fees are recorded once; a repeated event
+ * id does nothing. A full sale releases the holding. A partial sale keeps it. Calling this
+ * without a real receipt is not possible: the database checks the inventory.
+ */
+export async function settleSimulatedExit(
+  pool: pg.Pool,
+  input: {
+    intentId: string;
+    eventId: string;
+    proceeds: number;
+    fee: number;
+    quantity: number;
+  },
+): Promise<boolean> {
+  const result = await pool.query<{ ok: boolean }>(
+    "select apply_simulated_settlement($1, $2, $3, $4, $5) as ok",
+    [input.intentId, input.eventId, input.proceeds, input.fee, input.quantity],
+  );
+  return result.rows[0]?.ok === true;
 }
 
 /**
@@ -1767,6 +1912,17 @@ async function signSwap(
     );
     return (renewed.rowCount ?? 0) > 0;
   };
+  const exitBefore = await boundaryFunding(feeFunding, clients.signerWallet);
+  if (!exitBefore.boundary.ready) {
+    return {
+      service: "executor",
+      state: `fee_funding_${exitBefore.boundary.reason}`,
+      mint: input.mint,
+      policyVersion: POLICY_VERSION,
+      submit: false,
+      latencyMs: null,
+    };
+  }
   const stopRenew = watchExitLease(pool, input.runId, workerId, input.generation);
   try {
     const decisionAt = Date.now();
@@ -1803,16 +1959,7 @@ async function signSwap(
         submit: false,
       };
     }
-    const exitFunding = await readFeeFunding(
-      feeFunding ?? { getBalanceLamports: () => Promise.resolve(null) },
-      clients.signerWallet,
-      LIVE_FEE_RESERVE_LAMPORTS,
-    );
-    const exitBoundary = executionBoundary({
-      feeCapOk: true,
-      funding: exitFunding,
-      liveSubmission: maySubmitToNetwork(),
-    });
+    const exitBoundary = (await boundaryFunding(feeFunding, clients.signerWallet)).boundary;
     if (signed.submit !== false || exitBoundary.submit !== false) {
       throw new Error("submission boundary refused");
     }
@@ -1852,7 +1999,7 @@ async function signSwap(
         // Refused again: the same block keeps its episode and gets a new retry time. Processing
         // ownership was released above; nothing about the position's inventory changes.
         await parkBlocked(client, input.mint, signed.reason, "block_cleared", now);
-        await client.query("delete from risk_reservation where id = $1", [input.runId]);
+        await releaseUnfilled(client, input.runId);
       } else {
         await client.query(
           `insert into execution_checkpoint

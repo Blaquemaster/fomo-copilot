@@ -134,7 +134,10 @@ REVOKE UPDATE (
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE
   risk_authorization, risk_reservation, risk_control
   FROM fomo_exec;
-GRANT DELETE ON TABLE risk_reservation TO fomo_exec;
+REVOKE DELETE, TRUNCATE ON TABLE risk_reservation FROM fomo_exec;
+-- These functions check the facts themselves. A reason string from the executor is not enough.
+GRANT EXECUTE ON FUNCTION reservation_expire_unfilled(text) TO fomo_exec;
+GRANT EXECUTE ON FUNCTION apply_simulated_settlement(text, text, double precision, double precision, double precision) TO fomo_exec;
 -- Settlement turns an entry reservation into a simulated holding (purpose only). The executor
 -- still cannot create a reservation or change its amount.
 GRANT UPDATE (purpose) ON TABLE risk_reservation TO fomo_exec;

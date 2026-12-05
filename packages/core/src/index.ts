@@ -292,9 +292,11 @@ export {
   executionBoundary,
   jsonRpcFeeFunding,
   readFeeFunding,
+  type FeeBalance,
   type FeeFunding,
   type FeeFundingRpc,
 } from "./execution/feeFunding.js";
+export { serviceExposureConfig } from "./execution/exposure.js";
 export { rpcLookupResolver, type LookupTableResolver } from "./execution/envelope.js";
 export { buildDryRunSwap, reviewSwapMessage, type SwapTerms } from "./execution/swapReview.js";
 export { collectCreatorRecords, creatorSnapshots } from "./creator/collect.js";

@@ -61,8 +61,8 @@ describe.skipIf(!databaseUrl)("rel014 exposure integrity", () => {
     // A reservation and consumed grant written before the exposure columns existed.
     await db.query(
       `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
-       values ('exec:candidate:1', $1, 'entry', 5, now(), ''), ('exec:candidate:2', $2, 'entry', 5, now(), '')`,
-      [MINT, OTHER],
+       values ('exec:candidate:1', $1, 'entry', 5, now(), '')`,
+      [MINT],
     );
     await db.query(
       `insert into risk_authorization
@@ -76,10 +76,7 @@ describe.skipIf(!databaseUrl)("rel014 exposure integrity", () => {
     const accounts = await db.query<{ id: string; account: string }>(
       "select id, account from risk_reservation order by id",
     );
-    expect(accounts.rows).toEqual([
-      { id: "exec:candidate:1", account: WALLET },
-      { id: "exec:candidate:2", account: "" },
-    ]);
+    expect(accounts.rows).toEqual([{ id: "exec:candidate:1", account: WALLET }]);
     const store = createPostgresAuthorizationStore(db);
     // Backfilled from its authorization.
     expect(
@@ -88,7 +85,12 @@ describe.skipIf(!databaseUrl)("rel014 exposure integrity", () => {
         authorization: grant("exec:candidate:3", MINT),
       }),
     ).toBe("exposure");
-    // No authorization to name the account: an unknown account still gates (single wallet).
+    await db.query(
+      `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
+       values ('exec:candidate:2', $1, 'entry', 5, now(), '')`,
+      [OTHER],
+    );
+    // An account that was never mapped still blocks the mint. It is not guessed.
     expect(
       await store.save({
         reservation: { id: "exec:candidate:4", mint: OTHER, purpose: "entry", amount: 5 },
@@ -101,12 +103,31 @@ describe.skipIf(!databaseUrl)("rel014 exposure integrity", () => {
     expect(authorizations.rows[0]?.n).toBe("1");
   });
 
+  it("stops the upgrade when a legacy reservation has no unambiguous owner", async () => {
+    const db = await fresh("fomo_rel014_backfill_stop");
+    await db.query(
+      `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
+       values ('legacy-unmapped', $1, 'entry', 5, now(), '')`,
+      [MINT],
+    );
+    await expect(migrate(db)).rejects.toThrow(/legacy-unmapped:no_authorization/);
+    const still = await db.query<{ account: string }>(
+      "select account from risk_reservation where id = 'legacy-unmapped'",
+    );
+    expect(still.rows[0]?.account).toBe("");
+  });
+
   it("allows only entry to simulated_holding as a reservation purpose change", async () => {
     const db = await fresh("fomo_rel014_purpose");
     await db.query(
       `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
        values ('exec:candidate:1', $1, 'entry', 5, now(), $2)`,
       [MINT, WALLET],
+    );
+    await db.query(
+      `insert into cash_entry
+         (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+       values ('exec:candidate:1','exec:candidate:1','fill-1','fill',5,'quantity=simulated','simulated',now())`,
     );
     for (const purpose of ["exit", "reconciliation"]) {
       await expect(

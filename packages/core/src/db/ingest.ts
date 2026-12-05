@@ -1318,16 +1318,109 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     await client.query(
       "alter table risk_reservation add column if not exists account text not null default ''",
     );
-    // Reservations written before the exposure columns existed carry account ''. Their
-    // authorization names the wallet; without it a legacy uncertain entry would not gate a
-    // new run of the same mint.
+    await client.query("alter table risk_authorization add column if not exists fee_slot bigint");
+    await client.query(
+      "alter table risk_authorization add column if not exists fee_observed_at timestamptz",
+    );
+    await client.query(
+      "alter table risk_authorization add column if not exists fee_commit_lamports bigint",
+    );
     await client.query(`
-      update risk_reservation r set account = a.wallet
-      from risk_authorization a
-      where r.account = '' and a.reservation_id = r.id and coalesce(a.wallet, '') <> ''
+      create table if not exists qualification (
+        mint text primary key,
+        qualified_at timestamptz not null,
+        candidate_id bigint not null,
+        recorded_at timestamptz not null default now()
+      )
     `);
-    // The executor may settle an entry into a simulated holding and nothing else; any other
-    // purpose change would drop an open exposure out of the gate.
+    await client.query(`
+      create table if not exists risk_reservation_audit (
+        audit_id bigserial primary key,
+        reservation_id text not null,
+        mint text not null,
+        purpose text not null,
+        amount double precision not null,
+        execution_domain text not null,
+        cluster text not null,
+        account text not null,
+        transition text not null,
+        detail text not null,
+        recorded_at timestamptz not null default now()
+      )
+    `);
+    await client.query(`
+      create table if not exists risk_reservation_backfill_report (
+        reservation_id text primary key,
+        mint text not null,
+        reason text not null,
+        recorded_at timestamptz not null default now()
+      )
+    `);
+    // Only an authorization that names exactly one wallet is unambiguous. Anything else is
+    // reported and stops the upgrade; rows are not deleted or assigned a guessed account.
+    await client.query(`
+      update risk_reservation r
+      set account = w.wallet
+      from (
+        select reservation_id, min(wallet) as wallet
+        from risk_authorization
+        where coalesce(wallet, '') <> ''
+        group by reservation_id
+        having count(distinct wallet) = 1
+      ) w
+      where r.id = w.reservation_id
+        and r.account = ''
+        and r.purpose in ('entry', 'simulated_holding')
+        and not exists (
+          select 1 from risk_reservation other
+          where other.id <> r.id
+            and other.purpose in ('entry', 'simulated_holding')
+            and other.execution_domain = r.execution_domain
+            and other.cluster = r.cluster
+            and other.mint = r.mint
+            and (
+              other.account = w.wallet
+              or other.account = ''
+            )
+        )
+    `);
+    await client.query(`
+      insert into risk_reservation_backfill_report (reservation_id, mint, reason)
+      select r.id, r.mint,
+        case
+          when (
+            select count(distinct a.wallet) from risk_authorization a
+            where a.reservation_id = r.id and coalesce(a.wallet, '') <> ''
+          ) > 1 then 'ambiguous_wallet'
+          when (
+            select count(distinct a.wallet) from risk_authorization a
+            where a.reservation_id = r.id and coalesce(a.wallet, '') <> ''
+          ) = 0 then 'no_authorization'
+          else 'exposure_collision'
+        end
+      from risk_reservation r
+      where r.account = '' and r.purpose in ('entry', 'simulated_holding')
+      on conflict (reservation_id) do nothing
+    `);
+    await client.query(`
+      do $$
+      declare
+        n int;
+        sample text;
+      begin
+        select count(*), string_agg(reservation_id || ':' || reason, ', ' order by reservation_id)
+          into n, sample
+        from risk_reservation_backfill_report;
+        if n > 0 then
+          raise exception
+            'legacy exposure backfill stopped: % reservation(s) have no unambiguous owner (%). The rows were left in place.',
+            n, sample
+            using errcode = '23514';
+        end if;
+      end $$
+    `);
+    // The executor may settle an entry into a simulated holding only when a simulated fill
+    // already exists. Any other purpose change is refused.
     await client.query(`
       create or replace function risk_reservation_purpose_guard() returns trigger
       language plpgsql as $$
@@ -1337,10 +1430,190 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           raise exception 'risk_reservation purpose % -> % is not allowed', old.purpose, new.purpose
             using errcode = '42501';
         end if;
+        if old.purpose = 'entry' and new.purpose = 'simulated_holding' then
+          if not exists (
+            select 1 from cash_entry
+            where intent_id = old.id and kind = 'fill' and quantity_kind = 'simulated'
+          ) then
+            raise exception 'simulated holding requires a simulated fill'
+              using errcode = '42501';
+          end if;
+          if exists (
+            select 1 from execution_checkpoint
+            where intent_id = old.id
+              and (stage in ('submitted', 'ambiguous') or outcome = 'ambiguous')
+          ) then
+            raise exception 'uncertain submission cannot be settled'
+              using errcode = '42501';
+          end if;
+        end if;
         return new;
       end
       $$
     `);
+    await client.query(`
+      create or replace function record_qualification() returns trigger
+      language plpgsql security definer set search_path = public as $$
+      begin
+        insert into qualification (mint, qualified_at, candidate_id)
+        values (new.mint, new.pass_at, new.id)
+        on conflict (mint) do nothing;
+        return new;
+      end
+      $$
+    `);
+    await client.query("drop trigger if exists record_qualification on phasec_candidate");
+    await client.query(`
+      create trigger record_qualification
+      after insert on phasec_candidate
+      for each row execute function record_qualification()
+    `);
+    await client.query(`
+      create or replace function qualification_immutable() returns trigger
+      language plpgsql as $$
+      begin
+        raise exception 'qualification is immutable' using errcode = '42501';
+      end
+      $$
+    `);
+    await client.query("drop trigger if exists qualification_immutable on qualification");
+    await client.query(`
+      create trigger qualification_immutable
+      before update or delete on qualification
+      for each row execute function qualification_immutable()
+    `);
+    await client.query(`
+      create or replace function freeze_enrollment_t0() returns trigger
+      language plpgsql security definer set search_path = public as $$
+      declare
+        qualified timestamptz;
+      begin
+        if session_user not like 'fomo_exec%' then
+          return new;
+        end if;
+        select qualified_at into qualified from qualification where mint = new.mint;
+        if qualified is null then
+          raise exception 'qualification required for %', new.mint using errcode = '42501';
+        end if;
+        new.t0 := qualified;
+        new.entry_due := qualified + interval '180 seconds';
+        new.entry_deadline := qualified + interval '240 seconds';
+        return new;
+      end
+      $$
+    `);
+    await client.query(`
+      insert into qualification (mint, qualified_at, candidate_id)
+      select mint, pass_at, id from phasec_candidate
+      on conflict (mint) do nothing
+    `);
+    await client.query("drop trigger if exists freeze_enrollment_t0 on frozen_enrollment");
+    await client.query(`
+      create trigger freeze_enrollment_t0
+      before insert on frozen_enrollment
+      for each row execute function freeze_enrollment_t0()
+    `);
+    await client.query(`
+      create or replace function reservation_expire_unfilled(p_id text) returns boolean
+      language plpgsql security definer set search_path = public as $$
+      declare
+        rec risk_reservation%rowtype;
+      begin
+        select * into rec from risk_reservation where id = p_id for update;
+        if not found then
+          return false;
+        end if;
+        if rec.purpose = 'simulated_holding' then
+          return false;
+        end if;
+        if exists (
+          select 1 from risk_authorization a
+          where a.intent_id = p_id
+            and (
+              a.signature is not null
+              or a.consumed_at is not null
+              or coalesce(a.signer_status, 'none') in ('signed', 'unknown', 'signing_unknown')
+            )
+        ) then
+          return false;
+        end if;
+        if exists (select 1 from risk_authorization a where a.intent_id = p_id) then
+          if not exists (
+            select 1 from risk_authorization a
+            where a.intent_id = p_id
+              and a.signature is null
+              and a.consumed_at is null
+              and (a.invalidated_at is not null or (a.entry_deadline is not null and a.entry_deadline < now()))
+          ) then
+            return false;
+          end if;
+        end if;
+        insert into risk_reservation_audit
+          (reservation_id, mint, purpose, amount, execution_domain, cluster, account, transition, detail)
+        values
+          (rec.id, rec.mint, rec.purpose, rec.amount, rec.execution_domain, rec.cluster, rec.account,
+           'expired_unfilled', 'unsigned and not consumed');
+        delete from risk_reservation where id = p_id;
+        return true;
+      end
+      $$
+    `);
+    await client.query(`
+      create or replace function apply_simulated_settlement(
+        p_intent text,
+        p_event text,
+        p_proceeds double precision,
+        p_fee double precision,
+        p_quantity double precision
+      ) returns boolean
+      language plpgsql security definer set search_path = public as $$
+      declare
+        rec risk_reservation%rowtype;
+        qty double precision;
+        hold text;
+      begin
+        if p_proceeds < 0 or p_fee < 0 or p_quantity <= 0 or p_event is null or p_event = '' then
+          raise exception 'settlement receipt is not valid' using errcode = '42501';
+        end if;
+        if exists (
+          select 1 from cash_entry where chain_event_id = p_event and kind = 'proceeds'
+        ) then
+          return false;
+        end if;
+        select * into rec from risk_reservation where id = p_intent and purpose = 'simulated_holding' for update;
+        if not found then
+          raise exception 'no simulated holding to settle' using errcode = '42501';
+        end if;
+        select quantity, holding into qty, hold from owner_position where mint = rec.mint for update;
+        if hold is distinct from 'simulated' or qty is null or qty < p_quantity then
+          raise exception 'inventory does not cover the settlement' using errcode = '42501';
+        end if;
+        insert into cash_entry
+          (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+        values
+          (p_intent, p_intent, p_event, 'proceeds', p_proceeds, 'quantity=simulated', 'simulated', now()),
+          (p_intent, p_intent, p_event, 'fee', p_fee, 'quantity=simulated', 'simulated', now());
+        update owner_position
+        set quantity = quantity - p_quantity, observed_at = now()
+        where mint = rec.mint and holding = 'simulated';
+        insert into risk_reservation_audit
+          (reservation_id, mint, purpose, amount, execution_domain, cluster, account, transition, detail)
+        values (
+          rec.id, rec.mint, rec.purpose, rec.amount, rec.execution_domain, rec.cluster, rec.account,
+          case when qty = p_quantity then 'settled_exit' else 'partial_exit' end,
+          p_event
+        );
+        if qty = p_quantity then
+          delete from risk_reservation where id = p_intent and purpose = 'simulated_holding';
+        end if;
+        return true;
+      end
+      $$
+    `);
+    await client.query("revoke all on function reservation_expire_unfilled(text) from public");
+    await client.query(
+      "revoke all on function apply_simulated_settlement(text, text, double precision, double precision, double precision) from public",
+    );
     await client.query("drop trigger if exists risk_reservation_purpose_guard on risk_reservation");
     await client.query(`
       create trigger risk_reservation_purpose_guard
@@ -1385,7 +1658,9 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'revoke update, delete, truncate on table frozen_enrollment from fomo_exec';
           execute 'revoke update (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled) on table frozen_enrollment from fomo_exec';
           execute 'grant select, insert, update on table execution_claim to fomo_exec';
-          execute 'grant delete on table risk_reservation to fomo_exec';
+          execute 'revoke delete, truncate on table risk_reservation from fomo_exec';
+          execute 'grant execute on function reservation_expire_unfilled(text) to fomo_exec';
+          execute 'grant execute on function apply_simulated_settlement(text, text, double precision, double precision, double precision) to fomo_exec';
         end if;
         if exists (select 1 from pg_roles where rolname = 'fomo_export') then
           execute 'grant select on table execution_park to fomo_export';

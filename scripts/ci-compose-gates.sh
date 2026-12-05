@@ -8,7 +8,7 @@ cd "$root"
 app_env=$(mktemp)
 shadow_env=$(mktemp)
 fail_compose=$(mktemp)
-trap 'rm -f "$app_env" "$shadow_env" "$fail_compose" ${schema_file:-} ${manifest_file:-} ${empty_manifest:-} ${live_accepted:-} ${wrong_accepted:-}; docker compose --project-name fomo-ci --env-file "$app_env" -f infra/docker-compose.yml -f infra/docker-compose.ci.yml down -v --remove-orphans >/dev/null 2>&1 || true' EXIT
+trap 'rm -f "$app_env" "$shadow_env" "$fail_compose" ${schema_file:-} ${manifest_file:-} ${empty_manifest:-} ${live_accepted:-} ${wrong_accepted:-}; docker rm -f fomo-ci-fee >/dev/null 2>&1 || true; docker compose --project-name fomo-ci --env-file "$app_env" -f infra/docker-compose.yml -f infra/docker-compose.ci.yml down -v --remove-orphans >/dev/null 2>&1 || true' EXIT
 
 cat >"$app_env" <<'EOF'
 POSTGRES_USER=fomo
@@ -292,6 +292,8 @@ startup_mode=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select mode
 test "$startup_mode" = "signing_halt"
 compose exec -T postgres psql -U fomo -d fomo -c "update risk_control set mode = 'open' where id = 1"
 compose exec -T postgres psql -U fomo -d fomo -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), '9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK', 'post_graduation', 'wallet', 'pass', 'admitted', false, false, now())"
+docker rm -f fomo-ci-fee >/dev/null 2>&1 || true
+docker run -d --name fomo-ci-fee --network "$network" --entrypoint node "$image" -e 'const http=require("node:http");http.createServer((req,res)=>{req.on("data",()=>{});req.on("end",()=>{res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify({jsonrpc:"2.0",id:1,result:{context:{slot:1},value:5000000}}));});}).listen(8792,"0.0.0.0");'
 compose --profile paper run -d --name fomo-ci-executor --no-deps --entrypoint node \
   -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
   -e SIGNER_URL=http://127.0.0.1:8790 \
@@ -299,11 +301,13 @@ compose --profile paper run -d --name fomo-ci-executor --no-deps --entrypoint no
   -e SIGNER_TOKEN=ci-signer-token \
   -e AUTHORIZER_TOKEN=ci-authorizer-token \
   -e SIGNER_PUBLIC_KEY=99Fj2XCzfnUfeVwUJsirvcuNpiMw7HKe54nu4zsPye9j \
+  -e SOLANA_RPC_URL=http://fomo-ci-fee:8792/ \
   -e AUTOBUY_MODE=dry_run \
   screener apps/ingestor/dist/serviceLoop.js executor
 docker run -d --name fomo-ci-authorizer --network container:fomo-ci-executor --entrypoint node \
   -e DATABASE_URL=postgres://fomo_auth:password1@postgres:5432/fomo \
   -e AUTHORIZER_TOKEN=ci-authorizer-token \
+  -e SOLANA_RPC_URL=http://fomo-ci-fee:8792/ \
   "$image" apps/ingestor/dist/authorizer.js
 docker run -d --name fomo-ci-signer --network container:fomo-ci-executor --entrypoint node \
   -e SIGNER_MODE=test \

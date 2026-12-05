@@ -5,6 +5,7 @@ import type pg from "pg";
 
 import { ENTRY_DEADLINE_MS } from "./entryWindow.js";
 import { exposureKey, PRIMARY_CLUSTER, PRIMARY_EXECUTION_DOMAIN } from "./exposure.js";
+import { LIVE_FEE_RESERVE_LAMPORTS, type FeeFundingRpc } from "./feeFunding.js";
 import { readRiskMode, type RiskMode } from "./ledger.js";
 import { hashMessage } from "./message.js";
 import { reviewSwapMessage, type SwapTerms } from "./swapReview.js";
@@ -83,6 +84,16 @@ export interface AuthorizationStore {
     signature: string | null;
     lastValidBlockHeight: number | null;
   }): Promise<boolean>;
+  /** Fee lamports still committed by other open reservations for this payer. */
+  outstandingFeeLamports?(wallet: string, exceptIntentId: string): Promise<number>;
+  /** Records the authorizer's own balance observation. Not supplied by the executor. */
+  recordFeeObservation?(input: {
+    intentId: string;
+    slot: number;
+    observedAt: number;
+    commitLamports: number;
+  }): Promise<void>;
+  feeCommitment?(intentId: string): Promise<{ wallet: string; commitLamports: number } | null>;
 }
 
 export function issueAuthorization(
@@ -477,6 +488,18 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
     if (input.signer === "refused" && input.signature === null) row.invalidated = true;
     return Promise.resolve(true);
   }
+
+  outstandingFeeLamports(): Promise<number> {
+    return Promise.resolve(0);
+  }
+
+  recordFeeObservation(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  feeCommitment(): Promise<{ wallet: string; commitLamports: number } | null> {
+    return Promise.resolve(null);
+  }
 }
 
 interface AuthorizationRow {
@@ -805,6 +828,37 @@ export function createPostgresAuthorizationStore(
       );
       return (result.rowCount ?? 0) > 0;
     },
+    async outstandingFeeLamports(wallet, exceptIntentId) {
+      const result = await pool.query<{ total: string }>(
+        `select coalesce(sum(fee_commit_lamports), 0)::text as total
+         from risk_authorization a
+         where a.wallet = $1
+           and a.invalidated_at is null
+           and a.fee_commit_lamports is not null
+           and ($2 = '' or a.intent_id <> $2)
+           and exists (select 1 from risk_reservation r where r.id = a.intent_id)`,
+        [wallet, exceptIntentId],
+      );
+      return Number(result.rows[0]?.total ?? "0");
+    },
+    async recordFeeObservation(input) {
+      await pool.query(
+        `update risk_authorization
+         set fee_slot = $2, fee_observed_at = to_timestamp($3 / 1000.0), fee_commit_lamports = $4
+         where intent_id = $1`,
+        [input.intentId, input.slot, input.observedAt, input.commitLamports],
+      );
+    },
+    async feeCommitment(intentId) {
+      const result = await pool.query<{ wallet: string; commit: string | null }>(
+        `select wallet, fee_commit_lamports::text as commit
+         from risk_authorization where intent_id = $1`,
+        [intentId],
+      );
+      const row = result.rows[0];
+      if (!row || row.commit === null) return null;
+      return { wallet: row.wallet, commitLamports: Number(row.commit) };
+    },
   };
 }
 
@@ -815,6 +869,8 @@ export async function startAuthorizer(input: {
   now?: () => number;
   resolver?: LookupTableResolver;
   slot?: number;
+  /** When set, the authorizer reads the fee payer's balance itself. A request cannot say ready. */
+  feeFunding?: FeeFundingRpc;
 }): Promise<{ url: string; close: () => Promise<void> }> {
   if (!input.token) throw new Error("authorizer token is required");
   const now = input.now ?? Date.now;
@@ -828,6 +884,7 @@ export async function startAuthorizer(input: {
         now,
         input.resolver,
         input.slot,
+        input.feeFunding,
       );
     } catch {
       json(response, 500, { ok: false, reason: "unavailable" });
@@ -835,6 +892,40 @@ export async function startAuthorizer(input: {
   });
   await listenLocal(server, input.port ?? 0);
   return bound(server);
+}
+
+/**
+ * The authorizer's own balance read. Executor fields such as `ready` are not consulted.
+ * The required amount is this authorization's fee commitment plus other open commitments
+ * for the same fee payer.
+ */
+async function assessFeeFunding(
+  feeFunding: FeeFundingRpc,
+  store: AuthorizationStore,
+  wallet: string,
+  exceptIntentId: string,
+  at: number,
+): Promise<
+  | { ok: true; slot: number; observedAt: number; commitLamports: number }
+  | { ok: false; reason: string }
+> {
+  let balance: { lamports: number; slot: number } | null;
+  try {
+    balance = (await feeFunding.getBalance?.(wallet)) ?? null;
+  } catch {
+    balance = null;
+  }
+  if (!balance) return { ok: false, reason: "fee_funding_unknown" };
+  const observedAt = at;
+  if (!Number.isSafeInteger(balance.slot) || balance.slot < 0) {
+    return { ok: false, reason: "fee_funding_unknown" };
+  }
+  const outstanding = (await store.outstandingFeeLamports?.(wallet, exceptIntentId)) ?? 0;
+  const commitLamports = LIVE_FEE_RESERVE_LAMPORTS;
+  if (balance.lamports < commitLamports + outstanding) {
+    return { ok: false, reason: "fee_funding_shortfall" };
+  }
+  return { ok: true, slot: balance.slot, observedAt, commitLamports };
 }
 
 async function handleAuthorizer(
@@ -845,6 +936,7 @@ async function handleAuthorizer(
   now: () => number,
   resolver: LookupTableResolver | undefined,
   slot: number | undefined,
+  feeFunding: FeeFundingRpc | undefined,
 ): Promise<void> {
   if (!authorized(request, token)) {
     json(response, 401, { ok: false, reason: "unauthorized" });
@@ -873,6 +965,10 @@ async function handleAuthorizer(
     signature?: string;
     disposition?: string;
     entryDeadline?: number | null;
+    /** Ignored. Readiness is the authorizer's own balance read. */
+    ready?: boolean;
+    /** Ignored. The domain is the authorizer process configuration. */
+    executionDomain?: string;
   };
   try {
     parsed = JSON.parse(body) as typeof parsed;
@@ -884,6 +980,16 @@ async function handleAuthorizer(
     if (!parsed.intentId || !parsed.txHash) {
       json(response, 400, { ok: false, reason: "body" });
       return;
+    }
+    if (feeFunding && parsed.replay !== true) {
+      const commitment = await store.feeCommitment?.(parsed.intentId);
+      if (commitment && commitment.commitLamports > 0) {
+        const again = await assessFeeFunding(feeFunding, store, commitment.wallet, "", now());
+        if (!again.ok) {
+          json(response, 200, { ok: false, reason: again.reason });
+          return;
+        }
+      }
     }
     json(
       response,
@@ -941,21 +1047,36 @@ async function handleAuthorizer(
     return;
   }
   const txMessage = Buffer.from(parsed.txMessageBase64, "base64");
-  json(
-    response,
-    200,
-    await authorizeIntent(store, {
+  const at = now();
+  let feeRecord: { slot: number; observedAt: number; commitLamports: number } | null = null;
+  if (feeFunding && (parsed.purpose === "entry" || parsed.purpose === "exit")) {
+    const decision = await assessFeeFunding(feeFunding, store, parsed.wallet, parsed.intentId, at);
+    if (!decision.ok) {
+      json(response, 200, { ok: false, reason: decision.reason });
+      return;
+    }
+    feeRecord = decision;
+  }
+  const issued = await authorizeIntent(store, {
+    intentId: parsed.intentId,
+    mint: parsed.mint,
+    purpose: parsed.purpose,
+    txMessage,
+    wallet: parsed.wallet,
+    at,
+    reservationUsd: parsed.reservationUsd ?? (parsed.purpose === "entry" ? 5 : 0),
+    resolver,
+    slot,
+  });
+  if (issued.ok && feeRecord) {
+    await store.recordFeeObservation?.({
       intentId: parsed.intentId,
-      mint: parsed.mint,
-      purpose: parsed.purpose,
-      txMessage,
-      wallet: parsed.wallet,
-      at: now(),
-      reservationUsd: parsed.reservationUsd ?? (parsed.purpose === "entry" ? 5 : 0),
-      resolver,
-      slot,
-    }),
-  );
+      slot: feeRecord.slot,
+      observedAt: feeRecord.observedAt,
+      commitLamports: feeRecord.commitLamports,
+    });
+  }
+  json(response, 200, issued);
 }
 
 function authorized(request: IncomingMessage, token: string): boolean {

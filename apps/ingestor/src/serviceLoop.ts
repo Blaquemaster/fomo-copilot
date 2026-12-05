@@ -1,6 +1,7 @@
 import {
   createPool,
   jsonRpcFeeFunding,
+  serviceExposureConfig,
   runCreatorOnce,
   runEvaluationOnce,
   recoverDurable,
@@ -44,10 +45,15 @@ if (kind === "executor" && clients === null) {
   process.exit(1);
 }
 
-// The execution boundary reads fee funding from this RPC. Unset means unknown, which is not ready.
+// The execution boundary reads fee funding before it authorizes. Unset is an unknown balance,
+// which is not ready, so the executor does not authorize.
 const feeRpcUrl = process.env["SOLANA_RPC_URL"];
 const feeFunding =
-  kind === "executor" && feeRpcUrl ? jsonRpcFeeFunding({ endpoint: feeRpcUrl }) : undefined;
+  kind === "executor"
+    ? feeRpcUrl
+      ? jsonRpcFeeFunding({ endpoint: feeRpcUrl })
+      : { getBalanceLamports: () => Promise.resolve(null) }
+    : undefined;
 
 const pool = createPool(databaseUrl);
 const abort = new AbortController();
@@ -93,7 +99,13 @@ try {
       if (kind === "executor") await recoverDurable(pool, new Date());
       const report =
         kind === "executor"
-          ? await runExecutorOnce(pool, { now: new Date(), clients, feeFunding })
+          ? await runExecutorOnce(pool, {
+              now: new Date(),
+              clients,
+              feeFunding,
+              executionDomain: serviceExposureConfig().executionDomain,
+              cluster: serviceExposureConfig().cluster,
+            })
           : kind === "reconcile"
             ? await runReconcileOnce(pool, new Date())
             : kind === "history"

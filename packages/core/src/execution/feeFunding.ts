@@ -3,8 +3,16 @@
  * An unknown balance is not ready for live execution. The caller supplies the RPC; this module
  * does not contact a network.
  */
+export interface FeeBalance {
+  lamports: number;
+  /** Slot of the getBalance context. A balance is an observation, not a reservation. */
+  slot: number;
+}
+
 export interface FeeFundingRpc {
   getBalanceLamports: (wallet: string) => Promise<number | null>;
+  /** Present when the reader can name the slot. Missing slot is not usable evidence. */
+  getBalance?: (wallet: string) => Promise<FeeBalance | null>;
 }
 
 export type FeeFunding =
@@ -31,8 +39,11 @@ export function liveExecutionReady(input: { feeCapOk: boolean; funding: FeeFundi
   return input.feeCapOk && input.funding.ready;
 }
 
-/** Lamports the execution boundary asks the funding gate to cover. */
+/** Lamports one new authorization commits for its fee, before outstanding commitments. */
 export const LIVE_FEE_RESERVE_LAMPORTS = 5_000;
+
+/** A getBalance observation older than this is not fresh evidence. */
+export const FEE_OBSERVATION_MAX_AGE_MS = 30_000;
 
 /**
  * The execution boundary's submission decision. Live submission is held, so a ready
@@ -64,32 +75,39 @@ export function jsonRpcFeeFunding(input: {
 }): FeeFundingRpc {
   const fetchImpl = input.fetchImpl ?? fetch;
   const timeoutMs = input.timeoutMs ?? 5_000;
+  const read = async (wallet: string): Promise<FeeBalance | null> => {
+    let body: unknown;
+    try {
+      const response = await fetchImpl(input.endpoint, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "getBalance",
+          params: [wallet, { commitment: "confirmed" }],
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!response.ok) return null;
+      body = await response.json();
+    } catch {
+      return null;
+    }
+    if (typeof body !== "object" || body === null) return null;
+    const record = body as {
+      error?: unknown;
+      result?: { value?: unknown; context?: { slot?: unknown } };
+    };
+    if (record.error !== undefined) return null;
+    const value = record.result?.value;
+    const slot = record.result?.context?.slot;
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return null;
+    if (typeof slot !== "number" || !Number.isSafeInteger(slot) || slot < 0) return null;
+    return { lamports: value, slot };
+  };
   return {
-    getBalanceLamports: async (wallet) => {
-      let body: unknown;
-      try {
-        const response = await fetchImpl(input.endpoint, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "getBalance",
-            params: [wallet, { commitment: "confirmed" }],
-          }),
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-        if (!response.ok) return null;
-        body = await response.json();
-      } catch {
-        return null;
-      }
-      if (typeof body !== "object" || body === null) return null;
-      const record = body as { error?: unknown; result?: { value?: unknown } };
-      if (record.error !== undefined) return null;
-      const value = record.result?.value;
-      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return null;
-      return value;
-    },
+    getBalance: read,
+    getBalanceLamports: async (wallet) => (await read(wallet))?.lamports ?? null,
   };
 }
