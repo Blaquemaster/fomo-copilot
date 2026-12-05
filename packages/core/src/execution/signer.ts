@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { sign, timingSafeEqual, type KeyObject } from "node:crypto";
 
 import { maySubmitToNetwork } from "./contract.js";
+import { ENTRY_GRACE_MS } from "./entryWindow.js";
 import type { DurableAuthorization } from "./authorizer.js";
 import type { LookupTableResolver } from "./envelope.js";
 import { reviewSwapMessage } from "./swapReview.js";
@@ -77,9 +78,21 @@ export async function signAuthorizedMessage(input: {
   }
   if (stored.ok) return { ok: false, signature: null, reason: "signing_unknown", submit: false };
   const consumed = await input.consume(input.intentId, reviewed.terms.txHash);
-  if (!consumed.ok) return refused(consumed.reason);
+  if (!consumed.ok) {
+    // The grant stays valid. A new signature is not created before the window.
+    if (consumed.reason === "entry_not_due") {
+      return { ok: false, signature: null, reason: "entry_not_due", submit: false };
+    }
+    return refused(consumed.reason);
+  }
   const authorization = consumed.authorization;
   const now = input.now ?? Date.now();
+  const due =
+    authorization.entryDue ??
+    (authorization.entryDeadline === null ? null : authorization.entryDeadline - ENTRY_GRACE_MS);
+  if (due !== null && now < due) {
+    return { ok: false, signature: null, reason: "entry_not_due", submit: false };
+  }
   if (authorization.entryDeadline !== null && now > authorization.entryDeadline) {
     return { ok: false, signature: null, reason: "signing_unknown", submit: false };
   }

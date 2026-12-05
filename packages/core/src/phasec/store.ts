@@ -70,6 +70,8 @@ export interface PhaseCStore {
   markScaled(rows: readonly PlannedScale[], at: Date): Promise<void>;
   saveQuoteFailures(rows: readonly PlannedQuoteFailure[], at: Date): Promise<void>;
   insertCandidates(rows: readonly CandidateLogRow[], at: Date): Promise<void>;
+  /** Asks the fixture quote provider and records an outcome for each signed exit leg. */
+  recordQuotedExits(at: Date): Promise<void>;
   recordWalletList(
     listHash: string,
     walletCount: number,

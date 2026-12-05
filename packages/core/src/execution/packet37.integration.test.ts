@@ -130,7 +130,12 @@ async function quoteExit(
     legId: input.legId,
     domain: "simulated:primary",
     chain: "solana",
-    account: "quote",
+    account:
+      (
+        await db.query<{ account: string }>("select account from risk_reservation where id = $1", [
+          input.positionId,
+        ])
+      ).rows[0]?.account ?? "",
     quote: {
       quantity: input.quantity,
       proceeds: input.proceeds,
@@ -442,7 +447,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       })(),
     );
     pools.push(again);
-    expect(await settleSimulatedOutcome(again, "outcome-loss")).toBe(false);
+    expect(await settleSimulatedOutcome(again, "outcome-loss")).toBe(true);
     expect(await spendable(box.db, fullLoss)).toBe(992);
     expect(await authorizerSpendable()).toBe(972);
     const proceeds = await box.db.query(
@@ -928,7 +933,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     });
     expect(await spendable(box.db, runB)).toBe(1001);
     expect(await createPostgresAuthorizationStore(box.auth).reservedTotal()).toBe(-1);
-    expect(await settleSimulatedOutcome(box.exec, "outcome-run-b-partial")).toBe(false);
+    expect(await settleSimulatedOutcome(box.exec, "outcome-run-b-partial")).toBe(true);
 
     const rest = await reserveExitLeg(box.exec, runB, 6, "exit-leg:run-b:2");
     expect(await reserveExitLeg(box.exec, runB, 6, "exit-leg:run-b:9")).toBe(rest);
@@ -945,7 +950,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     });
     expect(await spendable(box.db, runB)).toBe(1012);
     expect(await createPostgresAuthorizationStore(box.auth).reservedTotal()).toBe(-12);
-    expect(await settleSimulatedOutcome(box.exec, "outcome-run-b-rest")).toBe(false);
+    expect(await settleSimulatedOutcome(box.exec, "outcome-run-b-rest")).toBe(true);
     const restarted = createPool(
       (() => {
         const url = new URL(databaseUrl ?? "");
@@ -956,7 +961,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       })(),
     );
     pools.push(restarted);
-    expect(await settleSimulatedOutcome(restarted, "outcome-run-b-rest")).toBe(false);
+    expect(await settleSimulatedOutcome(restarted, "outcome-run-b-rest")).toBe(true);
     expect(await spendable(box.db, runB)).toBe(1012);
     expect(await createPostgresAuthorizationStore(box.auth).reservedTotal()).toBe(-12);
     const qty = await box.db.query<{ quantity: number }>(

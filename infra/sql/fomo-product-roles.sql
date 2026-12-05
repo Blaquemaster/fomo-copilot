@@ -103,6 +103,11 @@ REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE
 -- fomo_screen writes admissions. It does not write raw events.
 GRANT SELECT ON TABLE raw_events, pump_trade, wallet_fill, tracked_wallet TO fomo_screen;
 GRANT SELECT, INSERT ON TABLE phasec_candidate, phasec_alert TO fomo_screen;
+GRANT EXECUTE ON FUNCTION qualify_run(text, text, text, timestamptz, text, text) TO fomo_screen;
+GRANT EXECUTE ON FUNCTION create_simulated_outcome(text, text, text, double precision, text, text, text, double precision, double precision, timestamptz, timestamptz, text, text, timestamptz) TO fomo_screen;
+GRANT SELECT ON TABLE exit_leg TO fomo_screen;
+GRANT SELECT ON TABLE simulated_outcome TO fomo_screen;
+GRANT SELECT ON TABLE risk_authorization TO fomo_screen;
 GRANT USAGE, SELECT ON SEQUENCE phasec_candidate_id_seq, phasec_alert_id_seq TO fomo_screen;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE raw_events FROM fomo_screen;
 
@@ -145,6 +150,11 @@ GRANT EXECUTE ON FUNCTION settle_simulated_outcome(text) TO fomo_exec;
 GRANT EXECUTE ON FUNCTION apply_simulated_settlement(text, text, double precision, double precision, double precision) TO fomo_exec;
 GRANT EXECUTE ON FUNCTION reserve_exit_leg(text, double precision) TO fomo_exec;
 GRANT EXECUTE ON FUNCTION reserve_exit_leg(text, double precision, text) TO fomo_exec;
+GRANT EXECUTE ON FUNCTION book_simulated_holding(text) TO fomo_exec;
+GRANT EXECUTE ON FUNCTION record_fill_marker(text, text, double precision, text, text) TO fomo_exec;
+GRANT EXECUTE ON FUNCTION apply_execution_receipt(text) TO fomo_exec;
+GRANT EXECUTE ON FUNCTION record_partial_marker(text, text) TO fomo_exec;
+GRANT EXECUTE ON FUNCTION record_checkpoint_fee(text, text) TO fomo_exec;
 -- Settlement turns an entry reservation into a simulated holding (purpose only). The executor
 -- still cannot create a reservation or change its amount.
 GRANT UPDATE (purpose) ON TABLE risk_reservation TO fomo_exec;
@@ -158,6 +168,7 @@ GRANT SELECT ON TABLE risk_control TO fomo_auth;
 REVOKE SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLE frozen_enrollment FROM fomo_auth;
 GRANT SELECT (id, t0) ON TABLE frozen_enrollment TO fomo_auth;
 GRANT SELECT ON TABLE qualification TO fomo_auth;
+GRANT SELECT ON TABLE exit_leg TO fomo_auth;
 -- Spendable cash counts settled simulated exits from the settlement audit, which only the
 -- settlement function writes. It does not read executor-written cash rows.
 GRANT SELECT ON TABLE risk_reservation_audit TO fomo_auth;

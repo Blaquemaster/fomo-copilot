@@ -29,6 +29,8 @@ export interface DurableAuthorization {
   expiresAt: number;
   /** Immutable entry deadline bound at authorization. Null for exits. */
   entryDeadline: number | null;
+  /** T0+180s. Null for exits. A new signature is refused before this. */
+  entryDue?: number | null;
   /** Durable signature. Consumption alone does not set this. */
   signature: string | null;
 }
@@ -66,6 +68,7 @@ export interface AuthorizationStore {
    * deadline has passed at `at`, so consumption was refused for the deadline and nothing was
    * consumed. Used only to name the refusal.
    */
+  entryNotDue?(intentId: string, txHash: string, at: number): Promise<boolean>;
   entryDeadlinePassed?(intentId: string, txHash: string, at: number): Promise<boolean>;
   /**
    * Returns an authorization that was already consumed for this exact message and never
@@ -117,6 +120,7 @@ export function issueAuthorization(
     terms: SwapTerms;
     /** Entry deadline copied into the grant. Exits omit it. */
     entryDeadline?: number | null;
+    entryDue?: number | null;
   },
 ):
   | {
@@ -184,6 +188,7 @@ export function issueAuthorization(
     programs: input.terms.programs,
     expiresAt: input.at + AUTHORIZATION_TTL_MS,
     entryDeadline: input.purpose === "entry" ? (input.entryDeadline ?? null) : null,
+    entryDue: input.purpose === "entry" ? (input.entryDue ?? null) : null,
     signature: null,
   };
   return { ok: true, authorization, reservationAmount: input.reservationUsd };
@@ -200,6 +205,7 @@ export async function authorizeIntent(
     at: number;
     reservationUsd: number;
     entryDeadline?: number | null;
+    entryDue?: number | null;
     slot?: number;
     resolver?: LookupTableResolver;
   },
@@ -221,6 +227,7 @@ export async function authorizeIntent(
   );
   if (!reviewed.ok) return reviewed;
   let entryDeadline: number | null = null;
+  let entryDue: number | null = null;
   if (input.purpose === "entry") {
     let t0: number | null;
     try {
@@ -229,13 +236,15 @@ export async function authorizeIntent(
       return { ok: false, reason: "control_unreadable" };
     }
     entryDeadline = t0 === null ? null : t0 + ENTRY_DEADLINE_MS;
+    entryDue = t0 === null ? null : t0 + ENTRY_DUE_MS;
     // The frozen schedule enters at T0+180s. Before that the run is scheduled, not signable,
     // whatever the executor's clock says. Nothing is reserved.
-    if (t0 !== null && input.at < t0 + ENTRY_DUE_MS) return { ok: false, reason: "entry_not_due" };
+    if (entryDue !== null && input.at < entryDue) return { ok: false, reason: "entry_not_due" };
   }
   const issued = issueAuthorization(control, await store.reservedTotal(input.intentId), {
     ...input,
     entryDeadline,
+    entryDue,
     terms: reviewed.terms,
   });
   if (!issued.ok) return issued;
@@ -270,6 +279,9 @@ export async function consumeAuthorization(
   }
   const row = await store.consume(input.intentId, input.txHash, input.at);
   if (!row) {
+    if (await store.entryNotDue?.(input.intentId, input.txHash, input.at)) {
+      return { ok: false, reason: "entry_not_due" };
+    }
     if (await store.entryDeadlinePassed?.(input.intentId, input.txHash, input.at)) {
       return { ok: false, reason: "entry_deadline" };
     }
@@ -448,9 +460,22 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
       return Promise.resolve(null);
     }
     // The bound entry deadline is enforced at consumption, on the authorizer's clock.
+    if (row.entryDue != null && at < row.entryDue) return Promise.resolve(null);
     if (row.entryDeadline !== null && at > row.entryDeadline) return Promise.resolve(null);
     row.consumed = true;
     return Promise.resolve({ ...row });
+  }
+
+  entryNotDue(intentId: string, txHash: string, at: number): Promise<boolean> {
+    const row = this.rows.get(intentId);
+    return Promise.resolve(
+      !!row &&
+        row.txHash === txHash &&
+        !row.consumed &&
+        !row.invalidated &&
+        row.entryDue != null &&
+        at < row.entryDue,
+    );
   }
 
   entryDeadlinePassed(intentId: string, txHash: string, at: number): Promise<boolean> {
@@ -539,6 +564,7 @@ interface AuthorizationRow {
   programs: string;
   expires_at: Date;
   entry_deadline: Date | null;
+  entry_due: Date | null;
   signature: string | null;
 }
 
@@ -558,6 +584,7 @@ function fromAuthorizationRow(row: AuthorizationRow): DurableAuthorization {
     programs: row.programs.length === 0 ? [] : row.programs.split(","),
     expiresAt: row.expires_at.getTime(),
     entryDeadline: row.entry_deadline ? row.entry_deadline.getTime() : null,
+    entryDue: row.entry_due ? row.entry_due.getTime() : null,
     signature: row.signature,
   };
 }
@@ -636,6 +663,7 @@ export function createPostgresAuthorizationStore(
         input.authorization.programs.join(","),
         input.authorization.expiresAt,
         input.authorization.entryDeadline,
+        input.authorization.entryDue ?? null,
       ];
       try {
         await client.query("begin");
@@ -689,6 +717,7 @@ export function createPostgresAuthorizationStore(
                min_out = $8, output_mint = $9, destination = $10, alt_pins = $11, programs = $12,
                expires_at = to_timestamp($13 / 1000.0),
                entry_deadline = to_timestamp($14::double precision / 1000.0),
+               entry_due = to_timestamp($15::double precision / 1000.0),
                invalidated_at = null, consumed_at = null, signature = null,
                signer_status = 'none', last_valid_block_height = null
              where intent_id = $1 and reservation_id = $2`,
@@ -733,9 +762,11 @@ export function createPostgresAuthorizationStore(
         await client.query(
           `insert into risk_authorization
             (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees,
-             min_out, output_mint, destination, alt_pins, programs, expires_at, entry_deadline, created_at)
+             min_out, output_mint, destination, alt_pins, programs, expires_at, entry_deadline,
+             entry_due, created_at)
            values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,to_timestamp($13 / 1000.0),
-             to_timestamp($14::double precision / 1000.0),now())`,
+             to_timestamp($14::double precision / 1000.0),
+             to_timestamp($15::double precision / 1000.0), now())`,
           values,
         );
         await client.query("commit");
@@ -772,11 +803,13 @@ export function createPostgresAuthorizationStore(
         programs: string;
         expires_at: Date;
         entry_deadline: Date | null;
+        entry_due: Date | null;
         signature: string | null;
       }>(
         `update risk_authorization
          set consumed_at = now()
          where intent_id = $1 and tx_hash = $2 and consumed_at is null and invalidated_at is null
+           and (entry_due is null or entry_due <= to_timestamp($3 / 1000.0))
            and (entry_deadline is null or entry_deadline >= to_timestamp($3 / 1000.0))
            and (
              (last_valid_block_height is null and expires_at > to_timestamp($3 / 1000.0))
@@ -786,11 +819,21 @@ export function createPostgresAuthorizationStore(
              )
            )
          returning intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees,
-           min_out, output_mint, destination, alt_pins, programs, expires_at, entry_deadline, signature`,
+           min_out, output_mint, destination, alt_pins, programs, expires_at, entry_deadline,
+           entry_due, signature`,
         [intentId, txHash, at, currentBlockHeight],
       );
       const row = result.rows[0];
       return row ? fromAuthorizationRow(row) : null;
+    },
+    async entryNotDue(intentId, txHash, at) {
+      const result = await pool.query(
+        `select 1 from risk_authorization
+         where intent_id = $1 and tx_hash = $2 and consumed_at is null and invalidated_at is null
+           and entry_due is not null and entry_due > to_timestamp($3 / 1000.0)`,
+        [intentId, txHash, at],
+      );
+      return (result.rowCount ?? 0) > 0;
     },
     async entryDeadlinePassed(intentId, txHash, at) {
       const result = await pool.query(
@@ -804,7 +847,8 @@ export function createPostgresAuthorizationStore(
     async replay(intentId, txHash) {
       const result = await pool.query<AuthorizationRow>(
         `select intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees,
-           min_out, output_mint, destination, alt_pins, programs, expires_at, entry_deadline, signature
+           min_out, output_mint, destination, alt_pins, programs, expires_at, entry_deadline,
+           entry_due, signature
          from risk_authorization
          where intent_id = $1 and tx_hash = $2 and consumed_at is not null and invalidated_at is null`,
         [intentId, txHash],
@@ -823,15 +867,43 @@ export function createPostgresAuthorizationStore(
       return (result.rowCount ?? 0) > 0;
     },
     async recordSignature(intentId, txHash, signature) {
-      const result = await pool.query(
-        `update risk_authorization
-         set signature = $3, signer_status = 'signed'
-         where intent_id = $1 and tx_hash = $2 and consumed_at is not null
-           and invalidated_at is null and (signature is null or signature = $3)
-         returning intent_id`,
-        [intentId, txHash, signature],
-      );
-      return (result.rowCount ?? 0) > 0;
+      const client = await pool.connect();
+      try {
+        await client.query("begin");
+        const result = await client.query(
+          `update risk_authorization
+           set signature = $3, signer_status = 'signed'
+           where intent_id = $1 and tx_hash = $2 and consumed_at is not null
+             and invalidated_at is null and (signature is null or signature = $3)
+           returning intent_id`,
+          [intentId, txHash, signature],
+        );
+        if ((result.rowCount ?? 0) === 0) {
+          await client.query("rollback");
+          return false;
+        }
+        // The signature binds the leg that already exists. Consumption alone does not.
+        await client.query(
+          `update risk_authorization a set
+             bound_position = leg.position_id,
+             bound_leg = leg.id,
+             bound_quantity = leg.quantity,
+             bound_mint = leg.mint,
+             bound_domain = r.execution_domain,
+             bound_account = r.account
+           from exit_leg leg
+           join risk_reservation r on r.id = leg.position_id
+           where a.intent_id = $1 and leg.id = a.intent_id and a.signature = $2`,
+          [intentId, signature],
+        );
+        await client.query("commit");
+        return true;
+      } catch (error) {
+        await client.query("rollback");
+        throw error;
+      } finally {
+        client.release();
+      }
     },
     async refuse(input) {
       if (input.disposition !== "refused") return false;

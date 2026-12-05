@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
 import { authorizeIntent, consumeAuthorization, MemoryAuthorizationStore } from "./authorizer.js";
 import { ENTRY_DEADLINE_MS, ENTRY_DUE_MS } from "./entryWindow.js";
+import { serviceExposureConfig } from "./exposure.js";
 import { accountFromLabel, hashMessage } from "./message.js";
 import { TOKEN_PROGRAM_ID } from "./pda.js";
 import { buildDryRunSwap } from "./swapReview.js";
@@ -242,5 +243,17 @@ describe("risk authorizer", () => {
     });
     expect(await store.reservedTotal()).toBe(0);
     expect((await request(10_000 + ENTRY_DUE_MS)).ok).toBe(true);
+  });
+
+  it("refuses to start when the signer and the named trading account disagree", () => {
+    const previousSigner = process.env["SIGNER_PUBLIC_KEY"];
+    const previousNamed = process.env["EXECUTION_ACCOUNT"];
+    process.env["SIGNER_PUBLIC_KEY"] = "wallet-a";
+    process.env["EXECUTION_ACCOUNT"] = "wallet-b";
+    expect(() => serviceExposureConfig()).toThrow(/disagree/);
+    if (previousSigner === undefined) delete process.env["SIGNER_PUBLIC_KEY"];
+    else process.env["SIGNER_PUBLIC_KEY"] = previousSigner;
+    if (previousNamed === undefined) delete process.env["EXECUTION_ACCOUNT"];
+    else process.env["EXECUTION_ACCOUNT"] = previousNamed;
   });
 });

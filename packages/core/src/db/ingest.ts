@@ -1310,6 +1310,21 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       "alter table risk_authorization add column if not exists entry_deadline timestamptz",
     );
     await client.query(
+      "alter table risk_authorization add column if not exists entry_due timestamptz",
+    );
+    await client.query(
+      "alter table risk_authorization add column if not exists bound_position text",
+    );
+    await client.query("alter table risk_authorization add column if not exists bound_leg text");
+    await client.query(
+      "alter table risk_authorization add column if not exists bound_quantity double precision",
+    );
+    await client.query("alter table risk_authorization add column if not exists bound_domain text");
+    await client.query(
+      "alter table risk_authorization add column if not exists bound_account text",
+    );
+    await client.query("alter table risk_authorization add column if not exists bound_mint text");
+    await client.query(
       "alter table risk_reservation add column if not exists execution_domain text not null default 'simulated:primary'",
     );
     await client.query(
@@ -1418,15 +1433,13 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           "alter table risk_reservation_backfill_report add column if not exists resolved_at timestamptz",
         );
         // The report lists what is unresolved now. A row resolved by a later run keeps its history.
-        await reporter.query(
-          "delete from risk_reservation_backfill_report where resolved_at is null",
-        );
         for (const row of unmapped.rows) {
           await reporter.query(
             `insert into risk_reservation_backfill_report (reservation_id, mint, reason)
              values ($1, $2, $3)
              on conflict (reservation_id) do update
-               set mint = excluded.mint, reason = excluded.reason, recorded_at = now(), resolved_at = null`,
+               set reason = excluded.reason
+               where risk_reservation_backfill_report.resolved_at is null`,
             [row.id, row.mint, row.reason],
           );
         }
@@ -1453,10 +1466,19 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     await client.query(
       "alter table risk_reservation_backfill_report add column if not exists resolved_at timestamptz",
     );
-    // Every reservation now has one owner, so earlier report rows are resolved, not current.
-    await client.query(
-      "update risk_reservation_backfill_report set resolved_at = now() where resolved_at is null",
-    );
+    // Stamp only rows whose reservation now has an owner. A later failure rolls this back
+    // with the migration, so a failed remediation stays unresolved.
+    await client.query(`
+      update risk_reservation_backfill_report report
+      set resolved_at = now()
+      where report.resolved_at is null
+        and not exists (
+          select 1 from risk_reservation r
+          where r.id = report.reservation_id
+            and r.account = ''
+            and r.purpose in ('entry', 'simulated_holding')
+        )
+    `);
     // The executor may settle an entry into a simulated holding only when a simulated fill
     // already exists. Any other purpose change is refused.
     await client.query(`
@@ -1531,6 +1553,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           alter table qualification alter column stage set not null;
           alter table qualification alter column list_version set not null;
           alter table qualification alter column candidate_id drop not null;
+          alter table qualification add column if not exists origin text not null default 'admission';
           alter table qualification add constraint qualification_run_pk primary key (run_id, chain, mint);
         end if;
       end $$
@@ -1539,17 +1562,24 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       create or replace function record_qualification() returns trigger
       language plpgsql security definer set search_path = public as $$
       begin
-        insert into qualification
-          (run_id, chain, mint, qualified_at, candidate_id, policy_version, stage, list_version)
-        values (
-          'exec:candidate:' || new.id::text, 'solana', new.mint, new.pass_at, new.id,
-          '2026-11-28.3', new.stage, 'v3'
-        )
-        on conflict (run_id, chain, mint) do nothing;
+        -- An admitted pass is a qualifying decision. qualify_run records that T0 once.
+        if new.verdict = 'pass' and new.recorded_only = false then
+          perform qualify_run(
+            'exec:candidate:' || new.id::text,
+            'solana',
+            new.mint,
+            new.pass_at,
+            '2026-11-28.3',
+            new.stage
+          );
+        end if;
         return new;
       end
       $$
     `);
+    await client.query(
+      "alter table qualification add column if not exists origin text not null default 'admission'",
+    );
     await client.query("drop trigger if exists record_qualification on phasec_candidate");
     await client.query(`
       create trigger record_qualification
@@ -1764,8 +1794,8 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           raise exception 'qualification is incomplete' using errcode = '42501';
         end if;
         insert into qualification
-          (run_id, chain, mint, qualified_at, policy_version, stage, list_version)
-        values (p_run, p_chain, p_mint, p_at, p_policy, p_stage, 'v3')
+          (run_id, chain, mint, qualified_at, policy_version, stage, list_version, origin)
+        values (p_run, p_chain, p_mint, p_at, p_policy, p_stage, 'v3', 'admission')
         on conflict (run_id, chain, mint) do nothing;
         select qualified_at into stored
         from qualification
@@ -1811,9 +1841,13 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         route text not null,
         model_version text not null,
         state text not null,
+        origin text not null default 'quote',
         recorded_at timestamptz not null default now()
       )
     `);
+    await client.query(
+      "alter table simulated_outcome add column if not exists origin text not null default 'quote'",
+    );
     await client.query(`
       create unique index if not exists simulated_outcome_one_per_leg
         on simulated_outcome (exit_leg_id) where state in ('open', 'settled')
@@ -1861,11 +1895,14 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         if mint is null then
           raise exception 'no position for %', p_position using errcode = '42501';
         end if;
-        select id into open_id from exit_leg
+        select id, quantity into open_id, reserved from exit_leg
         where position_id = p_position and state in ('reserved', 'signed')
         order by recorded_at
         limit 1;
         if open_id is not null then
+          if reserved is distinct from p_quantity then
+            return 'conflict';
+          end if;
           return open_id;
         end if;
         select coalesce(sum(quantity), 0) into reserved
@@ -1909,11 +1946,14 @@ export async function migrate(pool: pg.Pool): Promise<void> {
            or length(p_id) = length('exit-leg:' || p_position || ':') then
           raise exception 'exit leg id must belong to position %', p_position using errcode = '42501';
         end if;
-        select id into open_id from exit_leg
+        select id, quantity into open_id, reserved from exit_leg
         where position_id = p_position and state in ('reserved', 'signed')
         order by recorded_at
         limit 1;
         if open_id is not null then
+          if reserved is distinct from p_quantity then
+            return 'conflict';
+          end if;
           return open_id;
         end if;
         if exists (select 1 from exit_leg where id = p_id) then
@@ -1972,12 +2012,15 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         end if;
         insert into simulated_outcome (
           id, position_id, exit_leg_id, quantity, domain, chain, account,
-          proceeds, fee, quote_observed_at, quote_expires_at, route, model_version, state
+          proceeds, fee, quote_observed_at, quote_expires_at, route, model_version, state, origin
         ) values (
           p_id, p_position, p_leg, p_quantity, p_domain, p_chain, p_account,
-          p_proceeds, p_fee, p_observed, p_expires, p_route, p_model, 'open'
+          p_proceeds, p_fee, p_observed, p_expires, p_route, p_model, 'open', 'quote'
         );
         return p_id;
+      exception
+        when unique_violation then
+          return null;
       end
       $$
     `);
@@ -1992,7 +2035,14 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         leg_state text;
       begin
         select * into outcome from simulated_outcome where id = p_outcome for update;
-        if not found or outcome.state <> 'open' then
+        if not found then
+          return false;
+        end if;
+        -- The same outcome id is the stored result. A second call does not move cash again.
+        if outcome.state = 'settled' then
+          return true;
+        end if;
+        if outcome.state <> 'open' then
           return false;
         end if;
         if outcome.quote_expires_at <= now() then
@@ -2008,7 +2058,16 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         if not exists (
           select 1 from risk_authorization a
           join risk_reservation x on x.id = a.reservation_id and x.purpose = 'exit'
-          where a.intent_id = outcome.exit_leg_id and a.signature is not null
+          join exit_leg leg on leg.id = a.bound_leg
+          where a.intent_id = outcome.exit_leg_id
+            and a.signature is not null
+            and a.bound_position = outcome.position_id
+            and a.bound_leg = outcome.exit_leg_id
+            and a.bound_quantity = outcome.quantity
+            and a.bound_domain = outcome.domain
+            and a.bound_account = outcome.account
+            and a.bound_mint = leg.mint
+            and leg.position_id = outcome.position_id
         ) then
           raise exception 'settlement requires the signed exit leg' using errcode = '42501';
         end if;
@@ -2070,19 +2129,170 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       create or replace function cash_entry_executor_guard() returns trigger
       language plpgsql as $$
       begin
-        if current_user like 'fomo_exec%'
-           and (new.kind = 'proceeds' or (new.kind = 'fee' and new.amount < 0)) then
-          raise exception 'proceeds come from a settled quote outcome' using errcode = '42501';
+        -- A direct executor insert chooses the amount. Security-definer functions run as the
+        -- owner, so current_user is not fomo_exec, and those validated writes still land.
+        if session_user like 'fomo_exec%' and current_user like 'fomo_exec%' then
+          raise exception 'cash amounts are not chosen by the executor' using errcode = '42501';
         end if;
         return new;
       end
       $$
     `);
+    await client.query(`
+      create or replace function book_simulated_holding(p_intent text) returns boolean
+      language plpgsql security definer set search_path = public as $$
+      declare
+        amt double precision;
+        fill text;
+      begin
+        select r.amount, min(c.chain_event_id) into amt, fill
+        from risk_reservation r
+        join cash_entry c
+          on c.intent_id = r.id and c.kind = 'fill' and c.quantity_kind = 'simulated'
+        where r.id = p_intent and r.purpose = 'entry'
+          and exists (
+            select 1 from risk_authorization a
+            where a.intent_id = r.id and a.signature is not null
+          )
+          and not exists (
+            select 1 from execution_checkpoint k
+            where k.intent_id = r.id
+              and (k.stage in ('submitted', 'ambiguous') or k.outcome = 'ambiguous')
+          )
+        group by r.amount;
+        if amt is null then
+          return false;
+        end if;
+        insert into cash_entry
+          (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+        values (p_intent, p_intent, fill, 'cost', amt, 'quantity=simulated', 'simulated', now())
+        on conflict (chain_event_id, kind) where chain_event_id is not null do nothing;
+        update risk_reservation set purpose = 'simulated_holding'
+        where id = p_intent and purpose = 'entry';
+        return true;
+      end
+      $$
+    `);
+    await client.query("revoke all on function book_simulated_holding(text) from public");
+    await client.query(`
+      create or replace function record_fill_marker(
+        p_intent text, p_event text, p_quantity double precision, p_kind text, p_mint text
+      ) returns boolean
+      language plpgsql security definer set search_path = public as $$
+      begin
+        if p_quantity <= 0 or p_kind not in ('simulated', 'confirmed') or p_event is null then
+          return false;
+        end if;
+        insert into cash_entry
+          (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+        values (
+          p_intent, p_intent, p_event, 'fill', p_quantity,
+          'quantity=' || p_kind, p_kind, now()
+        )
+        on conflict (chain_event_id, kind) where chain_event_id is not null do nothing;
+        insert into owner_position (mint, reserved, observed_at, holding, quantity)
+        values (p_mint, 0, now(), p_kind, p_quantity)
+        on conflict (mint) do update
+          set holding = case
+                when owner_position.holding = 'confirmed' and excluded.holding <> 'confirmed'
+                  then owner_position.holding
+                else excluded.holding
+              end,
+              quantity = case
+                when owner_position.holding = 'confirmed' and excluded.holding <> 'confirmed'
+                  then owner_position.quantity
+                else excluded.quantity
+              end,
+              observed_at = excluded.observed_at;
+        return true;
+      end
+      $$
+    `);
+    await client.query(
+      "revoke all on function record_fill_marker(text, text, double precision, text, text) from public",
+    );
+    await client.query(`
+      create or replace function apply_execution_receipt(p_event text) returns boolean
+      language plpgsql security definer set search_path = public as $$
+      declare
+        rec execution_receipt%rowtype;
+      begin
+        select * into rec from execution_receipt where chain_event_id = p_event;
+        if not found or rec.outcome = 'ambiguous' then
+          return false;
+        end if;
+        if rec.fee > 0 then
+          insert into cash_entry
+            (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+          values (rec.intent_id, rec.intent_id, rec.chain_event_id, 'fee', rec.fee,
+                  'quantity=confirmed', 'confirmed', now())
+          on conflict (chain_event_id, kind) where chain_event_id is not null do nothing;
+        end if;
+        if rec.outcome = 'confirmed' and rec.confirmed_out is not null then
+          insert into cash_entry
+            (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+          values (rec.intent_id, rec.intent_id, rec.chain_event_id, 'fill', rec.confirmed_out,
+                  'quantity=confirmed', 'confirmed', now())
+          on conflict (chain_event_id, kind) where chain_event_id is not null do nothing;
+        end if;
+        return true;
+      end
+      $$
+    `);
+    await client.query("revoke all on function apply_execution_receipt(text) from public");
+    await client.query(`
+      create or replace function record_partial_marker(p_intent text, p_event text) returns boolean
+      language plpgsql security definer set search_path = public as $$
+      begin
+        if p_event is null or p_event = '' then
+          return false;
+        end if;
+        insert into cash_entry
+          (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+        values (p_intent, p_intent, p_event, 'correction', 0, 'quantity=simulated', 'simulated', now())
+        on conflict (chain_event_id, kind) where chain_event_id is not null do nothing;
+        return true;
+      end
+      $$
+    `);
+    await client.query("revoke all on function record_partial_marker(text, text) from public");
+    await client.query(`
+      create or replace function record_checkpoint_fee(p_intent text, p_event text) returns boolean
+      language plpgsql security definer set search_path = public as $$
+      begin
+        if p_event is null or p_event = '' then
+          return false;
+        end if;
+        insert into cash_entry
+          (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+        values (p_intent, p_intent, p_event, 'fee', 0, 'quantity=simulated', 'simulated', now())
+        on conflict (chain_event_id, kind) where chain_event_id is not null do nothing;
+        return true;
+      end
+      $$
+    `);
+    await client.query("revoke all on function record_checkpoint_fee(text, text) from public");
     await client.query("drop trigger if exists cash_entry_executor_guard on cash_entry");
     await client.query(`
       create trigger cash_entry_executor_guard
       before insert or update on cash_entry
       for each row execute function cash_entry_executor_guard()
+    `);
+    await client.query(`
+      do $$
+      declare
+        fn record;
+      begin
+        for fn in
+          select p.oid::regprocedure as sig
+          from pg_proc p
+          join pg_namespace n on n.oid = p.pronamespace
+          where n.nspname = 'public' and p.prosecdef
+        loop
+          execute format('revoke all on function %s from public', fn.sig);
+          execute format('alter function %s set search_path = public', fn.sig);
+        end loop;
+      end $$
     `);
     await client.query(`
       create unique index if not exists risk_reservation_exposure_idx
@@ -2129,8 +2339,18 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'grant execute on function apply_simulated_settlement(text, text, double precision, double precision, double precision) to fomo_exec';
           execute 'grant execute on function reserve_exit_leg(text, double precision) to fomo_exec';
           execute 'grant execute on function reserve_exit_leg(text, double precision, text) to fomo_exec';
+          execute 'grant execute on function book_simulated_holding(text) to fomo_exec';
+          execute 'grant execute on function record_fill_marker(text, text, double precision, text, text) to fomo_exec';
+          execute 'grant execute on function apply_execution_receipt(text) to fomo_exec';
+          execute 'grant execute on function record_partial_marker(text, text) to fomo_exec';
+          execute 'grant execute on function record_checkpoint_fee(text, text) to fomo_exec';
           execute 'grant select on table qualification to fomo_exec';
           execute 'grant select on table exit_leg to fomo_exec';
+        end if;
+        if exists (select 1 from pg_roles where rolname = 'fomo_screen') then
+          execute 'grant execute on function qualify_run(text, text, text, timestamptz, text, text) to fomo_screen';
+          execute 'grant execute on function create_simulated_outcome(text, text, text, double precision, text, text, text, double precision, double precision, timestamptz, timestamptz, text, text, timestamptz) to fomo_screen';
+          execute 'grant select on table exit_leg, simulated_outcome, risk_authorization to fomo_screen';
         end if;
         if exists (select 1 from pg_roles where rolname = 'fomo_export') then
           execute 'grant select on table execution_park to fomo_export';
@@ -2147,6 +2367,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'revoke select, insert, update, delete, truncate on table frozen_enrollment from fomo_auth';
           execute 'grant select (id, t0) on table frozen_enrollment to fomo_auth';
           execute 'grant select on table qualification to fomo_auth';
+          execute 'grant select on table exit_leg to fomo_auth';
           execute 'grant select on table risk_reservation_audit to fomo_auth';
           execute 'revoke insert, update, delete, truncate on table risk_reservation_audit from fomo_auth';
         end if;

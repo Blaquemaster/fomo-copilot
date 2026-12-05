@@ -274,11 +274,12 @@ export async function runExecutorOnce(
            and r.id <> q.run_id
        )
        and not exists (
-         select 1 from execution_checkpoint k
-         where k.intent_id = q.run_id
-           and k.stage = 'reserved'
-           and k.worker_id is not null
-           and k.worker_id <> $1
+         select 1 from execution_claim cl
+         where cl.intent_id = q.run_id
+           and cl.worker_id is not null
+           and cl.worker_id <> $1
+           and cl.leased_until > now()
+           and cl.signature is null
        )
        and (
          $2 <> 'signing_halt'
@@ -339,10 +340,32 @@ export async function runExecutorOnce(
     };
   }
   const runId = row.run_id;
+  // The reserved checkpoint is fenced by the claim lease. A dead worker's lease expires
+  // and the next worker can take the run; a live lease still keeps the other worker out.
+  const entryLease = await claimExitLease(pool, runId, workerId);
+  if (!entryLease.ok) {
+    return {
+      service: "executor",
+      state: entryLease.reason === "reconcile_first" ? "reconcile" : "other_worker",
+      mint: row.mint,
+      policyVersion: POLICY_VERSION,
+      submit: false,
+      latencyMs: null,
+    };
+  }
   await pool.query(
     `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
      values ($1,'reserved',$2,'none',$3)
-     on conflict (intent_id, stage) do nothing`,
+     on conflict (intent_id, stage) do update
+       set worker_id = excluded.worker_id, recorded_at = excluded.recorded_at
+       where execution_checkpoint.worker_id = excluded.worker_id
+          or not exists (
+            select 1 from execution_claim c
+            where c.intent_id = execution_checkpoint.intent_id
+              and c.worker_id is distinct from excluded.worker_id
+              and c.leased_until > now()
+              and c.signature is null
+          )`,
     [runId, workerId, input.now],
   );
   const holder = await pool.query<{ worker_id: string }>(
@@ -1168,11 +1191,11 @@ async function nextSimulatedExit(
            and cl.worker_id is not null and cl.worker_id <> $1
            and cl.leased_until > now() and cl.signature is null
        )
-       -- The primary policy exits at a fixed horizon after entry, not as soon as the holding exists.
-       and coalesce(
-         (select e.entry_due from frozen_enrollment e where e.id = r.id),
-         (select min(c.recorded_at) from cash_entry c where c.intent_id = r.id and c.kind = 'fill'),
-         r.created_at
+       -- Sixty minutes after the persisted fill. A later fill does not shorten the hold,
+       -- and a restart does not move recorded_at.
+       and (
+         select min(c.recorded_at) from cash_entry c
+         where c.intent_id = r.id and c.kind = 'fill' and c.quantity_kind = 'simulated'
        ) + ($2::double precision * interval '1 millisecond') <= $3
        -- A signed leg waits for its quote outcome. It is not signed again, and it does not hold
        -- up entries or other exits.
@@ -1324,6 +1347,36 @@ export interface SimulatedQuote {
   modelVersion: string;
 }
 
+export interface ExitQuoteRequest {
+  mint: string;
+  positionId: string;
+  legId: string;
+  quantity: number;
+  now: Date;
+}
+
+/** The quote service asks this. A fixture answers without a network call. */
+export interface ExitQuoteProvider {
+  quote(input: ExitQuoteRequest): Promise<SimulatedQuote | null>;
+}
+
+/** Fixed paper quote: one unit of proceeds per token, no fee, usable for one minute. */
+export function fixtureExitQuoteProvider(): ExitQuoteProvider {
+  return {
+    quote(input) {
+      return Promise.resolve({
+        quantity: input.quantity,
+        proceeds: input.quantity,
+        fee: 0,
+        observedAt: input.now,
+        expiresAt: new Date(input.now.getTime() + 60_000),
+        route: "fixture",
+        modelVersion: "fixture-v1",
+      });
+    },
+  };
+}
+
 /**
  * A deterministic quote fixture. Stale or missing quotes do not become outcomes.
  * The executor cannot call this: it has no insert right on simulated_outcome.
@@ -1367,6 +1420,67 @@ export async function recordSimulatedOutcome(
     return { unresolved: "quantity" };
   }
   return { outcomeId: id };
+}
+
+/**
+ * Records one quote outcome for each signed exit leg that does not have one yet.
+ * The provider supplies the quote. This writes it through create_simulated_outcome
+ * and does not settle. The executor role cannot call that function.
+ */
+export async function runQuoteOnce(
+  pool: pg.Pool,
+  provider: ExitQuoteProvider,
+  now: Date,
+  book: { domain: string; chain: string; account: string },
+): Promise<{ created: number; unresolved: number }> {
+  const legs = await pool.query<{
+    id: string;
+    position_id: string;
+    mint: string;
+    quantity: number;
+    domain: string;
+    chain: string;
+    account: string;
+  }>(
+    `select leg.id, leg.position_id, leg.mint, leg.quantity::float as quantity,
+            r.execution_domain as domain, r.cluster as chain, r.account
+     from exit_leg leg
+     join risk_reservation r on r.id = leg.position_id
+     join risk_authorization a on a.intent_id = leg.id and a.signature is not null
+     where leg.state = 'signed'
+       and not exists (
+         select 1 from simulated_outcome o
+         where o.exit_leg_id = leg.id and o.state in ('open', 'settled')
+       )`,
+  );
+  let created = 0;
+  let unresolved = 0;
+  for (const leg of legs.rows) {
+    if (leg.domain !== book.domain || leg.chain !== book.chain) {
+      unresolved += 1;
+      continue;
+    }
+    const quote = await provider.quote({
+      mint: leg.mint,
+      positionId: leg.position_id,
+      legId: leg.id,
+      quantity: leg.quantity,
+      now,
+    });
+    const recorded = await recordSimulatedOutcome(pool, {
+      outcomeId: `outcome:${leg.id}`,
+      positionId: leg.position_id,
+      legId: leg.id,
+      domain: leg.domain,
+      chain: leg.chain,
+      account: leg.account,
+      quote,
+      now,
+    });
+    if ("outcomeId" in recorded) created += 1;
+    else unresolved += 1;
+  }
+  return { created, unresolved };
 }
 
 /** Settles the immutable outcome. The executor supplies the id and nothing else. */
@@ -1425,6 +1539,7 @@ export async function settleSimulatedExit(
  * signer never signed: the database refuses that conversion, so it is not attempted.
  */
 export async function settleSimulatedFills(pool: pg.Pool, now: Date): Promise<number> {
+  void now;
   const due = await pool.query<{ id: string; mint: string; amount: number; fill: string }>(
     `select r.id, r.mint, r.amount, min(c.chain_event_id) as fill
      from risk_reservation r
@@ -1442,32 +1557,14 @@ export async function settleSimulatedFills(pool: pg.Pool, now: Date): Promise<nu
        )
      group by r.id, r.mint, r.amount`,
   );
+  let booked = 0;
   for (const row of due.rows) {
-    const client = await pool.connect();
-    try {
-      await client.query("begin");
-      await writeLeg(client, {
-        runId: row.id,
-        intentId: row.id,
-        chainEventId: row.fill,
-        kind: "cost",
-        amount: Number(row.amount),
-        quantityKind: "simulated",
-        now,
-      });
-      await client.query(
-        `update risk_reservation set purpose = 'simulated_holding' where id = $1 and purpose = 'entry'`,
-        [row.id],
-      );
-      await client.query("commit");
-    } catch (error) {
-      await client.query("rollback");
-      throw error;
-    } finally {
-      client.release();
-    }
+    const result = await pool.query<{ ok: boolean }>("select book_simulated_holding($1) as ok", [
+      row.id,
+    ]);
+    if (result.rows[0]?.ok) booked += 1;
   }
-  return due.rows.length;
+  return booked;
 }
 
 /** Confirmed and simulated holdings stay apart. A repeated receipt does not add quantity. */
@@ -1487,32 +1584,13 @@ export async function recordFillInventory(
     [input.chainEventId],
   );
   if ((existing.rowCount ?? 0) > 0) return "duplicate";
-  await writeLeg(pool, {
-    runId: input.runId,
-    intentId: input.runId,
-    chainEventId: input.chainEventId,
-    kind: "fill",
-    amount: input.quantity,
-    quantityKind: input.kind,
-    now: input.now,
-  });
-  await pool.query(
-    `insert into owner_position (mint, reserved, observed_at, holding, quantity)
-     values ($1,0,$2,$3,$4)
-     on conflict (mint) do update
-       set holding = case
-             when owner_position.holding = 'confirmed' and excluded.holding <> 'confirmed'
-               then owner_position.holding
-             else excluded.holding
-           end,
-           quantity = case
-             when owner_position.holding = 'confirmed' and excluded.holding <> 'confirmed'
-               then owner_position.quantity
-             else excluded.quantity
-           end,
-           observed_at = excluded.observed_at`,
-    [input.mint, input.now, input.kind, input.quantity],
-  );
+  await pool.query("select record_fill_marker($1, $2, $3, $4, $5)", [
+    input.runId,
+    input.chainEventId,
+    input.quantity,
+    input.kind,
+    input.mint,
+  ]);
   const stage = await pool.query<{ detail: string }>(
     `select detail from workflow_step where mint = $1 and step = 'stage' order by recorded_at desc limit 1`,
     [input.mint],
@@ -1643,15 +1721,10 @@ export async function runReconcileOnce(pool: pg.Pool, now: Date): Promise<Servic
   );
   for (const correction of partial.rows) {
     if (!correction.chain_event_id) continue;
-    await writeLeg(pool, {
-      runId: correction.intent_id,
-      intentId: correction.intent_id,
-      chainEventId: correction.chain_event_id,
-      kind: "correction",
-      amount: 1,
-      quantityKind: "simulated",
-      now,
-    });
+    await pool.query("select record_partial_marker($1, $2)", [
+      correction.intent_id,
+      correction.chain_event_id,
+    ]);
   }
   const feeOnly = await pool.query<{ intent_id: string; chain_event_id: string | null }>(
     `select intent_id, chain_event_id from execution_checkpoint where outcome = 'fee_only'`,
@@ -1665,41 +1738,12 @@ export async function runReconcileOnce(pool: pg.Pool, now: Date): Promise<Servic
   }>(`select intent_id, chain_event_id, outcome, confirmed_out, fee from execution_receipt`);
   for (const receipt of receipts.rows) {
     if (receipt.outcome === "ambiguous") continue;
-    if (receipt.fee > 0) {
-      await writeLeg(pool, {
-        runId: receipt.intent_id,
-        intentId: receipt.intent_id,
-        chainEventId: receipt.chain_event_id,
-        kind: "fee",
-        amount: receipt.fee,
-        quantityKind: "confirmed",
-        now,
-      });
-    }
-    if (receipt.outcome === "confirmed" && receipt.confirmed_out !== null) {
-      await writeLeg(pool, {
-        runId: receipt.intent_id,
-        intentId: receipt.intent_id,
-        chainEventId: receipt.chain_event_id,
-        kind: "fill",
-        amount: receipt.confirmed_out,
-        quantityKind: "confirmed",
-        now,
-      });
-    }
+    await pool.query("select apply_execution_receipt($1)", [receipt.chain_event_id]);
   }
   await settleSimulatedFills(pool, now);
   for (const fee of feeOnly.rows) {
     if (!fee.chain_event_id) continue;
-    await writeLeg(pool, {
-      runId: fee.intent_id,
-      intentId: fee.intent_id,
-      chainEventId: fee.chain_event_id,
-      kind: "fee",
-      amount: 1,
-      quantityKind: "simulated",
-      now,
-    });
+    await pool.query("select record_checkpoint_fee($1, $2)", [fee.intent_id, fee.chain_event_id]);
   }
   return {
     service: "reconcile",
@@ -2186,7 +2230,7 @@ async function signSwap(
         input.reserveQuantity,
         input.runId,
       );
-      if (reserved !== input.runId) {
+      if (reserved === "conflict" || reserved !== input.runId) {
         await clients.cancel?.(input.runId).catch(() => undefined);
         return lostFence;
       }
@@ -2239,6 +2283,12 @@ async function signSwap(
         // A successor holds the claim: this late worker neither finalizes nor parks.
         await client.query("rollback");
         return lostFence;
+      }
+      if (signed.ok) {
+        await client.query(
+          `update exit_leg set state = 'signed' where id = $1 and state = 'reserved'`,
+          [input.runId],
+        );
       }
       await client.query(
         `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)

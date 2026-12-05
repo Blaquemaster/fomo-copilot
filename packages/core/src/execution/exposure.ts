@@ -15,8 +15,12 @@ export function serviceExposureConfig(): {
   const executionDomain = process.env["EXECUTION_DOMAIN"]?.trim() || PRIMARY_EXECUTION_DOMAIN;
   const cluster = process.env["EXECUTION_CLUSTER"]?.trim() || PRIMARY_CLUSTER;
   // The trading account is the signer's public key. The authorizer refuses requests for any other.
-  const account =
-    process.env["EXECUTION_ACCOUNT"]?.trim() || process.env["SIGNER_PUBLIC_KEY"]?.trim() || null;
+  const signerAccount = process.env["SIGNER_PUBLIC_KEY"]?.trim() || null;
+  const namedAccount = process.env["EXECUTION_ACCOUNT"]?.trim() || null;
+  if (signerAccount && namedAccount && signerAccount !== namedAccount) {
+    throw new Error("execution account and signer disagree");
+  }
+  const account = namedAccount || signerAccount;
   if (executionDomain.length === 0 || executionDomain.length > 80) {
     throw new Error("execution domain is not configured");
   }

@@ -1,6 +1,8 @@
 import pg from "pg";
 
 import { scheduleObservations, type CandidateLogRow } from "../phasec/outcomes.js";
+import { POLICY_VERSION } from "../phasec/policy.js";
+import { fixtureExitQuoteProvider, runQuoteOnce } from "../workflow/servicePass.js";
 import { enrollmentId } from "../phasec/review3.js";
 import type {
   PassCoin,
@@ -506,9 +508,17 @@ export class PhaseCRepository implements PhaseCStore {
     }
   }
 
+  async recordQuotedExits(at: Date): Promise<void> {
+    await runQuoteOnce(this.pool, fixtureExitQuoteProvider(), at, {
+      domain: "simulated:primary",
+      chain: "solana",
+      account: "quote",
+    });
+  }
+
   async insertCandidates(rows: readonly CandidateLogRow[], at: Date): Promise<void> {
     for (const row of rows) {
-      await this.pool.query(
+      const inserted = await this.pool.query<{ id: string }>(
         `insert into phasec_candidate
           (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause,
            alert_price_usd, outcome_due_at, outcome_status, decision_facts, ingest_gap)
@@ -519,7 +529,8 @@ export class PhaseCRepository implements PhaseCStore {
                and b.observed_at <= $1::timestamptz
                and b.observed_at >= $1::timestamptz - interval '6 hours'
            ))
-         on conflict (mint) do nothing`,
+         on conflict (mint) do nothing
+         returning id::text`,
         [
           at.toISOString(),
           row.mint,
@@ -534,6 +545,16 @@ export class PhaseCRepository implements PhaseCStore {
           row.execution ? JSON.stringify(row.execution.facts) : null,
         ],
       );
+      const id = inserted.rows[0]?.id;
+      if (id && row.verdict === "pass" && !row.recordedOnly) {
+        await this.pool.query("select qualify_run($1, 'solana', $2, $3::timestamptz, $4, $5)", [
+          `exec:candidate:${id}`,
+          row.mint,
+          at.toISOString(),
+          POLICY_VERSION,
+          row.stage,
+        ]);
+      }
       if (!row.execution) continue;
       const execution = row.execution;
       await this.pool.query(

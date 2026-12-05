@@ -452,6 +452,11 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
        values ($1,'reserved','worker-a','none',$2)`,
       [`exec:candidate:${raceId}`, now],
     );
+    await pool.query(
+      `insert into execution_claim (intent_id, worker_id, generation, leased_until)
+       values ($1, 'worker-a', 1, now() + interval '120 seconds')`,
+      [`exec:candidate:${raceId}`],
+    );
     process.env["WORKER_ID"] = "worker-b";
     const other = await runExecutorOnce(pool, {
       now: new Date(now.getTime() + 9000),

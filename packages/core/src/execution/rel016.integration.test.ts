@@ -7,12 +7,17 @@ import { afterAll, describe, expect, it } from "vitest";
 import type pg from "pg";
 
 import { createPool, migrate } from "../index.js";
+import { PhaseCRepository } from "../db/phasec.js";
 import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
 import {
   admitQualifiedCandidate,
+  fixtureExitQuoteProvider,
+  recordFillInventory,
   recordSimulatedOutcome,
   reserveExitLeg,
   runExecutorOnce,
+  runQuoteOnce,
+  settleSimulatedFills,
   settleSimulatedOutcome,
   type ExecutorClients,
 } from "../workflow/servicePass.js";
@@ -60,7 +65,7 @@ function buyMessage(wallet: string, mint: string): Uint8Array {
   });
 }
 
-function roleStatements(role: "fomo_auth" | "fomo_exec"): string[] {
+function roleStatements(role: "fomo_auth" | "fomo_exec" | "fomo_screen"): string[] {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
   const file = readFileSync(path.join(root, "infra/sql/fomo-product-roles.sql"), "utf8");
   return file
@@ -196,13 +201,17 @@ describe.skipIf(!databaseUrl)(
       input: { id: string; position: string; leg: string; quantity: number; proceeds: number },
     ): Promise<{ outcomeId: string } | { unresolved: string }> {
       const now = new Date();
+      const held = await db.query<{ account: string }>(
+        "select account from risk_reservation where id = $1",
+        [input.position],
+      );
       return recordSimulatedOutcome(db, {
         outcomeId: input.id,
         positionId: input.position,
         legId: input.leg,
         domain: "simulated:primary",
         chain: "solana",
-        account: "fixture",
+        account: held.rows[0]?.account ?? "",
         quote: {
           quantity: input.quantity,
           proceeds: input.proceeds,
@@ -400,13 +409,20 @@ describe.skipIf(!databaseUrl)(
           await box.db.query<{ id: string }>("select id from exit_leg order by recorded_at")
         ).rows.map((row) => row.id);
       // Entered 10 minutes ago: not due to exit.
+      const filledAt = new Date(Date.now() - 600_000);
       await holding(box.db, {
         id: "pos-young",
         mint: held,
         wallet,
         quantity: 10,
-        t0: new Date(Date.now() - 600_000),
+        t0: filledAt,
       });
+      await box.db.query(
+        `insert into cash_entry
+           (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+         values ('pos-young', 'pos-young', 'fill-young', 'fill', 10, 'quantity=simulated', 'simulated', $1)`,
+        [filledAt],
+      );
       await runExecutorOnce(box.exec, { now: new Date(), clients });
       expect(await legs()).toEqual([]);
       const later = new Date(Date.now() + 61 * 60_000);
@@ -416,12 +432,238 @@ describe.skipIf(!databaseUrl)(
         "select 1 from risk_authorization where intent_id = 'exit-leg:pos-young:1' and signature is not null",
       );
       expect(signed.rowCount).toBe(1);
+      const legState = await box.db.query<{ state: string }>(
+        "select state from exit_leg where id = 'exit-leg:pos-young:1'",
+      );
+      expect(legState.rows[0]?.state).toBe("signed");
       // The signed leg waits for its quote. The next entry is worked on the next pass.
       await admitQualifiedCandidate(box.db, { mint: fresh2, at: new Date(Date.now() - 185_000) });
       const next = await runExecutorOnce(box.exec, { now: new Date(), clients });
       expect(next.mint).toBe(fresh2);
       expect(next.state).toBe("submission_boundary_held");
       expect(await legs()).toEqual(["exit-leg:pos-young:1"]);
+    });
+
+    it("qualifies, reclaims, signs, quotes and settles through the services", async () => {
+      const box = await fresh("fomo_r16_flow");
+      const screenRole = "fomo_screen_r16";
+      await admin.query(`
+        do $$ begin
+          if not exists (select 1 from pg_roles where rolname = '${screenRole}') then
+            create role ${screenRole} login password 'password1';
+          end if;
+        end $$
+      `);
+      await box.db.query(`grant connect on database fomo_r16_flow to ${screenRole}`);
+      await box.db.query(`grant usage on schema public to ${screenRole}`);
+      for (const statement of roleStatements("fomo_screen")) {
+        await box.db.query(statement.replaceAll("fomo_screen", screenRole));
+      }
+      const screenUrl = new URL(databaseUrl ?? "");
+      screenUrl.pathname = "/fomo_r16_flow";
+      screenUrl.username = screenRole;
+      screenUrl.password = "password1";
+      const screen = createPool(screenUrl.toString());
+      pools.push(screen);
+      const { wallet, privateKey } = walletKey();
+      const authorizer = await startAuthorizer({
+        token: "at",
+        store: createPostgresAuthorizationStore(box.auth),
+        feeFunding: {
+          getBalanceLamports: () => Promise.resolve(5_000_000),
+          getBalance: () => Promise.resolve({ lamports: 5_000_000, slot: 2 }),
+        },
+      });
+      const signer = await startIsolatedSigner({
+        token: "st",
+        authorizerUrl: authorizer.url,
+        authorizerToken: "at",
+        privateKey,
+        signerWallet: wallet,
+        resolver: { load: () => Promise.resolve(null) },
+      });
+      closers.push(async () => {
+        await signer.close();
+        await authorizer.close();
+      });
+      const clients: ExecutorClients = {
+        signerWallet: wallet,
+        authorize: async (input) =>
+          (await post(`${authorizer.url}/authorize`, input)) as
+            { ok: true; txHash: string } | { ok: false; reason: string },
+        sign: async (input) => {
+          const response = await fetch(`${signer.url}/sign`, {
+            method: "POST",
+            headers: { authorization: "Bearer st", "content-type": "application/json" },
+            body: JSON.stringify(input),
+          });
+          return response.json() as Promise<{
+            ok: boolean;
+            signature: string | null;
+            reason: string;
+            submit: false;
+          }>;
+        },
+        cancel: async (intentId) =>
+          (await post(`${authorizer.url}/cancel`, { intentId })) as { ok: boolean },
+      };
+      const mint = encodeBase58(accountFromLabel("rel016-flow"));
+      const at = new Date(Date.now() - 20_000);
+      await new PhaseCRepository(screen).insertCandidates(
+        [
+          {
+            mint,
+            stage: "post_graduation",
+            group: "wallet",
+            verdict: "pass",
+            reason: "admitted",
+            recordedOnly: false,
+            duringPause: false,
+            alertPriceUsd: null,
+            outcomeDueAt: at,
+          },
+        ],
+        at,
+      );
+      const qualified = await box.db.query<{ id: string; t0: Date; origin: string }>(
+        `select e.id, e.t0, q.origin
+         from frozen_enrollment e
+         join qualification q on q.run_id = e.id
+         where e.mint = $1`,
+        [mint],
+      );
+      expect(qualified.rowCount).toBe(1);
+      expect(qualified.rows[0]?.origin).toBe("admission");
+      const runId = qualified.rows[0]?.id ?? "";
+      const t0 = qualified.rows[0]?.t0;
+      await expect(
+        box.exec.query(
+          "select qualify_run('forged', 'solana', $1, now(), '2026-11-28.3', 'post_graduation')",
+          [mint],
+        ),
+      ).rejects.toThrow(/permission denied/);
+      process.env["WORKER_ID"] = "worker-a";
+      const scheduled = await runExecutorOnce(box.exec, { now: at, clients });
+      expect(scheduled.state).toBe("scheduled");
+      process.env["WORKER_ID"] = "worker-b";
+      expect((await runExecutorOnce(box.exec, { now: at, clients })).state).toBe("idle");
+      await box.db.query(
+        "update execution_claim set leased_until = now() - interval '1 second' where intent_id = $1",
+        [runId],
+      );
+      const reclaimed = await runExecutorOnce(box.exec, { now: at, clients });
+      expect(reclaimed.state).toBe("scheduled");
+      expect(reclaimed.mint).toBe(mint);
+      process.env["WORKER_ID"] = "worker-a";
+      expect((await runExecutorOnce(box.exec, { now: at, clients })).state).toBe("idle");
+      const still = await box.db.query<{ t0: Date }>(
+        "select t0 from frozen_enrollment where id = $1",
+        [runId],
+      );
+      expect(still.rows[0]?.t0.toISOString()).toBe(t0?.toISOString());
+      const parked = await box.db.query(
+        "select 1 from execution_park where mint = $1 and resolved_at is null",
+        [mint],
+      );
+      expect(parked.rowCount).toBe(0);
+      process.env["WORKER_ID"] = "worker-b";
+      const signed = await runExecutorOnce(box.exec, {
+        now: new Date((t0?.getTime() ?? 0) + 190_000),
+        clients,
+      });
+      expect(signed.state).toBe("submission_boundary_held");
+      expect(signed.submit).toBe(false);
+      delete process.env["WORKER_ID"];
+      await recordFillInventory(box.exec, {
+        mint,
+        runId,
+        chainEventId: "fill-flow",
+        quantity: 10,
+        kind: "simulated",
+        now: new Date(),
+      });
+      expect(await settleSimulatedFills(box.exec, new Date())).toBe(1);
+      const earlyExit = await runExecutorOnce(box.exec, { now: new Date(), clients });
+      expect(earlyExit.mint).not.toBe(mint);
+      const fillAt = await box.db.query<{ at: Date }>(
+        "select recorded_at as at from cash_entry where chain_event_id = 'fill-flow' and kind = 'fill'",
+      );
+      const due = new Date((fillAt.rows[0]?.at.getTime() ?? 0) + 60 * 60_000 + 1_000);
+      const exited = await runExecutorOnce(box.exec, { now: due, clients });
+      expect(exited.submit).toBe(false);
+      const leg = await box.db.query<{ id: string; state: string }>(
+        "select id, state from exit_leg where position_id = $1",
+        [runId],
+      );
+      expect(leg.rows[0]?.state).toBe("signed");
+      const quoted = await runQuoteOnce(screen, fixtureExitQuoteProvider(), due, {
+        domain: "simulated:primary",
+        chain: "solana",
+        account: wallet,
+      });
+      expect(quoted.created).toBe(1);
+      const origin = await box.db.query<{ origin: string }>(
+        "select origin from simulated_outcome where exit_leg_id = $1",
+        [leg.rows[0]?.id],
+      );
+      expect(origin.rows[0]?.origin).toBe("quote");
+      await expect(
+        box.exec.query(
+          "select create_simulated_outcome('x','y','z',1,'d','c','a',1,0,now(),now(),'r','m',now())",
+        ),
+      ).rejects.toThrow(/permission denied/);
+      const outcomeId = `outcome:${leg.rows[0]?.id}`;
+      expect(await settleSimulatedOutcome(box.exec, outcomeId)).toBe(true);
+      const cash = await box.db.query<{ n: string }>(
+        "select count(*)::text as n from cash_entry where kind = 'proceeds' and intent_id = $1",
+        [runId],
+      );
+      expect(await settleSimulatedOutcome(box.exec, outcomeId)).toBe(true);
+      const again = await box.db.query<{ n: string }>(
+        "select count(*)::text as n from cash_entry where kind = 'proceeds' and intent_id = $1",
+        [runId],
+      );
+      expect(again.rows[0]?.n).toBe(cash.rows[0]?.n);
+      const conflict = await runQuoteOnce(screen, fixtureExitQuoteProvider(), due, {
+        domain: "simulated:primary",
+        chain: "solana",
+        account: wallet,
+      });
+      expect(conflict.created).toBe(0);
+      await migrate(box.db);
+      const openGrants = await box.db.query(
+        `select p.proname
+         from pg_proc p
+         join pg_namespace n on n.oid = p.pronamespace
+         where n.nspname = 'public' and p.prosecdef
+           and (
+             not exists (
+               select 1 from unnest(coalesce(p.proconfig, array[]::text[])) cfg
+               where cfg = 'search_path=public'
+             )
+             or exists (
+               select 1 from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) acl
+               where acl.grantee = 0 and acl.privilege_type = 'EXECUTE'
+             )
+           )`,
+      );
+      expect(openGrants.rowCount).toBe(0);
+    });
+
+    it("treats a different exit quantity as a conflict and keeps partial sales on their own legs", async () => {
+      const box = await fresh("fomo_r16_partial");
+      const wallet = walletKey().wallet;
+      await holding(box.db, { id: "pos-q", mint: MINTS[1] ?? "", wallet, quantity: 10 });
+      const first = await reserveExitLeg(box.exec, "pos-q", 4, "exit-leg:pos-q:1");
+      expect(first).toBe("exit-leg:pos-q:1");
+      expect(await reserveExitLeg(box.exec, "pos-q", 4, "exit-leg:pos-q:1")).toBe(first);
+      expect(await reserveExitLeg(box.exec, "pos-q", 6, "exit-leg:pos-q:9")).toBe("conflict");
+      const open = await box.db.query<{ n: string; qty: number }>(
+        `select count(*)::text as n, coalesce(sum(quantity), 0)::float as qty
+         from exit_leg where position_id = 'pos-q' and state in ('reserved', 'signed')`,
+      );
+      expect(open.rows[0]?.n).toBe("1");
+      expect(open.rows[0]?.qty).toBe(4);
     });
   },
 );
