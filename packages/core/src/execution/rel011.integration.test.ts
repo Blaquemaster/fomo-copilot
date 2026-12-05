@@ -138,7 +138,7 @@ describe.skipIf(!databaseUrl)("REL-011 corrections", () => {
     ]);
 
     const a = await asWorker("worker-a", () =>
-      runExecutorOnce(db, { now: at(122_500), clients: executor }),
+      runExecutorOnce(db, { now: at(312_500), clients: executor }),
     );
     expect(a.mint).toBe(entryMint);
     expect(calls.sign.filter((call) => call.intentId === exitRun)).toEqual([

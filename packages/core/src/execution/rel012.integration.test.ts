@@ -243,8 +243,8 @@ describe.skipIf(!databaseUrl)("REL-012 corrections (packet 35)", () => {
       const t0 = new Date("2026-12-05T14:00:00.000Z");
       const at = (sec: number): Date => new Date(t0.getTime() + sec * 1000);
       await candidate(db, MINTS[0] ?? "", t0);
-      simClock.at = at(5).getTime();
-      await runExecutorOnce(db, { now: at(5), clients: clients(s) });
+      simClock.at = at(185).getTime();
+      await runExecutorOnce(db, { now: at(185), clients: clients(s) });
       expect((await runEvaluationOnce(db)).enrolled).toBe(1);
       // Enrolled during a signing halt with no executor decision yet: still a member.
       await db.query("update risk_control set mode = 'signing_halt' where id = 1");
@@ -331,7 +331,7 @@ describe.skipIf(!databaseUrl)("REL-012 corrections (packet 35)", () => {
       let stale: { intentId: string; txMessageBase64: string } | undefined;
       const cancelled = await candidate(db, LOST[1] ?? "", t0);
       await runExecutorOnce(db, {
-        now: at(11),
+        now: at(191),
         clients: clients(s, { capture: (input) => (stale = input) }),
       });
       expect((await runExecutorOnce(db, { now: at(250), clients: clients(s) })).state).toBe(
@@ -350,7 +350,7 @@ describe.skipIf(!databaseUrl)("REL-012 corrections (packet 35)", () => {
       let stale2: { intentId: string; txMessageBase64: string } | undefined;
       const consumed = await candidate(db, LOST[2] ?? "", t0);
       await runExecutorOnce(db, {
-        now: at(12),
+        now: at(192),
         clients: clients(s, { capture: (input) => (stale2 = input) }),
       });
       const won = (await post(`${s.signerUrl}/sign`, "st", stale2)) as {

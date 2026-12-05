@@ -87,7 +87,7 @@ describe.skipIf(!databaseUrl)("REL-012 review gaps", () => {
       [t0, entryMint],
     );
     const runId = `exec:candidate:${inserted.rows[0]?.id}`;
-    let now = new Date(t0.getTime() + 1_000);
+    let now = new Date(t0.getTime() + 190_000);
     const calls: string[] = [];
     const jumped = await runExecutorOnce(db, {
       now,
@@ -132,7 +132,7 @@ describe.skipIf(!databaseUrl)("REL-012 review gaps", () => {
     expect(
       (
         await runExecutorOnce(db, {
-          now: new Date(t0.getTime() + 1_000),
+          now: new Date(t0.getTime() + 190_000),
           clients: clients(signedCalls),
         })
       ).state,

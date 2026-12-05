@@ -1161,7 +1161,7 @@ async function handleAuthorizer(
       commitLamports: feeRecord.commitLamports,
     });
   }
-  json(response, 200, { ...issued, executionDomain: serverDomain });
+  json(response, 200, issued.ok ? { ...issued, executionDomain: serverDomain } : issued);
 }
 
 function authorized(request: IncomingMessage, token: string): boolean {

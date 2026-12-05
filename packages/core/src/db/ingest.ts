@@ -1851,7 +1851,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         end if;
         select coalesce(sum(quantity), 0) into reserved
         from exit_leg
-        where position_id = p_position and state <> 'released';
+        where position_id = p_position and state in ('reserved', 'signed');
         if reserved + p_quantity > available then
           raise exception 'exit quantity exceeds the position' using errcode = '42501';
         end if;
@@ -1891,7 +1891,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           return open_id;
         end if;
         select coalesce(sum(quantity), 0) into reserved
-        from exit_leg where position_id = p_position and state <> 'released';
+        from exit_leg where position_id = p_position and state in ('reserved', 'signed');
         if reserved + p_quantity > available then
           raise exception 'exit quantity exceeds the position' using errcode = '42501';
         end if;
@@ -2059,6 +2059,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'revoke delete, truncate on table risk_reservation from fomo_exec';
           execute 'grant execute on function reservation_expire_unfilled(text) to fomo_exec';
           execute 'grant execute on function settle_simulated_outcome(text) to fomo_exec';
+          execute 'grant execute on function apply_simulated_settlement(text, text, double precision, double precision, double precision) to fomo_exec';
           execute 'grant execute on function reserve_exit_leg(text, double precision) to fomo_exec';
           execute 'grant execute on function reserve_exit_leg(text, double precision, text) to fomo_exec';
           execute 'grant select on table qualification to fomo_exec';
