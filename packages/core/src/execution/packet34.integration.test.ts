@@ -237,7 +237,7 @@ describe.skipIf(!databaseUrl)("packet 34 durable rules", () => {
     await db.query(
       `insert into frozen_enrollment
          (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
-       values ('packet-auth','mint-a','wallet','post_graduation', now(), now() + interval '180 seconds',
+       values ('packet-auth','mint-a','wallet','post_graduation', now() - interval '185 seconds', now() - interval '5 seconds',
          to_timestamp(0), 'v3', '2026-11-28.3', true)`,
     );
     const store = createPostgresAuthorizationStore(db);

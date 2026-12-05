@@ -158,7 +158,7 @@ describe.skipIf(!databaseUrl)("rel015 settlement evidence and fee commitments", 
     });
     closers.push(() => authorizer.close());
     const mint = MINTS[0] ?? "";
-    await admitQualifiedCandidate(box.db, { mint, at: new Date() });
+    await admitQualifiedCandidate(box.db, { mint, at: new Date(Date.now() - 185_000) });
     const run = await openEntryRun(box.exec, mint);
     const issued = (await post(`${authorizer.url}/authorize`, {
       intentId: run.runId,
@@ -233,7 +233,7 @@ describe.skipIf(!databaseUrl)("rel015 settlement evidence and fee commitments", 
     });
     closers.push(() => signer.close());
     const open = async (mint: string): Promise<{ runId: string; ok: boolean; signed: boolean }> => {
-      await admitQualifiedCandidate(box.db, { mint, at: new Date() });
+      await admitQualifiedCandidate(box.db, { mint, at: new Date(Date.now() - 185_000) });
       const run = await openEntryRun(box.exec, mint);
       const message = Buffer.from(buyMessage(wallet, mint)).toString("base64");
       const issued = await post(`${authorizer.url}/authorize`, {

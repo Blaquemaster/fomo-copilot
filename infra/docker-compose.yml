@@ -332,6 +332,7 @@ services:
     restart: "unless-stopped"
     environment:
       AUTOBUY_MODE: dry_run
+      SIGNER_PUBLIC_KEY: 99Fj2XCzfnUfeVwUJsirvcuNpiMw7HKe54nu4zsPye9j
     env_file:
       - path: ../.env
         required: false

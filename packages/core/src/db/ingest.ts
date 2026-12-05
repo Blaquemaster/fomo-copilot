@@ -1414,11 +1414,19 @@ export async function migrate(pool: pg.Pool): Promise<void> {
             recorded_at timestamptz not null default now()
           )
         `);
-        await reporter.query("delete from risk_reservation_backfill_report");
+        await reporter.query(
+          "alter table risk_reservation_backfill_report add column if not exists resolved_at timestamptz",
+        );
+        // The report lists what is unresolved now. A row resolved by a later run keeps its history.
+        await reporter.query(
+          "delete from risk_reservation_backfill_report where resolved_at is null",
+        );
         for (const row of unmapped.rows) {
           await reporter.query(
             `insert into risk_reservation_backfill_report (reservation_id, mint, reason)
-             values ($1, $2, $3)`,
+             values ($1, $2, $3)
+             on conflict (reservation_id) do update
+               set mint = excluded.mint, reason = excluded.reason, recorded_at = now(), resolved_at = null`,
             [row.id, row.mint, row.reason],
           );
         }
@@ -1442,6 +1450,13 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         recorded_at timestamptz not null default now()
       )
     `);
+    await client.query(
+      "alter table risk_reservation_backfill_report add column if not exists resolved_at timestamptz",
+    );
+    // Every reservation now has one owner, so earlier report rows are resolved, not current.
+    await client.query(
+      "update risk_reservation_backfill_report set resolved_at = now() where resolved_at is null",
+    );
     // The executor may settle an entry into a simulated holding only when a simulated fill
     // already exists. Any other purpose change is refused.
     await client.query(`
@@ -1800,6 +1815,10 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       )
     `);
     await client.query(`
+      create unique index if not exists simulated_outcome_one_per_leg
+        on simulated_outcome (exit_leg_id) where state in ('open', 'settled')
+    `);
+    await client.query(`
       create or replace function simulated_outcome_immutable() returns trigger
       language plpgsql as $$
       begin
@@ -1883,12 +1902,22 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         if mint is null then
           raise exception 'no position for %', p_position using errcode = '42501';
         end if;
+        -- A leg id names this position's exit. It cannot borrow another intent's id (for example
+        -- the signed entry), because settlement looks for the signed authorization of the leg id.
+        if p_id is null
+           or left(p_id, length('exit-leg:' || p_position || ':')) <> 'exit-leg:' || p_position || ':'
+           or length(p_id) = length('exit-leg:' || p_position || ':') then
+          raise exception 'exit leg id must belong to position %', p_position using errcode = '42501';
+        end if;
         select id into open_id from exit_leg
         where position_id = p_position and state in ('reserved', 'signed')
         order by recorded_at
         limit 1;
         if open_id is not null then
           return open_id;
+        end if;
+        if exists (select 1 from exit_leg where id = p_id) then
+          raise exception 'exit leg % is already used', p_id using errcode = '42501';
         end if;
         select coalesce(sum(quantity), 0) into reserved
         from exit_leg where position_id = p_position and state in ('reserved', 'signed');
@@ -1928,8 +1957,17 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         if p_expires <= p_now or p_observed > p_now then
           return null;
         end if;
-        select quantity into leg_qty from exit_leg where id = p_leg and position_id = p_position;
+        select quantity into leg_qty from exit_leg
+        where id = p_leg and position_id = p_position and state in ('reserved', 'signed')
+        for update;
         if leg_qty is null or leg_qty <> p_quantity then
+          return null;
+        end if;
+        -- One outcome per leg. A second quote for the same leg is not a second sale.
+        if exists (
+          select 1 from simulated_outcome o
+          where o.exit_leg_id = p_leg and o.state in ('open', 'settled')
+        ) then
           return null;
         end if;
         insert into simulated_outcome (
@@ -1951,6 +1989,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         rec risk_reservation%rowtype;
         qty double precision;
         hold text;
+        leg_state text;
       begin
         select * into outcome from simulated_outcome where id = p_outcome for update;
         if not found or outcome.state <> 'open' then
@@ -1960,8 +1999,15 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           update simulated_outcome set state = 'unresolved' where id = p_outcome;
           return false;
         end if;
+        select state into leg_state from exit_leg
+        where id = outcome.exit_leg_id and position_id = outcome.position_id
+        for update;
+        if leg_state is null or leg_state not in ('reserved', 'signed') then
+          return false;
+        end if;
         if not exists (
           select 1 from risk_authorization a
+          join risk_reservation x on x.id = a.reservation_id and x.purpose = 'exit'
           where a.intent_id = outcome.exit_leg_id and a.signature is not null
         ) then
           raise exception 'settlement requires the signed exit leg' using errcode = '42501';
@@ -1971,7 +2017,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         if not found then
           raise exception 'no simulated holding to settle' using errcode = '42501';
         end if;
-        if rec.execution_domain <> outcome.domain then
+        if rec.execution_domain <> outcome.domain or rec.cluster <> outcome.chain then
           raise exception 'outcome domain does not match the position' using errcode = '42501';
         end if;
         select quantity, holding into qty, hold from owner_position where mint = rec.mint for update;
@@ -2016,6 +2062,27 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       create trigger risk_reservation_purpose_guard
       before update of purpose on risk_reservation
       for each row execute function risk_reservation_purpose_guard()
+    `);
+    // Sale proceeds come only from a settled quote outcome (security definer, owner rights).
+    // The executor still records fills, costs and fees it observed, but never proceeds or a
+    // negative fee, so the report's cash cannot be raised by an executor-written row.
+    await client.query(`
+      create or replace function cash_entry_executor_guard() returns trigger
+      language plpgsql as $$
+      begin
+        if current_user like 'fomo_exec%'
+           and (new.kind = 'proceeds' or (new.kind = 'fee' and new.amount < 0)) then
+          raise exception 'proceeds come from a settled quote outcome' using errcode = '42501';
+        end if;
+        return new;
+      end
+      $$
+    `);
+    await client.query("drop trigger if exists cash_entry_executor_guard on cash_entry");
+    await client.query(`
+      create trigger cash_entry_executor_guard
+      before insert or update on cash_entry
+      for each row execute function cash_entry_executor_guard()
     `);
     await client.query(`
       create unique index if not exists risk_reservation_exposure_idx

@@ -279,8 +279,8 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
       purpose: "entry",
       txMessage: buyMessage(box.stack.wallet, MINTS[0] ?? ""),
       wallet: box.stack.wallet,
-      at: box.at(22).getTime(),
-      entryDeadline: box.at(22).getTime() + 600_000,
+      at: box.at(195).getTime(),
+      entryDeadline: box.at(195).getTime() + 600_000,
       reservationUsd: 5,
     });
     expect(second).toEqual({ ok: false, reason: "exposure_open" });
@@ -367,7 +367,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
   it("does not let independent simulated portfolios block each other", async () => {
     const box = await fresh("fomo_p36_portfolios");
     const s = await stack(box.auth);
-    const t0 = new Date();
+    const t0 = new Date(Date.now() - 185_000);
     await enroll(box.db, "paper-a", MINTS[0] ?? "", t0);
     await enroll(box.db, "paper-b", MINTS[0] ?? "", t0);
     const alpha = createPostgresAuthorizationStore(box.auth, {
@@ -379,7 +379,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
       purpose: "entry" as const,
       txMessage: buyMessage(s.wallet, MINTS[0] ?? ""),
       wallet: s.wallet,
-      at: t0.getTime(),
+      at: Date.now(),
       entryDeadline: 1,
       reservationUsd: 5,
     };
@@ -402,7 +402,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
   it("lets two racing workers across runs create only one entry attempt", async () => {
     const box = await fresh("fomo_p36_race");
     const s = await stack(box.auth);
-    const t0 = new Date();
+    const t0 = new Date(Date.now() - 185_000);
     await enroll(box.db, "race-a", MINTS[0] ?? "", t0);
     await enroll(box.db, "race-b", MINTS[0] ?? "", t0);
     const request = {
@@ -410,7 +410,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
       purpose: "entry" as const,
       txMessage: buyMessage(s.wallet, MINTS[0] ?? ""),
       wallet: s.wallet,
-      at: t0.getTime(),
+      at: Date.now(),
       entryDeadline: t0.getTime() + 600_000,
       reservationUsd: 5,
     };
@@ -551,7 +551,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
     closers.push(() => new Promise((resolve) => server.close(() => resolve())));
     const box = await fresh("fomo_p36_fees");
     const s = await stack(box.auth);
-    const t0 = new Date();
+    const t0 = new Date(Date.now() - 190_000);
     await candidate(box.db, MINTS[0] ?? "", t0);
     const funded = await runExecutorOnce(box.exec, {
       now: new Date(t0.getTime() + 190_000),

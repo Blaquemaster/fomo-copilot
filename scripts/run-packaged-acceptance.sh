@@ -136,7 +136,7 @@ const services = [
   ["ingestor", ["node", "apps/ingestor/dist/main.js"], "fomo_ingest", "database and Helius; no signer seed", "configuration error without those secrets"],
   ["migrate", ["node", "apps/ingestor/dist/migrate.js"], "database owner", "database owner password", "36 migrations ending at 036_startup_halt"],
   ["executor", ["node", "apps/ingestor/dist/serviceLoop.js", "executor"], "fomo_exec", "SIGNER_URL and AUTHORIZER_URL; no signer seed", "refused without signer and authorizer urls"],
-  ["authorizer", ["node", "apps/ingestor/dist/authorizer.js"], "fomo_auth", "AUTHORIZER_TOKEN and database", "refused without its token"],
+  ["authorizer", ["node", "apps/ingestor/dist/authorizer.js"], "fomo_auth", "AUTHORIZER_TOKEN, database and SIGNER_PUBLIC_KEY", "refused without its token"],
   ["signer", ["node", "apps/ingestor/dist/signer.js"], "no database login", "SIGNER_MODE=test and SIGNER_TOKEN", "refused unless SIGNER_MODE is test"],
   ["reconcile", ["node", "apps/ingestor/dist/serviceLoop.js", "reconcile"], "fomo_exec", "database", "unknown kind is refused; reconcile is a known kind"],
   ["history", ["node", "apps/ingestor/dist/serviceLoop.js", "history"], "fomo_ingest", "database", "packaged serviceLoop.js is present"],

@@ -307,6 +307,7 @@ compose --profile paper run -d --name fomo-ci-executor --no-deps --entrypoint no
 docker run -d --name fomo-ci-authorizer --network container:fomo-ci-executor --entrypoint node \
   -e DATABASE_URL=postgres://fomo_auth:password1@postgres:5432/fomo \
   -e AUTHORIZER_TOKEN=ci-authorizer-token \
+  -e SIGNER_PUBLIC_KEY=99Fj2XCzfnUfeVwUJsirvcuNpiMw7HKe54nu4zsPye9j \
   -e SOLANA_RPC_URL=http://fomo-ci-fee:8792/ \
   "$image" apps/ingestor/dist/authorizer.js
 docker run -d --name fomo-ci-signer --network container:fomo-ci-executor --entrypoint node \

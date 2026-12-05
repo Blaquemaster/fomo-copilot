@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { comparisonOutcome, inFrozenComparison, primaryReport } from "../evaluation/primary.js";
 import { issueAuthorization, MemoryAuthorizationStore, authorizeIntent } from "./authorizer.js";
 import { competeAuthorization, nextAuthorization } from "./authorizationLifecycle.js";
-import { entryClock, entryTiming } from "./entryWindow.js";
+import { entryClock, entryTiming, ENTRY_DUE_MS } from "./entryWindow.js";
 import { fenceExit, EXIT_LEASE_MS, type ExitClaim } from "./exitLease.js";
 import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
 import { accountFromLabel, hashMessage } from "./message.js";
@@ -122,7 +122,7 @@ describe("immutable entry deadline", () => {
 describe("authorization lifecycle", () => {
   it("records a durable refusal and then allows one recovered attempt", async () => {
     const store = new MemoryAuthorizationStore(control);
-    store.setEnrollment("intent-1", 1_000);
+    store.setEnrollment("intent-1", 1_000 - ENTRY_DUE_MS);
     const wallet = encodeBase58(accountFromLabel("wallet"));
     const request = {
       intentId: "intent-1",
@@ -174,7 +174,7 @@ describe("authorization lifecycle", () => {
 
   it("lets cancellation and consumption beat each other, and retries an unknown response in place", async () => {
     const store = new MemoryAuthorizationStore(control);
-    store.setEnrollment("intent-2", 1_000);
+    store.setEnrollment("intent-2", 1_000 - ENTRY_DUE_MS);
     const wallet = encodeBase58(accountFromLabel("wallet"));
     const issued = await authorizeIntent(store, {
       intentId: "intent-2",
@@ -241,7 +241,7 @@ describe("authorization lifecycle", () => {
 
   it("reconciles a signature instead of replacing it, and expires on lastValidBlockHeight", async () => {
     const store = new MemoryAuthorizationStore(control);
-    store.setEnrollment("intent-3", 1_000);
+    store.setEnrollment("intent-3", 1_000 - ENTRY_DUE_MS);
     const wallet = encodeBase58(accountFromLabel("wallet"));
     const issued = await authorizeIntent(store, {
       intentId: "intent-3",
@@ -291,7 +291,7 @@ describe("authorization lifecycle", () => {
     );
 
     const expiring = new MemoryAuthorizationStore(control);
-    expiring.setEnrollment("intent-4", 1_000);
+    expiring.setEnrollment("intent-4", 1_000 - ENTRY_DUE_MS);
     const open = await authorizeIntent(expiring, {
       intentId: "intent-4",
       mint: "mint-a",

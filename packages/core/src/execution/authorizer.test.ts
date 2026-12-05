@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
 import { authorizeIntent, consumeAuthorization, MemoryAuthorizationStore } from "./authorizer.js";
-import { ENTRY_DEADLINE_MS } from "./entryWindow.js";
+import { ENTRY_DEADLINE_MS, ENTRY_DUE_MS } from "./entryWindow.js";
 import { accountFromLabel, hashMessage } from "./message.js";
 import { TOKEN_PROGRAM_ID } from "./pda.js";
 import { buildDryRunSwap } from "./swapReview.js";
@@ -35,7 +35,7 @@ function message(wallet = accountFromLabel("wallet"), side: "buy" | "sell" = "bu
 describe("risk authorizer", () => {
   it("issues one durable authorization and consumes it once", async () => {
     const store = new MemoryAuthorizationStore(control);
-    store.setEnrollment("intent-1", 1_000);
+    store.setEnrollment("intent-1", 1_000 - ENTRY_DUE_MS);
     const txMessage = message();
     const wallet = encodeBase58(accountFromLabel("wallet"));
     const issued = await authorizeIntent(store, {
@@ -76,7 +76,7 @@ describe("risk authorizer", () => {
 
   it("does not consume a different message hash", async () => {
     const store = new MemoryAuthorizationStore(control);
-    store.setEnrollment("intent-2", 1_000);
+    store.setEnrollment("intent-2", 1_000 - ENTRY_DUE_MS);
     const wallet = encodeBase58(accountFromLabel("wallet"));
     const issued = await authorizeIntent(store, {
       intentId: "intent-2",
@@ -130,7 +130,7 @@ describe("risk authorizer", () => {
 
   it("refuses an entry that would spend the exit reserve", async () => {
     const store = new MemoryAuthorizationStore({ ...control, bankroll: 9, exitReserve: 5 });
-    store.setEnrollment("too-big", 1);
+    store.setEnrollment("too-big", 1 - ENTRY_DUE_MS);
     const result = await authorizeIntent(store, {
       intentId: "too-big",
       mint: "mint-a",
@@ -146,7 +146,7 @@ describe("risk authorizer", () => {
 
   it("derives the entry deadline from the frozen T0 and ignores a supplied deadline", async () => {
     const store = new MemoryAuthorizationStore(control);
-    store.setEnrollment("derived", 10_000);
+    store.setEnrollment("derived", 10_000 - ENTRY_DUE_MS);
     const txMessage = message();
     const wallet = encodeBase58(accountFromLabel("wallet"));
     const issued = await authorizeIntent(store, {
@@ -168,8 +168,8 @@ describe("risk authorizer", () => {
     });
     expect(consumed.ok).toBe(true);
     if (!consumed.ok) return;
-    expect(consumed.authorization.entryDeadline).toBe(10_000 + ENTRY_DEADLINE_MS);
-    store.setEnrollment("late", 10_000);
+    expect(consumed.authorization.entryDeadline).toBe(10_000 - ENTRY_DUE_MS + ENTRY_DEADLINE_MS);
+    store.setEnrollment("late", 10_000 - ENTRY_DUE_MS);
     expect(
       await authorizeIntent(store, {
         intentId: "late",
@@ -201,7 +201,7 @@ describe("risk authorizer", () => {
     const txMessage = message();
     const wallet = encodeBase58(accountFromLabel("wallet"));
     const open = (intentId: string) => {
-      store.setEnrollment(intentId, 10_000);
+      store.setEnrollment(intentId, 10_000 - ENTRY_DUE_MS);
       return authorizeIntent(store, {
         intentId,
         mint: "mint-a",
@@ -218,5 +218,29 @@ describe("risk authorizer", () => {
     expect(await open("run-b")).toEqual({ ok: false, reason: "exposure_open" });
     store.releaseReservation("run-a");
     expect((await open("run-d")).ok).toBe(true);
+  });
+
+  it("schedules an entry before T0+180s on its own clock and reserves nothing", async () => {
+    const store = new MemoryAuthorizationStore(control);
+    store.setEnrollment("scheduled", 10_000);
+    const wallet = encodeBase58(accountFromLabel("wallet"));
+    const request = (at: number) =>
+      authorizeIntent(store, {
+        intentId: "scheduled",
+        mint: "mint-a",
+        purpose: "entry",
+        txMessage: message(),
+        wallet,
+        at,
+        entryDeadline: null,
+        reservationUsd: 5,
+      });
+    expect(await request(10_000 + 20_000)).toEqual({ ok: false, reason: "entry_not_due" });
+    expect(await request(10_000 + ENTRY_DUE_MS - 1)).toEqual({
+      ok: false,
+      reason: "entry_not_due",
+    });
+    expect(await store.reservedTotal()).toBe(0);
+    expect((await request(10_000 + ENTRY_DUE_MS)).ok).toBe(true);
   });
 });

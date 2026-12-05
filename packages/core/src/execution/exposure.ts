@@ -7,16 +7,26 @@ export const PRIMARY_EXECUTION_DOMAIN = "simulated:primary";
 export const PRIMARY_CLUSTER = "solana";
 
 /** Domain and cluster come from the service process, never from a request body. */
-export function serviceExposureConfig(): { executionDomain: string; cluster: string } {
+export function serviceExposureConfig(): {
+  executionDomain: string;
+  cluster: string;
+  account: string | null;
+} {
   const executionDomain = process.env["EXECUTION_DOMAIN"]?.trim() || PRIMARY_EXECUTION_DOMAIN;
   const cluster = process.env["EXECUTION_CLUSTER"]?.trim() || PRIMARY_CLUSTER;
+  // The trading account is the signer's public key. The authorizer refuses requests for any other.
+  const account =
+    process.env["EXECUTION_ACCOUNT"]?.trim() || process.env["SIGNER_PUBLIC_KEY"]?.trim() || null;
   if (executionDomain.length === 0 || executionDomain.length > 80) {
     throw new Error("execution domain is not configured");
   }
   if (cluster.length === 0 || cluster.length > 80) {
     throw new Error("execution cluster is not configured");
   }
-  return { executionDomain, cluster };
+  if (account !== null && account.length > 64) {
+    throw new Error("execution account is not configured");
+  }
+  return { executionDomain, cluster, account };
 }
 
 export function exposureKey(input: {

@@ -3,7 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 
 import type pg from "pg";
 
-import { ENTRY_DEADLINE_MS } from "./entryWindow.js";
+import { ENTRY_DEADLINE_MS, ENTRY_DUE_MS } from "./entryWindow.js";
 import { exposureKey, PRIMARY_CLUSTER, PRIMARY_EXECUTION_DOMAIN } from "./exposure.js";
 import { LIVE_FEE_RESERVE_LAMPORTS, type FeeFundingRpc } from "./feeFunding.js";
 import { readRiskMode, type RiskMode } from "./ledger.js";
@@ -97,6 +97,8 @@ export interface AuthorizationStore {
   /** The domain this authorizer writes. It does not come from the request. */
   configuredDomain(): string;
   configuredCluster(): string;
+  /** The trading account this authorizer signs for, when configured. Requests for another are refused. */
+  configuredAccount?(): string | null;
   /** Qualification for this run, when the admission path recorded one. */
   qualificationFor?(runId: string): Promise<{ mint: string; policy: string } | null>;
 }
@@ -227,6 +229,9 @@ export async function authorizeIntent(
       return { ok: false, reason: "control_unreadable" };
     }
     entryDeadline = t0 === null ? null : t0 + ENTRY_DEADLINE_MS;
+    // The frozen schedule enters at T0+180s. Before that the run is scheduled, not signable,
+    // whatever the executor's clock says. Nothing is reserved.
+    if (t0 !== null && input.at < t0 + ENTRY_DUE_MS) return { ok: false, reason: "entry_not_due" };
   }
   const issued = issueAuthorization(control, await store.reservedTotal(input.intentId), {
     ...input,
@@ -559,10 +564,11 @@ function fromAuthorizationRow(row: AuthorizationRow): DurableAuthorization {
 
 export function createPostgresAuthorizationStore(
   pool: pg.Pool,
-  exposure?: { executionDomain?: string; cluster?: string },
+  exposure?: { executionDomain?: string; cluster?: string; account?: string | null },
 ): AuthorizationStore {
   const executionDomain = exposure?.executionDomain ?? PRIMARY_EXECUTION_DOMAIN;
   const cluster = exposure?.cluster ?? PRIMARY_CLUSTER;
+  const account = exposure?.account ?? null;
   return {
     async enrollmentT0(intentId) {
       const result = await pool.query<{ t0: Date }>(
@@ -897,6 +903,9 @@ export function createPostgresAuthorizationStore(
     configuredCluster() {
       return cluster;
     },
+    configuredAccount() {
+      return account;
+    },
     async qualificationFor(runId) {
       const result = await pool.query<{ mint: string; policy_version: string }>(
         `select mint, policy_version from qualification where run_id = $1 and chain = $2`,
@@ -1116,7 +1125,11 @@ async function handleAuthorizer(
     json(response, 200, { ok: false, reason: "cluster_mismatch", executionDomain: serverDomain });
     return;
   }
-  if (parsed.configuredAccount && parsed.wallet && parsed.configuredAccount !== parsed.wallet) {
+  const serverAccount = store.configuredAccount?.() ?? null;
+  if (
+    (parsed.configuredAccount && parsed.wallet && parsed.configuredAccount !== parsed.wallet) ||
+    (serverAccount !== null && parsed.wallet !== serverAccount)
+  ) {
     json(response, 200, { ok: false, reason: "account_mismatch", executionDomain: serverDomain });
     return;
   }

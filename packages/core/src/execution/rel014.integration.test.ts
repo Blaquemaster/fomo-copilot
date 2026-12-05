@@ -121,6 +121,17 @@ describe.skipIf(!databaseUrl)("rel014 exposure integrity", () => {
       "select reason from risk_reservation_backfill_report where reservation_id = 'legacy-unmapped'",
     );
     expect(report.rows[0]?.reason).toBe("no_authorization");
+    // Remediated by the operator: the next run succeeds and marks the report row resolved.
+    await db.query("update risk_reservation set account = $1 where id = 'legacy-unmapped'", [
+      WALLET,
+    ]);
+    await migrate(db);
+    const resolved = await db.query<{ open: string; done: string }>(
+      `select count(*) filter (where resolved_at is null)::text as open,
+              count(*) filter (where resolved_at is not null)::text as done
+       from risk_reservation_backfill_report`,
+    );
+    expect(resolved.rows[0]).toEqual({ open: "0", done: "1" });
   });
 
   it("allows only entry to simulated_holding as a reservation purpose change", async () => {

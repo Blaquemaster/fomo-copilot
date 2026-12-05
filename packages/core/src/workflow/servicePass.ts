@@ -218,7 +218,7 @@ export async function runExecutorOnce(
     }
   }
   if (mode !== "signing_halt") {
-    const simulatedExit = await nextSimulatedExit(pool, workerId);
+    const simulatedExit = await nextSimulatedExit(pool, workerId, input.now);
     if (simulatedExit) {
       const exitLease = await claimExitLease(pool, simulatedExit.runId, workerId);
       if (exitLease.ok) {
@@ -1138,6 +1138,7 @@ async function boundaryFunding(
 async function nextSimulatedExit(
   pool: pg.Pool,
   workerId: string,
+  now: Date,
 ): Promise<{
   mint: string;
   runId: string;
@@ -1167,9 +1168,24 @@ async function nextSimulatedExit(
            and cl.worker_id is not null and cl.worker_id <> $1
            and cl.leased_until > now() and cl.signature is null
        )
+       -- The primary policy exits at a fixed horizon after entry, not as soon as the holding exists.
+       and coalesce(
+         (select e.entry_due from frozen_enrollment e where e.id = r.id),
+         (select min(c.recorded_at) from cash_entry c where c.intent_id = r.id and c.kind = 'fill'),
+         r.created_at
+       ) + ($2::double precision * interval '1 millisecond') <= $3
+       -- A signed leg waits for its quote outcome. It is not signed again, and it does not hold
+       -- up entries or other exits.
+       and not exists (
+         select 1 from exit_leg leg
+         join risk_authorization a on a.intent_id = leg.id
+         where leg.position_id = r.id
+           and leg.state in ('reserved', 'signed')
+           and a.signature is not null
+       )
      order by p.observed_at asc
      limit 1`,
-    [workerId],
+    [workerId, EXPERIMENT_PROTOCOL.horizonMs, now],
   );
   const row = open.rows[0];
   if (!row) return null;

@@ -306,7 +306,7 @@ describe.skipIf(!databaseUrl)("REL-012 corrections (packet 35)", () => {
     const db = await fresh("fomo_rel012_lost");
     const s = await stack(db);
     try {
-      const t0 = new Date(Date.now() - 1000);
+      const t0 = new Date(Date.now() - 191_000);
       const at = (sec: number): Date => new Date(t0.getTime() + sec * 1000);
       // Lost response inside the window: the retry records the same signature, keeps the reservation.
       const run = await candidate(db, LOST[0] ?? "", t0);

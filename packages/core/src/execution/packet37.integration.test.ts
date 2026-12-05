@@ -316,7 +316,11 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       executionDomain: "escape",
     });
     // This authorizer is funded, so the ready flag is irrelevant and the domain stays the server's.
-    await admitQualifiedCandidate(box.db, { mint: MINTS[0] ?? "", at: new Date() });
+    // Admitted 185 s ago, so the entry is inside its window (due at T0+180s).
+    await admitQualifiedCandidate(box.db, {
+      mint: MINTS[0] ?? "",
+      at: new Date(Date.now() - 185_000),
+    });
     const opened = await openEntryRun(box.exec, MINTS[0] ?? "");
     const issued = await post(`${authorizer.url}/authorize`, {
       intentId: opened.runId,
@@ -377,7 +381,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     expect(stillHeld.rowCount).toBe(1);
 
     const book = async (mint: string, event: string) => {
-      const at = new Date();
+      const at = new Date(Date.now() - 185_000);
       await admitQualifiedCandidate(box.db, { mint, at });
       const run = await openEntryRun(box.exec, mint);
       const result = await post(`${authorizer.url}/authorize`, {
@@ -678,8 +682,12 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
        values ('hold-1', $1, 'simulated_holding', 20, now(), 'simulated:primary', 'solana', $2)`,
       [mint, wallet],
     );
+    // Exits follow the fixed 60-minute horizon from entry.
+    const exitAt = (): Date => new Date(Date.now() + 61 * 60_000);
+    const early = await runExecutorOnce(box.exec, { now: new Date(), clients });
+    expect(early.state).toBe("idle");
     const mismatch = await runExecutorOnce(box.exec, {
-      now: new Date(),
+      now: exitAt(),
       clients,
       executionDomain: "simulated:alpha",
     });
@@ -691,7 +699,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     expect(noLeg.rowCount).toBe(0);
 
     await reserveExitLeg(box.exec, "hold-1", 4, "exit-leg:hold-1:1");
-    const first = await runExecutorOnce(box.exec, { now: new Date(), clients });
+    const first = await runExecutorOnce(box.exec, { now: exitAt(), clients });
     expect(first.mint).toBe(mint);
     expect(first.submit).toBe(false);
     const firstSig = await box.db.query<{ signature: string; intent_id: string }>(
@@ -708,7 +716,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       key: "sim-4",
     });
     await reserveExitLeg(box.exec, "hold-1", 3, "exit-leg:hold-1:2");
-    const second = await runExecutorOnce(box.exec, { now: new Date(), clients });
+    const second = await runExecutorOnce(box.exec, { now: exitAt(), clients });
     expect(second.mint).toBe(mint);
     expect(second.submit).toBe(false);
     const sigs = await box.db.query<{ intent_id: string }>(
@@ -745,10 +753,13 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       getBalanceLamports: () => Promise.resolve(5_000_000),
       getBalance: () => Promise.resolve({ lamports: 5_000_000, slot: 8 }),
     };
+    // The authorizer's own clock decides when run B is due. The test moves it with the executor's.
+    let authNow: number | null = null;
     const authorizer = await startAuthorizer({
       token: "at",
       store: createPostgresAuthorizationStore(box.auth),
       feeFunding: funded,
+      now: () => authNow ?? Date.now(),
     });
     const signer = await startIsolatedSigner({
       token: "st",
@@ -831,10 +842,22 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       (await box.db.query("select 1 from risk_authorization where intent_id = $1", [runB]))
         .rowCount,
     ).toBe(0);
+    // Before its due time the authorizer itself refuses run B, whatever the executor says.
+    const direct = await post(`${authorizer.url}/authorize`, {
+      intentId: runB,
+      mint,
+      purpose: "entry",
+      txMessageBase64: message,
+      wallet,
+      reservationUsd: 5,
+    });
+    expect(direct).toMatchObject({ ok: false, reason: "entry_not_due" });
+    authNow = t0B.getTime() + 190_000;
     const entered = await runExecutorOnce(box.exec, {
       now: new Date(t0B.getTime() + 190_000),
       clients,
     });
+    authNow = null;
     expect(entered.state).toBe("submission_boundary_held");
     expect(entered.submit).toBe(false);
     const enrolled = await box.db.query<{ t0: Date }>(
@@ -881,7 +904,8 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     const firstLeg = await reserveExitLeg(box.exec, runB, 4, "exit-leg:run-b:1");
     const retriedLeg = await reserveExitLeg(box.exec, runB, 4, "exit-leg:run-b:1");
     expect(retriedLeg).toBe(firstLeg);
-    const signedPartial = await runExecutorOnce(box.exec, { now: started, clients });
+    const exitDue = new Date(t0B.getTime() + 180_000 + 61 * 60_000);
+    const signedPartial = await runExecutorOnce(box.exec, { now: exitDue, clients });
     expect(signedPartial.submit).toBe(false);
     await expect(
       settleSimulatedExit(box.exec, {
@@ -908,7 +932,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
 
     const rest = await reserveExitLeg(box.exec, runB, 6, "exit-leg:run-b:2");
     expect(await reserveExitLeg(box.exec, runB, 6, "exit-leg:run-b:9")).toBe(rest);
-    const signedRest = await runExecutorOnce(box.exec, { now: started, clients });
+    const signedRest = await runExecutorOnce(box.exec, { now: exitDue, clients });
     expect(signedRest.submit).toBe(false);
     await quoteExit(box.db, box.exec, {
       positionId: runB,

@@ -7,6 +7,7 @@ import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
 import { TOKEN_PROGRAM_ID } from "./pda.js";
 import { buildDryRunSwap } from "./swapReview.js";
 import { signAuthorizedMessage, startIsolatedSigner } from "./signer.js";
+import { ENTRY_DUE_MS } from "./entryWindow.js";
 
 const control = { mode: "open" as const, bankroll: 20, exitReserve: 5, maxFee: 1 };
 
@@ -37,7 +38,7 @@ describe("isolated signer", () => {
       side: "buy",
     });
     const store = new MemoryAuthorizationStore(control);
-    store.setEnrollment("intent-1", Date.now());
+    store.setEnrollment("intent-1", Date.now() - ENTRY_DUE_MS);
     const issued = await authorizeIntent(store, {
       intentId: "intent-1",
       mint: "mint-a",
@@ -172,7 +173,7 @@ describe("isolated signer", () => {
       side: "buy",
     });
     const store = new MemoryAuthorizationStore(control);
-    store.setEnrollment("crash-consume", Date.now());
+    store.setEnrollment("crash-consume", Date.now() - ENTRY_DUE_MS);
     const issued = await authorizeIntent(store, {
       intentId: "crash-consume",
       mint: "mint-a",
@@ -223,7 +224,7 @@ describe("isolated signer", () => {
       side: "buy",
     });
     const store = new MemoryAuthorizationStore(control);
-    store.setEnrollment("crash-persist", Date.now());
+    store.setEnrollment("crash-persist", Date.now() - ENTRY_DUE_MS);
     const issued = await authorizeIntent(store, {
       intentId: "crash-persist",
       mint: "mint-a",

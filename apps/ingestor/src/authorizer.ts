@@ -16,6 +16,10 @@ if (!token || !databaseUrl) {
 
 const pool = createPool(databaseUrl);
 const exposure = serviceExposureConfig();
+if (!exposure.account) {
+  process.stderr.write("authorizer refused: SIGNER_PUBLIC_KEY (the trading account) is required\n");
+  process.exit(1);
+}
 const feeRpcUrl = process.env["SOLANA_RPC_URL"];
 const server = await startAuthorizer({
   port: 8791,
