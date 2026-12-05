@@ -188,7 +188,7 @@ export async function runExecutorOnce(
        and recorded_only = false
        and not exists (
          select 1 from workflow_step w
-         where w.mint = c.mint and w.step = 'execution'
+         where w.mint = c.mint and w.step = 'execution' and w.state <> 'claimed'
        )
        and not exists (
          select 1 from execution_checkpoint k
