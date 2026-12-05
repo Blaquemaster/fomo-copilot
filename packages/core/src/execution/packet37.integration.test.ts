@@ -791,6 +791,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       privateKey,
       signerWallet: wallet,
       resolver: { load: () => Promise.resolve(null) },
+      now: () => authNow ?? Date.now(),
     });
     closers.push(async () => {
       await signer.close();

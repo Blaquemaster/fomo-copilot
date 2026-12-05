@@ -366,8 +366,10 @@ describe.skipIf(!databaseUrl)(
          values ('pos-1', 'pos-1', $1, $2, $3, 'executor row', 'simulated', now())`,
           [`row-${kind}-${amount}`, kind, amount],
         );
-      await expect(insert("proceeds", 1_000_000)).rejects.toThrow(/settled quote outcome/);
-      await expect(insert("fee", -5)).rejects.toThrow(/settled quote outcome/);
+      await expect(insert("proceeds", 1_000_000)).rejects.toThrow(
+        /cash amounts are not chosen by the executor/,
+      );
+      await expect(insert("fee", -5)).rejects.toThrow(/cash amounts are not chosen by the executor/);
       await insert("fee", 1);
     });
 
@@ -521,7 +523,8 @@ describe.skipIf(!databaseUrl)(
           (await post(`${authorizer.url}/cancel`, { intentId })) as { ok: boolean },
       };
       const mint = encodeBase58(accountFromLabel("rel016-flow"));
-      const at = new Date(Date.now() - 20_000);
+      const opened = Date.now();
+      const at = new Date(opened - 190_000);
       await new PhaseCRepository(screen).insertCandidates(
         [
           {
@@ -555,20 +558,21 @@ describe.skipIf(!databaseUrl)(
           [mint],
         ),
       ).rejects.toThrow(/permission denied/);
+      const beforeDue = new Date(at.getTime() + 20_000);
       process.env["WORKER_ID"] = "worker-a";
-      const scheduled = await runExecutorOnce(box.exec, { now: at, clients });
+      const scheduled = await runExecutorOnce(box.exec, { now: beforeDue, clients });
       expect(scheduled.state).toBe("scheduled");
       process.env["WORKER_ID"] = "worker-b";
-      expect((await runExecutorOnce(box.exec, { now: at, clients })).state).toBe("idle");
+      expect((await runExecutorOnce(box.exec, { now: beforeDue, clients })).state).toBe("idle");
       await box.db.query(
         "update execution_claim set leased_until = now() - interval '1 second' where intent_id = $1",
         [runId],
       );
-      const reclaimed = await runExecutorOnce(box.exec, { now: at, clients });
+      const reclaimed = await runExecutorOnce(box.exec, { now: beforeDue, clients });
       expect(reclaimed.state).toBe("scheduled");
       expect(reclaimed.mint).toBe(mint);
       process.env["WORKER_ID"] = "worker-a";
-      expect((await runExecutorOnce(box.exec, { now: at, clients })).state).toBe("idle");
+      expect((await runExecutorOnce(box.exec, { now: beforeDue, clients })).state).toBe("idle");
       const still = await box.db.query<{ t0: Date }>(
         "select t0 from frozen_enrollment where id = $1",
         [runId],
@@ -580,10 +584,7 @@ describe.skipIf(!databaseUrl)(
       );
       expect(parked.rowCount).toBe(0);
       process.env["WORKER_ID"] = "worker-b";
-      const signed = await runExecutorOnce(box.exec, {
-        now: new Date((t0?.getTime() ?? 0) + 190_000),
-        clients,
-      });
+      const signed = await runExecutorOnce(box.exec, { now: new Date(), clients });
       expect(signed.state).toBe("submission_boundary_held");
       expect(signed.submit).toBe(false);
       delete process.env["WORKER_ID"];
