@@ -16,6 +16,7 @@ import {
   recordSimulatedOutcome,
   reserveExitLeg,
   runExecutorOnce,
+  runFillQuoteOnce,
   runQuoteOnce,
   settleSimulatedFills,
   settleSimulatedOutcome,
@@ -590,19 +591,31 @@ describe.skipIf(!databaseUrl)(
       expect(signed.state).toBe("submission_boundary_held");
       expect(signed.submit).toBe(false);
       delete process.env["WORKER_ID"];
-      await recordFillInventory(box.exec, {
-        mint,
-        runId,
-        chainEventId: "fill-flow",
-        quantity: 10,
-        kind: "simulated",
-        now: new Date(),
+      // The fill comes from the quote service. The executor cannot record one.
+      await expect(
+        recordFillInventory(box.exec, {
+          mint,
+          runId,
+          chainEventId: "fill-flow",
+          quantity: 10,
+          kind: "simulated",
+          now: new Date(),
+        }),
+      ).rejects.toThrow(/permission denied/);
+      expect(await runFillQuoteOnce(screen, fixtureExitQuoteProvider(), new Date())).toEqual({
+        filled: 1,
+        refused: 0,
+      });
+      expect(await runFillQuoteOnce(screen, fixtureExitQuoteProvider(), new Date())).toEqual({
+        filled: 0,
+        refused: 0,
       });
       expect(await settleSimulatedFills(box.exec, new Date())).toBe(1);
       const earlyExit = await runExecutorOnce(box.exec, { now: new Date(), clients });
       expect(earlyExit.mint).not.toBe(mint);
       const fillAt = await box.db.query<{ at: Date }>(
-        "select recorded_at as at from cash_entry where chain_event_id = 'fill-flow' and kind = 'fill'",
+        "select recorded_at as at from cash_entry where chain_event_id = $1 and kind = 'fill'",
+        [`simulated-fill:${runId}`],
       );
       const due = new Date((fillAt.rows[0]?.at.getTime() ?? 0) + 60 * 60_000 + 1_000);
       const exited = await runExecutorOnce(box.exec, { now: due, clients });
@@ -629,11 +642,18 @@ describe.skipIf(!databaseUrl)(
         ),
       ).rejects.toThrow(/permission denied/);
       const outcomeId = `outcome:${leg.rows[0]?.id}`;
-      expect(await settleSimulatedOutcome(box.exec, outcomeId)).toBe(true);
+      // Two executor connections settle the same outcome at once: one books, both report settled.
+      expect(
+        await Promise.all([
+          settleSimulatedOutcome(box.exec, outcomeId),
+          settleSimulatedOutcome(box.exec, outcomeId),
+        ]),
+      ).toEqual([true, true]);
       const cash = await box.db.query<{ n: string }>(
         "select count(*)::text as n from cash_entry where kind = 'proceeds' and intent_id = $1",
         [runId],
       );
+      expect(cash.rows[0]?.n).toBe("1");
       expect(await settleSimulatedOutcome(box.exec, outcomeId)).toBe(true);
       const again = await box.db.query<{ n: string }>(
         "select count(*)::text as n from cash_entry where kind = 'proceeds' and intent_id = $1",
@@ -655,7 +675,7 @@ describe.skipIf(!databaseUrl)(
            and (
              not exists (
                select 1 from unnest(coalesce(p.proconfig, array[]::text[])) cfg
-               where cfg = 'search_path=public'
+               where cfg = 'search_path=pg_catalog, public, pg_temp'
              )
              or exists (
                select 1 from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) acl

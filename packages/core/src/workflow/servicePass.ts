@@ -1355,9 +1355,19 @@ export interface ExitQuoteRequest {
   now: Date;
 }
 
+export interface EntryFillRequest {
+  mint: string;
+  intentId: string;
+  /** The signed minimum output. A quote below it is not a fill. */
+  minOut: number;
+  now: Date;
+}
+
 /** The quote service asks this. A fixture answers without a network call. */
 export interface ExitQuoteProvider {
   quote(input: ExitQuoteRequest): Promise<SimulatedQuote | null>;
+  /** A fresh buy quote for a signed entry. Its output quantity becomes the simulated fill. */
+  fill?(input: EntryFillRequest): Promise<SimulatedQuote | null>;
 }
 
 /** Fixed paper quote: one unit of proceeds per token, no fee, usable for one minute. */
@@ -1374,7 +1384,66 @@ export function fixtureExitQuoteProvider(): ExitQuoteProvider {
         modelVersion: "fixture-v1",
       });
     },
+    fill(input) {
+      return Promise.resolve({
+        quantity: input.minOut,
+        proceeds: 0,
+        fee: 0,
+        observedAt: input.now,
+        expiresAt: new Date(input.now.getTime() + 60_000),
+        route: "fixture",
+        modelVersion: "fixture-v1",
+      });
+    },
   };
+}
+
+/**
+ * Records the simulated fill of each signed, certain entry from a fresh quote. The quote
+ * service runs this as fomo_screen through record_simulated_fill, which checks the signature,
+ * the signed minimum output, the quote's age and that the submission is not uncertain.
+ * The executor cannot record a fill.
+ */
+export async function runFillQuoteOnce(
+  pool: pg.Pool,
+  provider: ExitQuoteProvider,
+  now: Date,
+): Promise<{ filled: number; refused: number }> {
+  if (!provider.fill) return { filled: 0, refused: 0 };
+  const entries = await pool.query<{ id: string; mint: string; min_out: number }>(
+    `select r.id, r.mint, a.min_out::float as min_out
+     from risk_reservation r
+     join risk_authorization a on a.intent_id = r.id and a.signature is not null
+     where r.purpose = 'entry'
+       and not exists (select 1 from cash_entry c where c.intent_id = r.id and c.kind = 'fill')
+       and not exists (
+         select 1 from execution_checkpoint k
+         where k.intent_id = r.id
+           and (k.stage in ('submitted', 'ambiguous') or k.outcome = 'ambiguous')
+       )
+     order by r.created_at`,
+  );
+  let filled = 0;
+  let refused = 0;
+  for (const entry of entries.rows) {
+    const quote = await provider.fill({
+      mint: entry.mint,
+      intentId: entry.id,
+      minOut: entry.min_out,
+      now,
+    });
+    if (!quote) {
+      refused += 1;
+      continue;
+    }
+    const result = await pool.query<{ state: string }>(
+      "select record_simulated_fill($1, $2, $3, $4, $5) as state",
+      [entry.id, quote.quantity, quote.observedAt, quote.route, quote.modelVersion],
+    );
+    if (result.rows[0]?.state === "recorded") filled += 1;
+    else refused += 1;
+  }
+  return { filled, refused };
 }
 
 /**

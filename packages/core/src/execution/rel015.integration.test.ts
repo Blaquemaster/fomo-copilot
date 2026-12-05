@@ -10,8 +10,10 @@ import { createPool, migrate } from "../index.js";
 import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
 import {
   admitQualifiedCandidate,
+  fixtureExitQuoteProvider,
   openEntryRun,
   recordFillInventory,
+  runFillQuoteOnce,
   settleSimulatedExit,
   settleSimulatedFills,
 } from "../workflow/servicePass.js";
@@ -173,24 +175,37 @@ describe.skipIf(!databaseUrl)("rel015 settlement evidence and fee commitments", 
     expect(
       (await post(`${authorizer.url}/consume`, { intentId: run.runId, txHash: issued.txHash })).ok,
     ).toBe(true);
-    await box.exec.query(
-      `insert into cash_entry (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
-       values ($1,$1,'forged-fill','fill',0,'quantity=10','simulated',now())`,
-      [run.runId],
-    );
-    await recordFillInventory(box.exec, {
-      mint,
-      runId: run.runId,
-      chainEventId: "forged-inventory",
-      quantity: 10,
-      kind: "simulated",
-      now: new Date(),
-    });
+    // The executor can no longer write a fill, inventory or a purpose change at all.
+    await expect(
+      box.exec.query(
+        `insert into cash_entry (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+         values ($1,$1,'forged-fill','fill',0,'quantity=10','simulated',now())`,
+        [run.runId],
+      ),
+    ).rejects.toThrow(/not chosen by the executor/);
+    await expect(
+      recordFillInventory(box.exec, {
+        mint,
+        runId: run.runId,
+        chainEventId: "forged-inventory",
+        quantity: 10,
+        kind: "simulated",
+        now: new Date(),
+      }),
+    ).rejects.toThrow(/permission denied/);
+    await expect(
+      box.exec.query("update owner_position set quantity = 10 where mint = $1", [mint]),
+    ).rejects.toThrow(/permission denied/);
     await expect(
       box.exec.query("update risk_reservation set purpose = 'simulated_holding' where id = $1", [
         run.runId,
       ]),
-    ).rejects.toThrow(/signed entry/);
+    ).rejects.toThrow(/permission denied/);
+    // The quote service does not fill an entry that was never signed.
+    expect(await runFillQuoteOnce(box.db, fixtureExitQuoteProvider(), new Date())).toEqual({
+      filled: 0,
+      refused: 0,
+    });
     expect(await settleSimulatedFills(box.exec, new Date())).toBe(0);
     await expect(
       settleSimulatedExit(box.exec, {
@@ -260,13 +275,10 @@ describe.skipIf(!databaseUrl)("rel015 settlement evidence and fee commitments", 
     const second = await open(MINTS[1] ?? "");
     expect(second.ok).toBe(false);
     // Once the first is a simulated holding, its fee is no longer outstanding.
-    await recordFillInventory(box.exec, {
-      mint: MINTS[0] ?? "",
-      runId: first.runId,
-      chainEventId: "fill-first",
-      quantity: 10,
-      kind: "simulated",
-      now: new Date(),
+    // The quote service records the fill of the signed entry from a fresh fixture quote.
+    expect(await runFillQuoteOnce(box.db, fixtureExitQuoteProvider(), new Date())).toEqual({
+      filled: 1,
+      refused: 0,
     });
     expect(await settleSimulatedFills(box.exec, new Date())).toBe(1);
     const third = await open(MINTS[2] ?? "");

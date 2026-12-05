@@ -21,6 +21,8 @@ CREATE ROLE fomo_report LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
   CONNECTION LIMIT 4 PASSWORD :'role_password';
 
 REVOKE CREATE ON SCHEMA public FROM fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
+-- No service needs temporary tables. A temporary table can shadow a real one by name.
+REVOKE TEMPORARY ON DATABASE :"dbname" FROM PUBLIC;
 GRANT CONNECT ON DATABASE :"dbname" TO fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
 GRANT USAGE ON SCHEMA public TO fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
 
@@ -109,6 +111,9 @@ GRANT SELECT ON TABLE exit_leg TO fomo_screen;
 GRANT SELECT ON TABLE risk_reservation TO fomo_screen;
 GRANT SELECT ON TABLE simulated_outcome TO fomo_screen;
 GRANT SELECT ON TABLE risk_authorization TO fomo_screen;
+-- The quote service records simulated entry fills from a fresh quote, through a checked function.
+GRANT SELECT ON TABLE cash_entry, execution_checkpoint TO fomo_screen;
+GRANT EXECUTE ON FUNCTION record_simulated_fill(text, double precision, timestamptz, text, text) TO fomo_screen;
 GRANT USAGE, SELECT ON SEQUENCE phasec_candidate_id_seq, phasec_alert_id_seq TO fomo_screen;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE raw_events FROM fomo_screen;
 
@@ -126,9 +131,17 @@ REVOKE UPDATE, DELETE, TRUNCATE ON TABLE
   autobuy_intent, phasec_execution, phasec_quote_attempt, phasec_quote_failure, raw_events
   FROM fomo_exec;
 GRANT SELECT, INSERT, UPDATE ON TABLE
-  workflow_step, completion_decision, cash_entry, owner_position, owner_service,
-  execution_checkpoint, execution_park, execution_claim
+  workflow_step, completion_decision, owner_service, execution_park, execution_claim
   TO fomo_exec;
+-- Cash amounts, fills, holdings and checkpoint outcomes are not executor-chosen. The executor
+-- inserts its zero-amount attempt marker and checkpoints, renews checkpoint ownership, and
+-- records the admitted reservation on owner_position. Everything else goes through the
+-- checked functions below.
+GRANT SELECT, INSERT ON TABLE cash_entry, execution_checkpoint TO fomo_exec;
+REVOKE UPDATE ON TABLE cash_entry, execution_checkpoint, owner_position FROM fomo_exec;
+GRANT UPDATE (worker_id, recorded_at) ON TABLE execution_checkpoint TO fomo_exec;
+REVOKE INSERT ON TABLE owner_position FROM fomo_exec;
+GRANT INSERT (mint, reserved, observed_at), UPDATE (reserved, observed_at) ON TABLE owner_position TO fomo_exec;
 -- The executor inserts a frozen enrollment once. It cannot change timing (t0, entry_due,
 -- entry_deadline), run identity (id), or frozen-policy fields. Outcome updates stay on
 -- completion_decision, which the executor already updates.
@@ -152,14 +165,14 @@ GRANT EXECUTE ON FUNCTION apply_simulated_settlement(text, text, double precisio
 GRANT EXECUTE ON FUNCTION reserve_exit_leg(text, double precision) TO fomo_exec;
 GRANT EXECUTE ON FUNCTION reserve_exit_leg(text, double precision, text) TO fomo_exec;
 GRANT EXECUTE ON FUNCTION book_simulated_holding(text) TO fomo_exec;
-GRANT EXECUTE ON FUNCTION record_fill_marker(text, text, double precision, text, text) TO fomo_exec;
+REVOKE EXECUTE ON FUNCTION record_fill_marker(text, text, double precision, text, text) FROM fomo_exec;
 GRANT EXECUTE ON FUNCTION apply_execution_receipt(text) TO fomo_exec;
 GRANT EXECUTE ON FUNCTION record_partial_marker(text, text) TO fomo_exec;
 GRANT EXECUTE ON FUNCTION record_checkpoint_fee(text, text) TO fomo_exec;
 GRANT EXECUTE ON FUNCTION mark_exit_leg_signed(text) TO fomo_exec;
--- Settlement turns an entry reservation into a simulated holding (purpose only). The executor
--- still cannot create a reservation or change its amount.
-GRANT UPDATE (purpose) ON TABLE risk_reservation TO fomo_exec;
+-- Settlement turns an entry reservation into a simulated holding inside book_simulated_holding.
+-- The executor cannot create a reservation, change its amount or change its purpose.
+REVOKE UPDATE ON TABLE risk_reservation FROM fomo_exec;
 GRANT SELECT ON TABLE
   risk_control, risk_reservation, risk_authorization, replay_observation, execution_receipt
   TO fomo_exec;

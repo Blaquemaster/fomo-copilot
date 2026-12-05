@@ -2123,22 +2123,90 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       for each row execute function risk_reservation_purpose_guard()
     `);
     // Sale proceeds come only from a settled quote outcome (security definer, owner rights).
-    // The executor still records fills, costs and fees it observed, but never proceeds or a
-    // negative fee, so the report's cash cannot be raised by an executor-written row.
+    // The executor writes only its zero-amount attempt marker directly. Fills, costs, fees,
+    // corrections and proceeds come from validated security-definer functions, which run as
+    // the owner, so current_user is not fomo_exec there and those writes still land.
     await client.query(`
       create or replace function cash_entry_executor_guard() returns trigger
       language plpgsql as $$
       begin
-        -- A direct executor insert chooses the amount. Security-definer functions run as the
-        -- owner, so current_user is not fomo_exec, and those validated writes still land.
-        if session_user like 'fomo_exec%' and current_user like 'fomo_exec%'
-           and new.kind in ('cost', 'proceeds', 'fee', 'correction', 'release') then
-          raise exception 'cash amounts are not chosen by the executor' using errcode = '42501';
+        if session_user like 'fomo_exec%' and current_user like 'fomo_exec%' then
+          if tg_op = 'UPDATE' then
+            raise exception 'cash rows are not edited by the executor' using errcode = '42501';
+          end if;
+          if not (new.kind = 'attempt' and new.amount = 0) then
+            raise exception 'cash amounts are not chosen by the executor' using errcode = '42501';
+          end if;
         end if;
         return new;
       end
       $$
     `);
+    // A simulated entry fill comes from the trusted quote service (fomo_screen), never from the
+    // executor. The quantity must meet the signed minimum output and the quote must be fresh.
+    // The fill time is the database's clock, so the 60-minute hold starts at the persisted fill.
+    await client.query(`
+      create or replace function record_simulated_fill(
+        p_intent text, p_quantity double precision, p_observed timestamptz, p_route text, p_model text
+      ) returns text
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+      declare
+        rec risk_reservation%rowtype;
+        signed_floor double precision;
+      begin
+        select * into rec from risk_reservation where id = p_intent for update;
+        if not found or rec.purpose <> 'entry' then
+          return 'not_an_open_entry';
+        end if;
+        if exists (select 1 from cash_entry where intent_id = p_intent and kind = 'fill') then
+          return 'duplicate';
+        end if;
+        select a.min_out into signed_floor
+        from risk_authorization a
+        where a.intent_id = p_intent and a.signature is not null;
+        if not found then
+          return 'not_signed';
+        end if;
+        if exists (
+          select 1 from execution_checkpoint k
+          where k.intent_id = p_intent
+            and (k.stage in ('submitted', 'ambiguous') or k.outcome = 'ambiguous')
+        ) then
+          return 'uncertain';
+        end if;
+        if p_quantity is null or p_quantity <= 0 or p_quantity < signed_floor then
+          return 'below_signed_minimum';
+        end if;
+        if p_observed is null or p_observed > now() + interval '5 seconds'
+           or p_observed < now() - interval '60 seconds' then
+          return 'stale_quote';
+        end if;
+        insert into cash_entry
+          (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+        values (
+          p_intent, p_intent, 'simulated-fill:' || p_intent, 'fill', p_quantity,
+          'quantity=simulated route=' || coalesce(p_route, '') || ' model=' || coalesce(p_model, ''),
+          'simulated', now()
+        );
+        insert into owner_position (mint, reserved, observed_at, holding, quantity)
+        values (rec.mint, 0, now(), 'simulated', p_quantity)
+        on conflict (mint) do update
+          set holding = case
+                when owner_position.holding = 'confirmed' then owner_position.holding
+                else excluded.holding
+              end,
+              quantity = case
+                when owner_position.holding = 'confirmed' then owner_position.quantity
+                else excluded.quantity
+              end,
+              observed_at = excluded.observed_at;
+        return 'recorded';
+      end
+      $$
+    `);
+    await client.query(
+      "revoke all on function record_simulated_fill(text, double precision, timestamptz, text, text) from public",
+    );
     await client.query(`
       create or replace function book_simulated_holding(p_intent text) returns boolean
       language plpgsql security definer set search_path = public as $$
@@ -2295,22 +2363,6 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       for each row execute function cash_entry_executor_guard()
     `);
     await client.query(`
-      do $$
-      declare
-        fn record;
-      begin
-        for fn in
-          select p.oid::regprocedure as sig
-          from pg_proc p
-          join pg_namespace n on n.oid = p.pronamespace
-          where n.nspname = 'public' and p.prosecdef
-        loop
-          execute format('revoke all on function %s from public', fn.sig);
-          execute format('alter function %s set search_path = public', fn.sig);
-        end loop;
-      end $$
-    `);
-    await client.query(`
       create unique index if not exists risk_reservation_exposure_idx
       on risk_reservation (execution_domain, cluster, account, mint)
       where purpose in ('entry', 'simulated_holding')
@@ -2356,7 +2408,14 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'grant execute on function reserve_exit_leg(text, double precision) to fomo_exec';
           execute 'grant execute on function reserve_exit_leg(text, double precision, text) to fomo_exec';
           execute 'grant execute on function book_simulated_holding(text) to fomo_exec';
-          execute 'grant execute on function record_fill_marker(text, text, double precision, text, text) to fomo_exec';
+          execute 'revoke execute on function record_fill_marker(text, text, double precision, text, text) from fomo_exec';
+          -- Quantities, holdings, cash amounts and checkpoint outcomes are not executor-chosen.
+          execute 'revoke update on table cash_entry from fomo_exec';
+          execute 'revoke insert, update on table owner_position from fomo_exec';
+          execute 'grant insert (mint, reserved, observed_at), update (reserved, observed_at) on table owner_position to fomo_exec';
+          execute 'revoke update on table execution_checkpoint from fomo_exec';
+          execute 'grant update (worker_id, recorded_at) on table execution_checkpoint to fomo_exec';
+          execute 'revoke update on table risk_reservation from fomo_exec';
           execute 'grant execute on function apply_execution_receipt(text) to fomo_exec';
           execute 'grant execute on function record_partial_marker(text, text) to fomo_exec';
           execute 'grant execute on function record_checkpoint_fee(text, text) to fomo_exec';
@@ -2368,6 +2427,8 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'grant execute on function qualify_run(text, text, text, timestamptz, text, text) to fomo_screen';
           execute 'grant execute on function create_simulated_outcome(text, text, text, double precision, text, text, text, double precision, double precision, timestamptz, timestamptz, text, text, timestamptz) to fomo_screen';
           execute 'grant select on table exit_leg, simulated_outcome, risk_authorization, risk_reservation to fomo_screen';
+          execute 'grant select on table cash_entry, execution_checkpoint to fomo_screen';
+          execute 'grant execute on function record_simulated_fill(text, double precision, timestamptz, text, text) to fomo_screen';
         end if;
         if exists (select 1 from pg_roles where rolname = 'fomo_export') then
           execute 'grant select on table execution_park to fomo_export';
@@ -2407,6 +2468,37 @@ export async function migrate(pool: pg.Pool): Promise<void> {
          )`,
       [[...PUMP_PROGRAMS], [...LAUNCHLAB_PROGRAMS], [...METEORA_LAUNCH_PROGRAMS]],
     );
+    // Every function this migration owns resolves names in pg_catalog, then public, and only
+    // then pg_temp. Without pg_temp last, a caller's temporary table named like a real one is
+    // searched first, and a security-definer or trigger function would read it. Nobody needs
+    // temporary tables, so PUBLIC loses TEMPORARY on this database as well.
+    await client.query(`
+      do $$
+      declare
+        fn record;
+      begin
+        for fn in
+          select p.oid::regprocedure as sig, p.prosecdef as definer
+          from pg_proc p
+          join pg_namespace n on n.oid = p.pronamespace
+          join pg_language l on l.oid = p.prolang
+          where n.nspname = 'public'
+            and p.prokind = 'f'
+            and l.lanname in ('plpgsql', 'sql')
+            and pg_get_userbyid(p.proowner) = current_user
+        loop
+          if fn.definer then
+            execute format('revoke all on function %s from public', fn.sig);
+          end if;
+          execute format('alter function %s set search_path = pg_catalog, public, pg_temp', fn.sig);
+        end loop;
+        begin
+          execute format('revoke temporary on database %I from public', current_database());
+        exception
+          when insufficient_privilege then null;
+        end;
+      end $$
+    `);
     await client.query("commit");
   } catch (error) {
     await client.query("rollback");

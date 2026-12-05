@@ -374,7 +374,8 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     expect(clocks.rows).toHaveLength(1);
     expect(clocks.rows[0]?.t0.getTime()).toBe(opened.t0.getTime());
 
-    await recordFillInventory(box.exec, {
+    // The fill stands in for the quote service (owner fixture). The executor cannot record one.
+    await recordFillInventory(box.db, {
       mint: MINTS[0] ?? "",
       runId: opened.runId,
       chainEventId: "fill-open",
@@ -413,7 +414,8 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       });
       expect(result.ok).toBe(true);
       await signWith(run.runId, buyMessage(wallet, mint));
-      await recordFillInventory(box.exec, {
+      // The fill stands in for the quote service (owner fixture). The executor cannot record one.
+      await recordFillInventory(box.db, {
         mint,
         runId: run.runId,
         chainEventId: `fill-${event}`,
@@ -892,7 +894,8 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     expect(
       (await box.db.query("select 1 from phasec_candidate where mint = $1", [mint])).rowCount,
     ).toBe(1);
-    await recordFillInventory(box.exec, {
+    // The fill stands in for the quote service (owner fixture). The executor cannot record one.
+    await recordFillInventory(box.db, {
       mint,
       runId: runB,
       chainEventId: "fill-b",

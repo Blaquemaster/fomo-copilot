@@ -2,7 +2,11 @@ import pg from "pg";
 
 import { scheduleObservations, type CandidateLogRow } from "../phasec/outcomes.js";
 import { POLICY_VERSION } from "../phasec/policy.js";
-import { fixtureExitQuoteProvider, runQuoteOnce } from "../workflow/servicePass.js";
+import {
+  fixtureExitQuoteProvider,
+  runFillQuoteOnce,
+  runQuoteOnce,
+} from "../workflow/servicePass.js";
 import { enrollmentId } from "../phasec/review3.js";
 import type {
   PassCoin,
@@ -509,6 +513,7 @@ export class PhaseCRepository implements PhaseCStore {
   }
 
   async recordQuotedExits(at: Date): Promise<void> {
+    await runFillQuoteOnce(this.pool, fixtureExitQuoteProvider(), at);
     await runQuoteOnce(this.pool, fixtureExitQuoteProvider(), at, {
       domain: "simulated:primary",
       chain: "solana",
