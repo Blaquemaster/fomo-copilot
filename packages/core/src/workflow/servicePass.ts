@@ -21,10 +21,12 @@ import { secondWaveSignal } from "../phasec/secondWave.js";
 import { applyEntryPolicy, POLICY_VERSION, positionWriteAllowed } from "../phasec/policy.js";
 import {
   EXECUTION_ASSUMPTIONS,
+  comparisonOutcome,
   evaluationRunner,
   inFrozenComparison,
   primaryReport,
 } from "../evaluation/primary.js";
+import { entryClock, entryTiming } from "../execution/entryWindow.js";
 import {
   FROZEN_LIST_VERSION,
   decisionTimes,
@@ -130,10 +132,11 @@ export async function runExecutorOnce(
            and c.stage in ('signed', 'submitted', 'ambiguous')
        )
        and not exists (
-         select 1 from execution_checkpoint c
-         where c.intent_id = 'exit:' || p.mint
-           and c.stage = 'reserved'
-           and c.worker_id <> $2
+         select 1 from execution_claim cl
+         where cl.intent_id = 'exit:' || p.mint
+           and cl.worker_id is not null
+           and cl.worker_id <> $2
+           and cl.leased_until > now()
        )
      order by observed_at asc
      limit 1`,
@@ -142,39 +145,33 @@ export async function runExecutorOnce(
   const exitMint = openExit.rows[0]?.mint;
   if (exitMint && mode !== "signing_halt") {
     const exitRun = `exit:${exitMint}`;
-    await pool.query(
-      `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
-       values ($1,'reserved',$2,'none',$3)
-       on conflict (intent_id, stage) do nothing`,
-      [exitRun, workerId, input.now],
-    );
-    const exitHolder = await pool.query<{ worker_id: string }>(
-      `select worker_id from execution_checkpoint where intent_id = $1 and stage = 'reserved'`,
-      [exitRun],
-    );
-    const exitClaim = claimWork({
-      holder: exitHolder.rows[0]?.worker_id ?? null,
-      workerId,
-      leaseExpired: false,
-      outcome: "none",
-    });
-    if (!exitClaim.ok) {
+    const exitLease = await claimExitLease(pool, exitRun, workerId);
+    if (!exitLease.ok && exitLease.reason === "reconcile_first") {
       return {
         service: "executor",
-        state: exitClaim.reason,
+        state: "reconcile",
         mint: exitMint,
-        policyVersion: null,
+        policyVersion: POLICY_VERSION,
         submit: false,
         latencyMs: null,
       };
     }
-    return signSwap(pool, input.clients, input.now, {
-      mint: exitMint,
-      purpose: "exit",
-      side: "sell",
-      runId: `exit:${exitMint}`,
-      reservationUsd: 0,
-    });
+    if (exitLease.ok) {
+      await pool.query(
+        `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
+         values ($1,'reserved',$2,'none',$3)
+         on conflict (intent_id, stage) do nothing`,
+        [exitRun, workerId, input.now],
+      );
+      return signSwap(pool, input.clients, input.now, {
+        mint: exitMint,
+        purpose: "exit",
+        side: "sell",
+        runId: exitRun,
+        reservationUsd: 0,
+        generation: exitLease.generation,
+      });
+    }
   }
   if (exitMint && mode === "signing_halt") {
     await parkBlocked(pool, exitMint, "signing_halt", "control_leaves_signing_halt", input.now);
@@ -223,6 +220,27 @@ export async function runExecutorOnce(
     };
   }
   if (mode === "signing_halt") {
+    if (row.received_at) {
+      const haltStage = row.stage === "second_wave" ? "second_wave" : "post_graduation";
+      const clock = entryClock(new Date(row.received_at));
+      await pool.query(
+        `insert into frozen_enrollment
+           (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
+         values ($1,$2,'wallet',$3,$4,$5,$6,$7,$8,$9)
+         on conflict (id) do nothing`,
+        [
+          `exec:candidate:${row.signature}`,
+          row.mint,
+          haltStage,
+          clock.t0,
+          clock.due,
+          clock.deadline,
+          FROZEN_LIST_VERSION,
+          POLICY_VERSION,
+          haltStage === "post_graduation",
+        ],
+      );
+    }
     await pool.query(
       `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
        values ($1,'opportunity',$2,'recorded','signing_halt',$3)
@@ -354,6 +372,101 @@ export async function runExecutorOnce(
     side: "buy",
   });
   const txMessageBase64 = Buffer.from(txMessage).toString("base64");
+  if (!row.received_at) return markRefused("window_missing");
+  const proposed = entryClock(new Date(row.received_at));
+  await pool.query(
+    `insert into frozen_enrollment
+       (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
+     values ($1,$2,'wallet',$3,$4,$5,$6,$7,$8,$9)
+     on conflict (id) do nothing`,
+    [
+      runId,
+      row.mint,
+      candidateStage,
+      proposed.t0,
+      proposed.due,
+      proposed.deadline,
+      FROZEN_LIST_VERSION,
+      POLICY_VERSION,
+      candidateStage === "post_graduation",
+    ],
+  );
+  const frozen = await pool.query<{ t0: Date }>("select t0 from frozen_enrollment where id = $1", [
+    runId,
+  ]);
+  const timing = entryTiming({
+    purpose: "entry",
+    t0: frozen.rows[0]?.t0 ?? null,
+    now: input.now,
+    configured: (frozen.rowCount ?? 0) > 0,
+  });
+  if (timing === "window_missing") return markRefused("window_missing");
+  if (timing === "expired_unfilled") {
+    const executable = await pool.query(
+      `select 1 from execution_checkpoint
+       where intent_id = $1 and stage in ('signed', 'submitted', 'ambiguous')`,
+      [runId],
+    );
+    if ((executable.rowCount ?? 0) > 0) {
+      await pool.query(
+        `update completion_decision set execution_state = 'unresolved' where id = $1`,
+        [runId],
+      );
+      return {
+        service: "executor",
+        state: "reconcile",
+        mint: row.mint,
+        policyVersion: POLICY_VERSION,
+        submit: false,
+        latencyMs: null,
+      };
+    }
+    await pool.query(
+      `insert into completion_decision
+         (id, mint, event_ids, list_version, readiness, recorded_at, stage, enrollment_id, arm, execution_state, policy_version)
+       values ($1,$2,$3,$4,'ready',$5,$6,$1,'wallet','expired_unfilled',$7)
+       on conflict (id) do update set execution_state = 'expired_unfilled', enrollment_id = excluded.enrollment_id`,
+      [
+        runId,
+        row.mint,
+        `${row.signature}:0`,
+        FROZEN_LIST_VERSION,
+        input.now,
+        candidateStage,
+        POLICY_VERSION,
+      ],
+    );
+    return markRefused("expired_unfilled");
+  }
+  if (mode === "entries_paused" || mode === "exits_only") {
+    await pool.query(
+      `insert into completion_decision
+         (id, mint, event_ids, list_version, readiness, recorded_at, stage, enrollment_id, arm, execution_state, policy_version)
+       values ($1,$2,$3,$4,'enrolled_unfilled',$5,$6,$1,'wallet','unfilled_paused',$7)
+       on conflict (id) do update set
+         execution_state = case
+           when completion_decision.execution_state = 'expired_unfilled' then completion_decision.execution_state
+           else 'unfilled_paused'
+         end`,
+      [
+        runId,
+        row.mint,
+        `${row.signature}:0`,
+        FROZEN_LIST_VERSION,
+        input.now,
+        candidateStage,
+        POLICY_VERSION,
+      ],
+    );
+    return {
+      service: "executor",
+      state: "unfilled_paused",
+      mint: row.mint,
+      policyVersion: POLICY_VERSION,
+      submit: false,
+      latencyMs: null,
+    };
+  }
   const decisionAt = Date.now();
   const authorized =
     admission?.admitted && stage.open
@@ -420,10 +533,36 @@ export async function runExecutorOnce(
         [runId, step, row.mint, state, detail, input.now],
       );
     }
+    const clock = entryClock(new Date(row.received_at));
+    const arm = "wallet";
+    const enrolled = candidateStage === "post_graduation";
     await client.query(
-      `insert into completion_decision (id, mint, event_ids, list_version, execution_id, readiness, recorded_at, stage)
-       values ($1,$2,$3,$4,$5,$6,$7,$8)
-       on conflict (id) do update set readiness = excluded.readiness, list_version = excluded.list_version, recorded_at = excluded.recorded_at, stage = excluded.stage`,
+      `insert into frozen_enrollment
+         (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+       on conflict (id) do nothing`,
+      [
+        runId,
+        row.mint,
+        arm,
+        candidateStage,
+        clock.t0,
+        clock.due,
+        clock.deadline,
+        FROZEN_LIST_VERSION,
+        POLICY_VERSION,
+        enrolled,
+      ],
+    );
+    await client.query(
+      `insert into completion_decision
+         (id, mint, event_ids, list_version, execution_id, readiness, recorded_at, stage,
+          enrollment_id, arm, execution_state)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+       on conflict (id) do update set readiness = excluded.readiness, list_version = excluded.list_version,
+         recorded_at = excluded.recorded_at, stage = excluded.stage,
+         enrollment_id = excluded.enrollment_id, arm = excluded.arm,
+         execution_state = excluded.execution_state`,
       [
         runId,
         row.mint,
@@ -433,6 +572,9 @@ export async function runExecutorOnce(
         allowed.written ? "ready" : "unavailable",
         input.now,
         candidateStage,
+        runId,
+        arm,
+        signed.ok ? "unresolved" : "enrolled_unfilled",
       ],
     );
     await client.query(`update completion_decision set policy_version = $2 where id = $1`, [
@@ -1084,14 +1226,19 @@ export async function runEvaluationOnce(pool: pg.Pool): Promise<{
     policy_version: string | null;
     readiness: string | null;
     candidate_stage: string | null;
+    enrollment_id: string | null;
+    arm: string | null;
+    enrolled: boolean | null;
+    execution_state: string | null;
   }>(
-    `select d.id, d.stage, d.list_version, d.policy_version, d.readiness, c.stage as candidate_stage
+    `select d.id, e.stage, e.list_version, e.policy_version, d.readiness,
+            c.stage as candidate_stage, e.id as enrollment_id, e.arm, e.enrolled,
+            d.execution_state
      from completion_decision d
+     join frozen_enrollment e on e.id = d.enrollment_id
      left join phasec_candidate c
        on d.id = 'exec:candidate:' || c.id::text
-      and d.mint = c.mint
-      and c.verdict = 'pass'
-      and c.recorded_only = false`,
+      and d.mint = c.mint`,
   );
   const decisions = {
     rows: all.rows.filter((row) =>
@@ -1101,11 +1248,16 @@ export async function runEvaluationOnce(pool: pg.Pool): Promise<{
         policyVersion: row.policy_version,
         readiness: row.readiness,
         candidateStage: row.candidate_stage,
+        enrollmentId: row.enrollment_id,
+        arm: row.arm,
+        enrolled: row.enrolled === true,
       }),
     ),
   };
   const report = primaryReport(
-    decisions.rows.map(() => ({ enrolled: true, filled: false, outcome: null })),
+    decisions.rows.map((row) =>
+      comparisonOutcome({ executionState: row.execution_state, fee: null }),
+    ),
   );
   const scored = evaluationRunner({
     assumptionsVersion: EXECUTION_ASSUMPTIONS.version,
@@ -1121,6 +1273,47 @@ export async function runEvaluationOnce(pool: pg.Pool): Promise<{
   };
 }
 
+async function claimExitLease(
+  pool: pg.Pool,
+  intentId: string,
+  workerId: string,
+): Promise<
+  { ok: true; generation: number } | { ok: false; reason: "other_worker" | "reconcile_first" }
+> {
+  const existing = await pool.query<{
+    signature: string | null;
+    held: boolean | null;
+    worker_id: string | null;
+  }>(
+    `select signature, leased_until > now() as held, worker_id
+     from execution_claim where intent_id = $1`,
+    [intentId],
+  );
+  const prior = existing.rows[0];
+  if (prior?.held && prior.worker_id !== null && prior.worker_id !== workerId) {
+    return { ok: false, reason: "other_worker" };
+  }
+  if (prior?.signature && prior.worker_id !== workerId) {
+    return { ok: false, reason: "reconcile_first" };
+  }
+  const claimed = await pool.query<{ generation: string }>(
+    `insert into execution_claim (intent_id, worker_id, generation, leased_until)
+     values ($1, $2, 1, now() + interval '120 seconds')
+     on conflict (intent_id) do update
+       set worker_id = excluded.worker_id,
+           generation = execution_claim.generation + 1,
+           leased_until = now() + interval '120 seconds'
+       where execution_claim.worker_id is null
+          or execution_claim.worker_id = excluded.worker_id
+          or execution_claim.leased_until <= now()
+     returning generation::text`,
+    [intentId, workerId],
+  );
+  const generation = claimed.rows[0]?.generation;
+  if (!generation) return { ok: false, reason: "other_worker" };
+  return { ok: true, generation: Number(generation) };
+}
+
 async function signSwap(
   pool: pg.Pool,
   clients: ExecutorClients,
@@ -1131,6 +1324,7 @@ async function signSwap(
     side: "sell";
     runId: string;
     reservationUsd: number;
+    generation: number;
   },
 ): Promise<ServiceReport> {
   let wallet: Uint8Array;
@@ -1166,6 +1360,43 @@ async function signSwap(
     side: "sell",
   });
   const txMessageBase64 = Buffer.from(txMessage).toString("base64");
+  const gate = await pool.query<{
+    generation: string;
+    worker_id: string | null;
+    held: boolean | null;
+    signature: string | null;
+  }>(
+    `select generation::text, worker_id, leased_until > now() as held, signature
+     from execution_claim where intent_id = $1`,
+    [input.runId],
+  );
+  const claim = gate.rows[0];
+  const workerId = process.env["WORKER_ID"] ?? "executor";
+  if (claim?.signature) {
+    return {
+      service: "executor",
+      state: "reconcile",
+      mint: input.mint,
+      policyVersion: POLICY_VERSION,
+      submit: false,
+      latencyMs: null,
+    };
+  }
+  if (
+    !claim ||
+    claim.worker_id !== workerId ||
+    claim.held !== true ||
+    Number(claim.generation) !== input.generation
+  ) {
+    return {
+      service: "executor",
+      state: "lost_fence",
+      mint: input.mint,
+      policyVersion: POLICY_VERSION,
+      submit: false,
+      latencyMs: null,
+    };
+  }
   const decisionAt = Date.now();
   const authorized = await clients.authorize({
     intentId: input.runId,
@@ -1197,6 +1428,11 @@ async function signSwap(
     await parkBlocked(pool, input.mint, signed.reason, "block_cleared", now);
     await pool.query("delete from risk_reservation where id = $1", [input.runId]);
   } else {
+    await pool.query(
+      `update execution_claim set signature = $2
+       where intent_id = $1 and signature is null`,
+      [input.runId, signed.signature],
+    );
     await pool.query(
       `insert into execution_checkpoint
          (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)

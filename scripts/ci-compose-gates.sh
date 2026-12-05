@@ -1098,6 +1098,7 @@ test "$unbound_code" -ne 0
 echo "$unbound" | grep -q "not bound"
 echo "deploy helper env harness"
 bash scripts/test-deploy-helper-env.sh
+bash scripts/test-deploy-prerequisites.sh
 rm -f "$tampered"
 docker pull "127.0.0.1:5000/fomo-ingestor@${recorded_digest}"
 echo "digest-pinned pull matches ${recorded_digest}"

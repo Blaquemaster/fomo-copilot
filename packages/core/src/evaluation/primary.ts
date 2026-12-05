@@ -60,11 +60,8 @@ export function evaluationRunner(input: {
 }
 
 /**
- * Frozen-comparison membership. A post_graduation label is not enough: the row also has to
- * be the frozen list, the frozen policy, a ready decision, and the executor's decision for a
- * candidate whose own recorded stage is post_graduation (candidateStage comes from that
- * candidate row, not from the decision). Second wave, unknown stages, legacy stages, and
- * unrelated runs stay out.
+ * Frozen-comparison membership is the frozen enrollment and its arm. A candidate-stage
+ * mismatch is only a consistency failure. Labels, readiness, and a simulated run are not enrollment.
  */
 export function inFrozenComparison(row: {
   stage: string | null;
@@ -72,14 +69,36 @@ export function inFrozenComparison(row: {
   policyVersion: string | null;
   readiness: string | null;
   candidateStage: string | null;
+  enrollmentId: string | null;
+  arm: string | null;
+  enrolled: boolean;
 }): boolean {
-  return (
+  const member =
+    row.enrolled &&
+    row.enrollmentId !== null &&
+    (row.arm === "wallet" || row.arm === "control") &&
     row.stage === "post_graduation" &&
-    row.candidateStage === "post_graduation" &&
     row.listVersion === "v3" &&
-    row.policyVersion === "2026-11-28.3" &&
-    row.readiness === "ready"
-  );
+    row.policyVersion === "2026-11-28.3";
+  if (!member) return false;
+  if (row.candidateStage !== null && row.candidateStage !== "post_graduation") return false;
+  return row.readiness === "ready" || row.readiness === "enrolled_unfilled";
+}
+
+/** An unexecuted entry with no fee is zero. A fee is a loss. Uncertain execution stays unresolved. */
+export function comparisonOutcome(input: { executionState: string | null; fee: number | null }): {
+  enrolled: true;
+  filled: false;
+  outcome: number | null;
+} {
+  if (input.executionState === "unresolved")
+    return { enrolled: true, filled: false, outcome: null };
+  if (input.fee !== null && input.fee > 0)
+    return { enrolled: true, filled: false, outcome: -input.fee };
+  if (input.executionState === "expired_unfilled" || input.executionState === "unfilled_paused") {
+    return { enrolled: true, filled: false, outcome: 0 };
+  }
+  return { enrolled: true, filled: false, outcome: null };
 }
 
 export function primaryReport(rows: readonly PrimaryRow[]): {
@@ -93,10 +112,10 @@ export function primaryReport(rows: readonly PrimaryRow[]): {
   if (missing > 0) {
     return { comparison: PRIMARY_COMPARISON, enrolled: enrolled.length, missing, mean: null };
   }
-  const filled = enrolled.filter((row) => row.filled && row.outcome !== null);
+  const scored = enrolled.filter((row) => row.outcome !== null);
   const mean =
-    filled.length === 0
+    scored.length === 0
       ? null
-      : filled.reduce((sum, row) => sum + (row.outcome ?? 0), 0) / filled.length;
+      : scored.reduce((sum, row) => sum + (row.outcome ?? 0), 0) / scored.length;
   return { comparison: PRIMARY_COMPARISON, enrolled: enrolled.length, missing, mean };
 }

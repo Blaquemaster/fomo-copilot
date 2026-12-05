@@ -20,6 +20,66 @@ reject() {
   exit 1
 }
 
+# Age, the public recipient, and the root-only backup directory are required before a running
+# service is replaced. The private decryption key is never accepted on this machine.
+backup_identity_ok() {
+  local etc="${FOMO_ETC:-/etc/fomo}"
+  local recipient_file="$etc/backup-recipient"
+  if ! command -v age >/dev/null 2>&1; then
+    echo "age is not installed" >&2
+    return 1
+  fi
+  if ! age --version >/dev/null 2>&1; then
+    echo "age does not run" >&2
+    return 1
+  fi
+  if [[ ! -f "$recipient_file" ]]; then
+    echo "backup recipient is missing" >&2
+    return 1
+  fi
+  if grep -q 'AGE-SECRET-KEY' "$recipient_file"; then
+    echo "backup recipient must be a public key" >&2
+    return 1
+  fi
+  local recipient
+  recipient=$(tr -d '[:space:]' <"$recipient_file")
+  if [[ "$recipient" != age1* ]]; then
+    echo "backup recipient is not an age public key" >&2
+    return 1
+  fi
+  if [[ -e "$etc/backup-identity" ]]; then
+    echo "private decryption key must stay off the droplet" >&2
+    return 1
+  fi
+  return 0
+}
+
+backup_dir_ok() {
+  local dir="${FOMO_BACKUP_DIR:-/var/lib/fomo/backups}"
+  local owner_expected="${FOMO_BACKUP_OWNER:-root}"
+  if [[ ! -d "$dir" ]]; then
+    echo "backup directory is missing" >&2
+    return 1
+  fi
+  local owner mode
+  owner=$(stat -c '%U' "$dir")
+  mode=$(stat -c '%a' "$dir")
+  if [[ "$owner" != "$owner_expected" ]]; then
+    echo "backup directory is not ${owner_expected}-owned" >&2
+    return 1
+  fi
+  if [[ "$mode" != "700" ]]; then
+    echo "backup directory is not mode 700" >&2
+    return 1
+  fi
+  return 0
+}
+
+require_replacement_prerequisites() {
+  backup_identity_ok || reject "backup prerequisites failed"
+  backup_dir_ok || reject "backup prerequisites failed"
+}
+
 root_owned() {
   local file=$1
   [[ -f "$file" ]] || reject "missing $file"
@@ -94,6 +154,7 @@ write_allowlist_env() {
   done <"$env_file"
 }
 
+if [[ "${FOMO_DEPLOY_HELPER_SOURCE_ONLY:-}" != "1" && "${BASH_SOURCE[0]}" == "$0" ]]; then
 if [[ "$(id -u)" -ne 0 ]]; then
   reject "the helper runs as root through sudo"
 fi
@@ -153,9 +214,8 @@ case "$command" in
   backup)
     write_allowlist_env backup
     root_owned /etc/fomo/backup-recipient
-    command -v age >/dev/null 2>&1 || reject "age is not installed"
+    backup_identity_ok || reject "backup prerequisites failed"
     recipient=$(tr -d '[:space:]' </etc/fomo/backup-recipient)
-    [[ "$recipient" == age1* ]] || reject "backup recipient is not an age public key"
     stamp=$(date -u +%Y%m%dT%H%M%SZ)
     install -d -m 700 -o root -g root /var/lib/fomo/backups
     # Ciphertext is written under a partial name with mode 0600 and only renamed into place after
@@ -186,6 +246,7 @@ case "$command" in
   promote)
     write_allowlist_env "$command"
     ref="ghcr.io/blaquemaster/fomo-copilot/ingestor@${manifest_digest}"
+    require_replacement_prerequisites
     docker pull "$ref"
     cat >/etc/fomo/ingestor-image.yml <<EOF
 services:
@@ -244,6 +305,7 @@ EOF
     fi
     write_allowlist_env "$command"
     ref="ghcr.io/blaquemaster/fomo-copilot/ingestor@${manifest_digest}"
+    require_replacement_prerequisites
     docker pull "$ref"
     docker rm -f "$diagnostic_name" >/dev/null 2>&1 || true
     docker run -d --name "$diagnostic_name" \
@@ -272,6 +334,7 @@ EOF
     [[ "$postgres_present" == "present" && "$volume_present" == "yes" ]] || reject "the fixed postgres container or volume is not the existing one"
     write_allowlist_env "$command"
     ref="ghcr.io/blaquemaster/fomo-copilot/ingestor@${manifest_digest}"
+    require_replacement_prerequisites
     docker pull "$ref"
     docker rm -f fomo-copilot-migrate >/dev/null 2>&1 || true
     docker run --rm --name fomo-copilot-migrate \
@@ -288,3 +351,4 @@ EOF
     echo "migrate finished ${ref}"
     ;;
 esac
+fi

@@ -1266,6 +1266,46 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       "create index if not exists execution_park_open_idx on execution_park (mint) where resolved_at is null",
     );
     await client.query("alter table completion_decision add column if not exists stage text");
+    await client.query(
+      "alter table completion_decision add column if not exists enrollment_id text",
+    );
+    await client.query("alter table completion_decision add column if not exists arm text");
+    await client.query(
+      "alter table completion_decision add column if not exists execution_state text",
+    );
+    await client.query(`
+      create table if not exists frozen_enrollment (
+        id text primary key,
+        mint text not null,
+        arm text not null,
+        stage text not null,
+        t0 timestamptz not null,
+        entry_due timestamptz not null,
+        entry_deadline timestamptz not null,
+        list_version text not null,
+        policy_version text not null,
+        enrolled boolean not null
+      )
+    `);
+    await client.query(`
+      create table if not exists execution_claim (
+        intent_id text primary key,
+        worker_id text,
+        generation bigint not null default 0,
+        leased_until timestamptz,
+        signature text
+      )
+    `);
+    await client.query(
+      "alter table risk_authorization add column if not exists invalidated_at timestamptz",
+    );
+    await client.query(
+      "alter table risk_authorization add column if not exists last_valid_block_height bigint",
+    );
+    await client.query(
+      "alter table risk_authorization add column if not exists signer_status text not null default 'none'",
+    );
+    await client.query("alter table risk_authorization add column if not exists signature text");
     // Each raw trade event is evidence once, however often the minute sync runs.
     await client.query(
       "alter table raw_market_evidence add column if not exists event_signature text",
@@ -1295,6 +1335,8 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       begin
         if exists (select 1 from pg_roles where rolname = 'fomo_exec') then
           execute 'grant select, insert, update on table execution_park to fomo_exec';
+          execute 'grant select, insert, update on table frozen_enrollment to fomo_exec';
+          execute 'grant select, insert, update on table execution_claim to fomo_exec';
           execute 'grant delete on table risk_reservation to fomo_exec';
         end if;
         if exists (select 1 from pg_roles where rolname = 'fomo_export') then

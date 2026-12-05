@@ -113,6 +113,10 @@ exit 0
 EOF
 cat >/usr/local/bin/age <<'EOF'
 #!/bin/bash
+if [[ "${1:-}" == "--version" ]]; then
+  echo "age (rehearsal)"
+  exit 0
+fi
 out=""
 args=("$@")
 i=0
@@ -204,6 +208,17 @@ NODE_ENV=test
 UNRELATED_SECRET=SIGNER_SECRET_MARKER
 EOF
 rm -f /tmp/fomo-helper-capture/all.env /tmp/fomo-helper-capture/last.env /tmp/fomo-helper-capture/docker-args
+set +e
+/usr/local/lib/fomo/fomo-deploy-helper promote >/tmp/fomo-helper-capture/promote-missing.txt 2>&1
+promote_missing=$?
+set -e
+[[ "$promote_missing" -ne 0 ]] || fail "promote ran without a backup directory"
+grep -q 'backup directory is missing' /tmp/fomo-helper-capture/promote-missing.txt
+if [[ -f /tmp/fomo-helper-capture/docker-args ]] && grep -q '^pull ' /tmp/fomo-helper-capture/docker-args; then
+  fail "promote pulled an image before backup prerequisites"
+fi
+install -d -m 700 -o root -g root /var/lib/fomo/backups
+rm -f /tmp/fomo-helper-capture/docker-args
 /usr/local/lib/fomo/fomo-deploy-helper migrate
 grep -q SIGNER_SECRET_MARKER /tmp/fomo-helper-capture/last.env && fail "unlisted marker was copied"
 grep -q '^POSTGRES_USER=fomo$' /tmp/fomo-helper-capture/last.env

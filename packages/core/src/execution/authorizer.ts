@@ -45,7 +45,19 @@ export interface AuthorizationStore {
     };
     authorization: DurableAuthorization;
   }): Promise<"created" | "exists">;
-  consume(intentId: string, txHash: string, at: number): Promise<DurableAuthorization | null>;
+  consume(
+    intentId: string,
+    txHash: string,
+    at: number,
+    currentBlockHeight?: number | null,
+  ): Promise<DurableAuthorization | null>;
+  refuse(intentId: string): Promise<boolean>;
+  noteSigner(input: {
+    intentId: string;
+    signer: "refused" | "unknown" | "signed";
+    signature: string | null;
+    lastValidBlockHeight: number | null;
+  }): Promise<boolean>;
 }
 
 export function issueAuthorization(
@@ -85,9 +97,16 @@ export function issueAuthorization(
   if (input.terms.wallet !== input.wallet) return { ok: false, reason: "wallet_mismatch" };
   if (input.terms.txHash !== hashMessage(input.txMessage))
     return { ok: false, reason: "hash_mismatch" };
-  if (input.terms.feeLamports > control.maxFee) return { ok: false, reason: "above_max_fees" };
+  if (input.purpose === "exit") {
+    if (input.terms.feeLamports > control.maxFee) return { ok: false, reason: "fee_shortfall" };
+  } else if (input.terms.feeLamports > control.maxFee) {
+    return { ok: false, reason: "above_max_fees" };
+  }
   const protectedCash = input.purpose === "entry" ? control.exitReserve : 0;
-  if (reserved + input.reservationUsd + protectedCash > control.bankroll) {
+  if (
+    input.purpose !== "exit" &&
+    reserved + input.reservationUsd + protectedCash > control.bankroll
+  ) {
     return { ok: false, reason: "reserved_for_exit" };
   }
   const authorization: DurableAuthorization = {
@@ -174,10 +193,19 @@ export async function consumeAuthorization(
   return { ok: true, authorization: row };
 }
 
+type MemoryGrant = DurableAuthorization & {
+  consumed: boolean;
+  invalidated: boolean;
+  signer: "none" | "refused" | "unknown" | "signed";
+  signature: string | null;
+  lastValidBlockHeight: number | null;
+  reservationAmount: number;
+};
+
 export class MemoryAuthorizationStore implements AuthorizationStore {
   private controlRow: RiskControl | null;
   private reserved = 0;
-  private rows = new Map<string, DurableAuthorization & { consumed: boolean }>();
+  private rows = new Map<string, MemoryGrant>();
 
   constructor(control: RiskControl | null) {
     this.controlRow = control;
@@ -199,18 +227,81 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
     reservation: { amount: number };
     authorization: DurableAuthorization;
   }): Promise<"created" | "exists"> {
-    if (this.rows.has(input.authorization.intentId)) return Promise.resolve("exists");
-    this.rows.set(input.authorization.intentId, { ...input.authorization, consumed: false });
+    const existing = this.rows.get(input.authorization.intentId);
+    if (existing) {
+      const recoverable =
+        existing.invalidated &&
+        existing.signer === "refused" &&
+        existing.signature === null &&
+        !existing.consumed;
+      if (!recoverable) return Promise.resolve("exists");
+      this.reserved += input.reservation.amount - existing.reservationAmount;
+      this.rows.set(input.authorization.intentId, {
+        ...input.authorization,
+        consumed: false,
+        invalidated: false,
+        signer: "none",
+        signature: null,
+        lastValidBlockHeight: null,
+        reservationAmount: input.reservation.amount,
+      });
+      return Promise.resolve("created");
+    }
+    this.rows.set(input.authorization.intentId, {
+      ...input.authorization,
+      consumed: false,
+      invalidated: false,
+      signer: "none",
+      signature: null,
+      lastValidBlockHeight: null,
+      reservationAmount: input.reservation.amount,
+    });
     this.reserved += input.reservation.amount;
     return Promise.resolve("created");
   }
 
-  consume(intentId: string, txHash: string, at: number): Promise<DurableAuthorization | null> {
+  consume(
+    intentId: string,
+    txHash: string,
+    at: number,
+    currentBlockHeight?: number | null,
+  ): Promise<DurableAuthorization | null> {
     const row = this.rows.get(intentId);
-    if (!row || row.consumed || row.txHash !== txHash || at > row.expiresAt)
+    if (!row || row.consumed || row.invalidated || row.txHash !== txHash)
       return Promise.resolve(null);
+    if (row.lastValidBlockHeight !== null) {
+      if (currentBlockHeight !== null && currentBlockHeight !== undefined) {
+        if (currentBlockHeight > row.lastValidBlockHeight) return Promise.resolve(null);
+      }
+    } else if (at > row.expiresAt) {
+      return Promise.resolve(null);
+    }
     row.consumed = true;
     return Promise.resolve({ ...row });
+  }
+
+  refuse(intentId: string): Promise<boolean> {
+    const row = this.rows.get(intentId);
+    if (!row || row.consumed || row.invalidated || row.signature !== null)
+      return Promise.resolve(false);
+    row.invalidated = true;
+    row.signer = "refused";
+    return Promise.resolve(true);
+  }
+
+  noteSigner(input: {
+    intentId: string;
+    signer: "refused" | "unknown" | "signed";
+    signature: string | null;
+    lastValidBlockHeight: number | null;
+  }): Promise<boolean> {
+    const row = this.rows.get(input.intentId);
+    if (!row || row.consumed || row.invalidated) return Promise.resolve(false);
+    row.signer = input.signer;
+    row.signature = input.signature;
+    row.lastValidBlockHeight = input.lastValidBlockHeight;
+    if (input.signer === "refused" && input.signature === null) row.invalidated = true;
+    return Promise.resolve(true);
   }
 }
 
@@ -245,8 +336,61 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
     },
     async save(input) {
       const client = await pool.connect();
+      const values = [
+        input.authorization.intentId,
+        input.authorization.reservationId,
+        input.authorization.txHash,
+        input.authorization.wallet,
+        input.authorization.assets.join(","),
+        input.authorization.maxSpend,
+        input.authorization.maxFees,
+        input.authorization.minOut,
+        input.authorization.outputMint,
+        input.authorization.destination,
+        input.authorization.altPins.join(","),
+        input.authorization.programs.join(","),
+        input.authorization.expiresAt,
+      ];
       try {
         await client.query("begin");
+        const existing = await client.query<{
+          invalidated_at: Date | null;
+          signature: string | null;
+          signer_status: string | null;
+          consumed_at: Date | null;
+        }>(
+          `select invalidated_at, signature, signer_status, consumed_at
+           from risk_authorization where intent_id = $1 for update`,
+          [input.authorization.intentId],
+        );
+        const prior = existing.rows[0];
+        if (prior) {
+          const recoverable =
+            prior.invalidated_at !== null &&
+            prior.signature === null &&
+            prior.signer_status === "refused" &&
+            prior.consumed_at === null;
+          if (!recoverable) {
+            await client.query("rollback");
+            return "exists";
+          }
+          await client.query(
+            `update risk_reservation set amount = $2, purpose = $3 where id = $1`,
+            [input.reservation.id, input.reservation.amount, input.reservation.purpose],
+          );
+          await client.query(
+            `update risk_authorization set
+               tx_hash = $3, wallet = $4, assets = $5, max_spend = $6, max_fees = $7,
+               min_out = $8, output_mint = $9, destination = $10, alt_pins = $11, programs = $12,
+               expires_at = to_timestamp($13 / 1000.0),
+               invalidated_at = null, consumed_at = null, signature = null,
+               signer_status = 'none', last_valid_block_height = null
+             where intent_id = $1 and reservation_id = $2`,
+            values,
+          );
+          await client.query("commit");
+          return "created";
+        }
         await client.query(
           `insert into risk_reservation (id, mint, purpose, amount, created_at)
            values ($1,$2,$3,$4,now())`,
@@ -262,21 +406,7 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
             (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees,
              min_out, output_mint, destination, alt_pins, programs, expires_at, created_at)
            values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,to_timestamp($13 / 1000.0),now())`,
-          [
-            input.authorization.intentId,
-            input.authorization.reservationId,
-            input.authorization.txHash,
-            input.authorization.wallet,
-            input.authorization.assets.join(","),
-            input.authorization.maxSpend,
-            input.authorization.maxFees,
-            input.authorization.minOut,
-            input.authorization.outputMint,
-            input.authorization.destination,
-            input.authorization.altPins.join(","),
-            input.authorization.programs.join(","),
-            input.authorization.expiresAt,
-          ],
+          values,
         );
         await client.query("commit");
         return "created";
@@ -295,7 +425,7 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
         client.release();
       }
     },
-    async consume(intentId, txHash, at) {
+    async consume(intentId, txHash, at, currentBlockHeight = null) {
       const result = await pool.query<{
         intent_id: string;
         reservation_id: string;
@@ -313,10 +443,17 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
       }>(
         `update risk_authorization
          set consumed_at = now()
-         where intent_id = $1 and tx_hash = $2 and consumed_at is null and expires_at > to_timestamp($3 / 1000.0)
+         where intent_id = $1 and tx_hash = $2 and consumed_at is null and invalidated_at is null
+           and (
+             (last_valid_block_height is null and expires_at > to_timestamp($3 / 1000.0))
+             or (
+               last_valid_block_height is not null
+               and ($4::bigint is null or last_valid_block_height >= $4::bigint)
+             )
+           )
          returning intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees,
            min_out, output_mint, destination, alt_pins, programs, expires_at`,
-        [intentId, txHash, at],
+        [intentId, txHash, at, currentBlockHeight],
       );
       const row = result.rows[0];
       if (!row) return null;
@@ -335,6 +472,32 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
         programs: row.programs.length === 0 ? [] : row.programs.split(","),
         expiresAt: row.expires_at.getTime(),
       };
+    },
+    async refuse(intentId) {
+      const result = await pool.query(
+        `update risk_authorization
+         set invalidated_at = now(), signer_status = 'refused', signature = null
+         where intent_id = $1 and consumed_at is null and invalidated_at is null and signature is null
+         returning intent_id`,
+        [intentId],
+      );
+      return (result.rowCount ?? 0) > 0;
+    },
+    async noteSigner(input) {
+      const result = await pool.query(
+        `update risk_authorization
+         set signer_status = $2,
+             signature = $3,
+             last_valid_block_height = $4,
+             invalidated_at = case
+               when $2 = 'refused' and $3::text is null then now()
+               else invalidated_at
+             end
+         where intent_id = $1 and consumed_at is null and invalidated_at is null
+         returning intent_id`,
+        [input.intentId, input.signer, input.signature, input.lastValidBlockHeight],
+      );
+      return (result.rowCount ?? 0) > 0;
     },
   };
 }

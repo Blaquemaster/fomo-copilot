@@ -203,10 +203,12 @@ describe.skipIf(!databaseUrl)("REL-011 corrections", () => {
     const syncAt = new Date("2026-12-05T12:11:30.000Z");
     await syncMarketMinutes(db, syncAt, { tradesSubscribed: true });
     await syncMarketMinutes(db, syncAt, { tradesSubscribed: true });
-    const evidence = await db.query<{ n: number }>(
-      "select count(*)::int as n from raw_market_evidence where mint = $1",
+    const evidence = await db.query<{ n: number; indexes: number[] }>(
+      `select count(*)::int as n, array_agg(event_index order by event_index) as indexes
+       from raw_market_evidence where mint = $1`,
       [evidenceMint],
     );
     expect(evidence.rows[0]?.n).toBe(3);
+    expect(evidence.rows[0]?.indexes).toEqual([0, 1, 2]);
   });
 });

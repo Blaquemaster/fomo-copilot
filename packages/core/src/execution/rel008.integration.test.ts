@@ -493,6 +493,9 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
         policyVersion: "2026-11-28.3",
         readiness: "ready",
         candidateStage: "post_graduation",
+        enrollmentId: "wave",
+        arm: "wallet",
+        enrolled: true,
       }),
     ).toBe(false);
     expect(
@@ -502,6 +505,9 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
         policyVersion: null,
         readiness: null,
         candidateStage: "post_graduation",
+        enrollmentId: null,
+        arm: null,
+        enrolled: false,
       }),
     ).toBe(false);
     expect(

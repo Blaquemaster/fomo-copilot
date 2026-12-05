@@ -30,8 +30,10 @@ The role dump keeps passwords inside that ciphertext and is not written with --n
 Nothing from the backup is placed in the deploy home.
 
 promote, diagnostic-start and migrate pull ghcr.io/blaquemaster/fomo-copilot/ingestor@<digest>
-from the root-owned authorization manifest. A release with pushed:false needs the separately
-approved publish step first.
+from the root-owned authorization manifest. Before that pull they require a working age, an
+age1 public recipient, and /var/lib/fomo/backups owned by root mode 0700. A secret key or a
+missing prerequisite stops the command before the image is pulled. A release with pushed:false
+needs the separately approved publish step first.
 
 Export sudoers stay separate:
 fomo-deploy ALL=(root) NOPASSWD: /usr/local/sbin/fomo-export-helper health, /usr/local/sbin/fomo-export-helper create-role, /usr/local/sbin/fomo-export-helper export-bundle, /usr/local/sbin/fomo-export-helper remove-role

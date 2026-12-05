@@ -10,6 +10,7 @@
 #   /etc/fomo/docker-compose.yml and deploy-authorization.json installed root:root mode 644
 #   sudoers allows only that helper
 #   /home/fomo-deploy/backups created
+#   /var/lib/fomo/backups created root:root mode 0700
 # Unchanged: root's account, root's authorized_keys, other users, the docker socket mode.
 # The export helper is installed by scripts/setup-export-user.sh, not by this script.
 set -euo pipefail
@@ -50,6 +51,7 @@ passwd -l fomo-deploy >/dev/null
 install -d -m 700 -o fomo-deploy -g fomo-deploy /home/fomo-deploy/.ssh
 install -m 600 -o fomo-deploy -g fomo-deploy "$key_src" /home/fomo-deploy/.ssh/authorized_keys
 install -d -m 750 -o fomo-deploy -g fomo-deploy /home/fomo-deploy/backups
+install -d -m 700 -o root -g root /var/lib/fomo/backups
 
 install -d -m 755 /etc/ssh/sshd_config.d
 cat >/etc/ssh/sshd_config.d/fomo-deploy.conf <<'EOF'
@@ -131,6 +133,7 @@ else
 fi
 echo "change helper /usr/local/lib/fomo/fomo-deploy-helper root:root mode 755"
 echo "change sudoers only /usr/local/lib/fomo/fomo-deploy-helper"
+echo "change backup dir /var/lib/fomo/backups root:root mode 700"
 echo "change protected config /etc/fomo/docker-compose.yml"
 echo "change authorization manifest /etc/fomo/deploy-authorization.json"
 echo "unchanged root account"

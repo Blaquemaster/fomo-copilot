@@ -195,9 +195,13 @@ describe.skipIf(!databaseUrl)("REL-010 corrections", () => {
         policyVersion: "2026-11-28.3",
         readiness: "ready",
         candidateStage: "post_graduation",
+        enrollmentId: "frozen-1",
+        arm: "wallet",
+        enrolled: true,
       }),
     ).toBe(true);
-    // The labels alone, without the executor's own post_graduation candidate row, are not membership.
+    // Labels without the frozen enrollment are not membership. A missing candidate stage is only
+    // a consistency check, so the enrollment and arm still count.
     expect(
       inFrozenComparison({
         stage: "post_graduation",
@@ -205,8 +209,23 @@ describe.skipIf(!databaseUrl)("REL-010 corrections", () => {
         policyVersion: "2026-11-28.3",
         readiness: "ready",
         candidateStage: null,
+        enrollmentId: null,
+        arm: "wallet",
+        enrolled: false,
       }),
     ).toBe(false);
+    expect(
+      inFrozenComparison({
+        stage: "post_graduation",
+        listVersion: "v3",
+        policyVersion: "2026-11-28.3",
+        readiness: "ready",
+        candidateStage: null,
+        enrollmentId: "frozen-1",
+        arm: "wallet",
+        enrolled: true,
+      }),
+    ).toBe(true);
     expect(
       inFrozenComparison({
         stage: "second_wave",
@@ -214,6 +233,9 @@ describe.skipIf(!databaseUrl)("REL-010 corrections", () => {
         policyVersion: "2026-11-28.3",
         readiness: "ready",
         candidateStage: "post_graduation",
+        enrollmentId: "wave",
+        arm: "wallet",
+        enrolled: true,
       }),
     ).toBe(false);
 
