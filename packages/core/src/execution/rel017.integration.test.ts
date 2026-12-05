@@ -308,6 +308,8 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
     expect(await fill("ent-a", 80, 50, "now()")).toBe("below_signed_minimum");
     expect(await fill("ent-a", 130, 120, "now() - interval '5 minutes'")).toBe("stale_quote");
     expect(await fill("ent-a", 130, 120, "now() + interval '5 minutes'")).toBe("stale_quote");
+    // A stalled worker cannot back-date a quote it fetched later by more than 15 seconds.
+    expect(await fill("ent-a", 130, 120, "now() - interval '30 seconds'")).toBe("stale_quote");
     expect(await fill("ent-b", 130, 120, "now()")).toBe("not_signed");
     expect(await fill("ent-c", 130, 120, "now()")).toBe("uncertain");
     expect(await fill("missing", 130, 120, "now()")).toBe("not_an_open_entry");
@@ -335,7 +337,8 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
        from cash_entry c join owner_position p on p.mint = 'MintA'
        where c.intent_id = 'ent-a' and c.kind = 'fill'`,
     );
-    expect(recorded.rows).toEqual([{ amount: 120, fresh: true, quantity: 120 }]);
+    // Declared primary fill: the quoted outAmount. The floor stays on the quote row.
+    expect(recorded.rows).toEqual([{ amount: 130, fresh: true, quantity: 130 }]);
     const quote = await box.db.query<{
       out_amount: number;
       floor: number;
@@ -369,6 +372,6 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
        where p.mint = 'MintD'`,
     );
     expect(quantity.rows[0]?.quantity).toBe(100);
-    expect(quantity.rows[0]?.out_amount).toBe(101);
+    expect(quantity.rows[0]?.out_amount).toBe(100);
   });
 });

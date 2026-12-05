@@ -2150,10 +2150,11 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       end
       $$
     `);
-    // The quoted output and the slippage floor are different numbers. Inventory is the floor
-    // (otherAmountThreshold), labeled as a sensitivity. outAmount is kept on the quote row and
-    // is not treated as tokens acquired. Three clocks stay separate: when the quote was
-    // observed, when the fill is modeled, and when this row is persisted.
+    // The quoted output and the slippage floor are different numbers. The declared primary fill
+    // is the quoted outAmount (the preregistered entry is the quote; outAmount already includes
+    // pool fees). otherAmountThreshold is the slippage floor: it must meet the signed minimum and
+    // is kept on the quote row as a labeled sensitivity, never as the inventory. Three clocks stay
+    // separate: when the quote was observed, when the fill is modeled, and when this row is persisted.
     await client.query(`
       create table if not exists simulated_quote (
         id text primary key,
@@ -2306,8 +2307,12 @@ export async function migrate(pool: pg.Pool): Promise<void> {
            ) then
           return 'not_bound';
         end if;
-        if p_observed is null or p_observed > now() + interval '5 seconds'
-           or p_observed < now() - interval '60 seconds' then
+        -- The adapter stamps a quote when its response arrives and records it at once. A wide
+        -- look-back would let a worker that stalled past the entry deadline record a late quote
+        -- under an earlier, on-time stamp. Fifteen seconds bounds how far a stamp can trail
+        -- the moment it is persisted.
+        if p_observed is null or p_observed > clock_timestamp() + interval '5 seconds'
+           or p_observed < clock_timestamp() - interval '15 seconds' then
           return 'stale_quote';
         end if;
         select e.entry_deadline into deadline from frozen_enrollment e where e.id = p_intent;
@@ -2326,16 +2331,16 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at,
           quote_observed_at, modeled_fill_at
         ) values (
-          p_intent, p_intent, 'simulated-fill:' || p_intent, 'fill', p_threshold,
-          'quantity=simulated provenance=quote sensitivity=otherAmountThreshold'
+          p_intent, p_intent, 'simulated-fill:' || p_intent, 'fill', p_out_amount,
+          'quantity=simulated provenance=quote fill_model=quoted_outAmount'
             || ' outAmount=' || p_out_amount::text
-            || ' threshold=' || p_threshold::text
+            || ' sensitivity_floor_otherAmountThreshold=' || p_threshold::text
             || ' route=' || coalesce(p_route, '')
             || ' model=' || coalesce(p_model, ''),
           'simulated', now(), p_observed, p_observed
         );
         insert into owner_position (mint, reserved, observed_at, holding, quantity)
-        values (rec.mint, 0, now(), 'simulated', p_threshold)
+        values (rec.mint, 0, now(), 'simulated', p_out_amount)
         on conflict (mint) do update
           set holding = case
                 when owner_position.holding = 'confirmed' then owner_position.holding
@@ -2373,7 +2378,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           and exists (
             select 1 from simulated_quote q
             where q.intent_id = r.id
-              and q.other_amount_threshold = c.amount
+              and q.out_amount = c.amount
               and q.signature = (
                 select a.signature from risk_authorization a
                 where a.intent_id = r.id and a.signature is not null

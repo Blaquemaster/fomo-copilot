@@ -1,5 +1,5 @@
 import { quoteUrlAllowed } from "../phasec/market.js";
-import { SOL_MINT, jupiterQuoteUrl } from "../phasec/quote.js";
+import { SOL_MINT, USDC_MINT, jupiterQuoteUrl } from "../phasec/quote.js";
 import {
   fixtureExitQuoteProvider,
   fixtureQuotesAllowed,
@@ -67,15 +67,23 @@ export function jupiterQuoteProvider(options: JupiterQuoteOptions = {}): ExitQuo
       const threshold = Number(body["otherAmountThreshold"]);
       const echoed = Number(body["inAmount"]);
       if (!(outAmount > 0) || !(threshold > 0) || threshold > outAmount) return null;
-      if (String(echoed) !== String(input.quantity) && echoed !== input.quantity) return null;
+      if (echoed !== input.quantity) return null;
+      // The ledger is in USD. The sale returns lamports, so the same adapter prices those
+      // lamports in USDC. Without that second quote there is no outcome, not a guessed price.
+      const usd = await requestQuote(SOL_MINT, USDC_MINT, String(Math.floor(outAmount)));
+      if (!usd) return null;
+      const usdcOut = Number(usd["outAmount"]);
+      if (!(usdcOut > 0) || Number(usd["inAmount"]) !== Math.floor(outAmount)) return null;
+      const pool = poolFee(body);
       return {
         quantity: input.quantity,
-        proceeds: outAmount / 1_000_000_000,
-        fee: quotedFee(body),
+        proceeds: usdcOut / 1_000_000,
+        // Jupiter outAmount already includes pool fees. They are kept as evidence, not charged again.
+        fee: 0,
         observedAt: input.now,
         expiresAt: new Date(input.now.getTime() + 60_000),
         route: "jupiter",
-        modelVersion: `jupiter-quote-v1 out=${outAmount} threshold=${threshold}`,
+        modelVersion: `jupiter-quote-v1 unit=usd out_lamports=${outAmount} threshold_lamports=${threshold} usdc_out=${usdcOut} pool_fee=${pool.amount}${pool.mint ? `:${pool.mint}` : ""}`,
         outAmount,
         otherAmountThreshold: threshold,
         provider: "jupiter",
@@ -84,17 +92,22 @@ export function jupiterQuoteProvider(options: JupiterQuoteOptions = {}): ExitQuo
     async fill(input: EntryFillRequest): Promise<SimulatedQuote | null> {
       const body = await requestQuote(input.inputMint, input.outputMint, String(input.inAmount));
       if (!body) return null;
+      // Observed when the response arrived, not when the cycle started. A worker that stalls
+      // cannot stamp a late quote with an earlier time.
+      const observedAt = new Date();
       const outAmount = Number(body["outAmount"]);
       const threshold = Number(body["otherAmountThreshold"]);
       const echoed = Number(body["inAmount"]);
       if (!(outAmount > 0) || !(threshold > 0) || threshold > outAmount) return null;
       if (echoed !== input.inAmount) return null;
       return {
-        quantity: threshold,
+        // Declared primary fill: the quoted outAmount. otherAmountThreshold is the slippage
+        // floor. It is kept as a labeled sensitivity and is not the inventory.
+        quantity: outAmount,
         proceeds: 0,
-        fee: quotedFee(body),
-        observedAt: input.now,
-        expiresAt: new Date(input.now.getTime() + 60_000),
+        fee: poolFee(body).amount,
+        observedAt,
+        expiresAt: new Date(observedAt.getTime() + 60_000),
         route: "jupiter",
         modelVersion: "jupiter-quote-v1",
         outAmount,
@@ -109,17 +122,23 @@ export function jupiterQuoteProvider(options: JupiterQuoteOptions = {}): ExitQuo
   };
 }
 
-function quotedFee(body: Record<string, unknown>): number {
+/** Pool fee from the route plan, in the fee mint's raw units. Evidence only; mixed mints are not summed. */
+function poolFee(body: Record<string, unknown>): { amount: number; mint: string | null } {
   const routes = body["routePlan"];
-  if (!Array.isArray(routes)) return 0;
+  if (!Array.isArray(routes)) return { amount: 0, mint: null };
   let fee = 0;
+  let mint: string | null = null;
   for (const route of routes) {
     if (!route || typeof route !== "object") continue;
-    const info = (route as { swapInfo?: { feeAmount?: unknown } }).swapInfo;
+    const info = (route as { swapInfo?: { feeAmount?: unknown; feeMint?: unknown } }).swapInfo;
     const amount = Number(info?.feeAmount);
-    if (Number.isFinite(amount) && amount > 0) fee += amount;
+    const feeMint = typeof info?.feeMint === "string" ? info.feeMint : null;
+    if (!(Number.isFinite(amount) && amount > 0)) continue;
+    if (mint !== null && feeMint !== mint) return { amount: 0, mint: "mixed" };
+    mint = feeMint;
+    fee += amount;
   }
-  return fee;
+  return { amount: fee, mint };
 }
 
 /**

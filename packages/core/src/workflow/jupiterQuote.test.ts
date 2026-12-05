@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 
 import { afterAll, describe, expect, it } from "vitest";
 
-import { SOL_MINT } from "../phasec/quote.js";
+import { SOL_MINT, USDC_MINT } from "../phasec/quote.js";
 import { jupiterQuoteProvider, quoteProviderFromEnv } from "./jupiterQuote.js";
 import type { EntryFillRequest, ExitQuoteRequest } from "./servicePass.js";
 
@@ -86,29 +86,47 @@ describe("jupiter quote adapter", () => {
     const quote = await provider.fill?.(fillRequest(now));
     expect(called).toBe(false);
     expect(quote?.otherAmountThreshold).toBe(100);
-    expect(quote?.outAmount).toBe(101);
+    expect(quote?.outAmount).toBe(100);
     expect(quote?.quantity).toBe(100);
   });
 
-  it("keeps outAmount and otherAmountThreshold apart and does not invent a quote", async () => {
+  it("fills at the quoted outAmount, keeps the floor as a sensitivity, and does not invent a quote", async () => {
     const fixture = await listen((url) => {
       const amount = url.searchParams.get("amount");
-      if (url.searchParams.get("fail") === "1") return null;
+      const output = url.searchParams.get("outputMint");
       if (amount === "7") return { inAmount: amount, outAmount: "2500" };
+      if (output === USDC_MINT) {
+        // 150 USD per SOL: lamports * 150e-9 USD = lamports * 0.15 raw USDC (6 decimals).
+        if (amount === "1234") return null;
+        return { inAmount: amount, outAmount: String(Math.floor(Number(amount) * 0.15)) };
+      }
+      if (output === SOL_MINT) {
+        if (amount === "1234")
+          return { inAmount: amount, outAmount: "1234", otherAmountThreshold: "1200" };
+        return {
+          inAmount: amount,
+          outAmount: "2500000",
+          otherAmountThreshold: "2400000",
+          routePlan: [{ swapInfo: { feeAmount: "7", feeMint: "Mint" } }],
+        };
+      }
       return {
         inAmount: amount,
         outAmount: "2500",
         otherAmountThreshold: "2400",
-        routePlan: [{ swapInfo: { feeAmount: "15" } }],
+        routePlan: [{ swapInfo: { feeAmount: "15", feeMint: SOL_MINT } }],
       };
     });
     const provider = jupiterQuoteProvider({ baseUrl: fixture.baseUrl });
-    const now = new Date();
+    const now = new Date(Date.now() - 30_000);
     const bought = await provider.fill?.({ ...fillRequest(now), inAmount: 1_000_000 });
     expect(bought?.outAmount).toBe(2500);
     expect(bought?.otherAmountThreshold).toBe(2400);
-    expect(bought?.quantity).toBe(2400);
+    // The declared primary fill is the quoted output, not the slippage floor.
+    expect(bought?.quantity).toBe(2500);
     expect(bought?.fee).toBe(15);
+    // Observed when the response arrived, not at the caller's (stale) cycle time.
+    expect((bought?.observedAt.getTime() ?? 0) >= now.getTime() + 29_000).toBe(true);
     const missingFloor = await provider.fill?.({ ...fillRequest(now), inAmount: 7 });
     expect(missingFloor).toBeNull();
     const down = jupiterQuoteProvider({
@@ -129,10 +147,14 @@ describe("jupiter quote adapter", () => {
       now,
     };
     const sold = await provider.quote(sell);
-    expect(sold?.proceeds).toBe(2500 / 1_000_000_000);
+    // 2,500,000 lamports at 150 USD/SOL is 0.375 USD. Pool fees are inside outAmount.
+    expect(sold?.proceeds).toBeCloseTo(0.375, 9);
+    expect(sold?.fee).toBe(0);
     expect(sold?.quantity).toBe(995_000);
-    expect(sold?.proceeds).not.toBe(sold?.quantity);
-    expect(sold?.modelVersion).toContain("threshold=2400");
+    expect(sold?.modelVersion).toContain("unit=usd");
+    expect(sold?.modelVersion).toContain("threshold_lamports=2400000");
+    // No USD price for the lamports: no outcome rather than a guessed one.
+    expect(await provider.quote({ ...sell, quantity: 1234 })).toBeNull();
     const blocked = jupiterQuoteProvider({ baseUrl: "https://api.jup.ag/swap/v1/swap" });
     expect(await blocked.fill?.(fillRequest(now))).toBeNull();
   });

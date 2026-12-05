@@ -1420,7 +1420,7 @@ export function fixtureExitQuoteProvider(): ExitQuoteProvider {
         expiresAt: new Date(input.now.getTime() + 60_000),
         route: "fixture",
         modelVersion: "fixture-v1",
-        outAmount: threshold + 1,
+        outAmount: threshold,
         otherAmountThreshold: threshold,
         inAmount: input.inAmount,
         inputMint: input.inputMint,

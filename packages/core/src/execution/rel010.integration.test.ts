@@ -289,7 +289,7 @@ describe.skipIf(!databaseUrl)("REL-010 corrections", () => {
       `insert into simulated_quote
          (id, intent_id, signature, account, input_mint, output_mint, in_amount, out_amount,
           other_amount_threshold, quote_observed_at, modeled_fill_at, route, model, provider)
-       values ($1, $2, $3, 'fixture-wallet', $4, $5, 5, 5, 3, $6, $6, 'fixture', 'fixture-v1', 'test')`,
+       values ($1, $2, $3, 'fixture-wallet', $4, $5, 5, 3, 3, $6, $6, 'fixture', 'fixture-v1', 'test')`,
       [
         `quote:${runId}`,
         runId,

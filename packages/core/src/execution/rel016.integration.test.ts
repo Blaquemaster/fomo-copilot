@@ -622,19 +622,25 @@ describe.skipIf(!databaseUrl)(
         const amount = url.searchParams.get("amount") ?? "0";
         const inputMint = url.searchParams.get("inputMint") ?? "";
         const buy = inputMint === "So11111111111111111111111111111111111111112";
-        const body = buy
-          ? {
-              inAmount: amount,
-              outAmount: "1200000",
-              otherAmountThreshold: "995000",
-              routePlan: [{ swapInfo: { feeAmount: "100" } }],
-            }
-          : {
-              inAmount: amount,
-              outAmount: "2500000000",
-              otherAmountThreshold: "2400000000",
-              routePlan: [],
-            };
+        const usd =
+          buy &&
+          url.searchParams.get("outputMint") === "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+        // 150 USD per SOL, USDC has 6 decimals: raw USDC = lamports * 0.15.
+        const body = usd
+          ? { inAmount: amount, outAmount: String(Math.floor(Number(amount) * 0.15)) }
+          : buy
+            ? {
+                inAmount: amount,
+                outAmount: "1200000",
+                otherAmountThreshold: "995000",
+                routePlan: [{ swapInfo: { feeAmount: "100" } }],
+              }
+            : {
+                inAmount: amount,
+                outAmount: "2500000000",
+                otherAmountThreshold: "2400000000",
+                routePlan: [],
+              };
         res.setHeader("content-type", "application/json");
         res.end(JSON.stringify(body));
       });
@@ -655,7 +661,7 @@ describe.skipIf(!databaseUrl)(
         [runId, mint],
       );
       expect(inventory.rows[0]).toEqual({
-        quantity: 995_000,
+        quantity: 1_200_000,
         out_amount: 1_200_000,
         floor: 995_000,
       });
@@ -711,7 +717,8 @@ describe.skipIf(!databaseUrl)(
         "select amount::float as amount from cash_entry where kind = 'proceeds' and intent_id = $1",
         [runId],
       );
-      expect(booked.rows[0]?.amount).toBe(2.5);
+      // 2.5 SOL of quoted output priced at 150 USD per SOL: proceeds are booked in USD.
+      expect(booked.rows[0]?.amount).toBe(375);
       expect(booked.rows[0]?.amount).not.toBe(inventory.rows[0]?.quantity);
       expect(await settleSimulatedOutcome(box.exec, outcomeId)).toBe(true);
       const again = await box.db.query<{ n: string }>(

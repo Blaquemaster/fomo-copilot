@@ -85,7 +85,7 @@ async function bindQuote(db: pg.Pool, intent: string): Promise<void> {
       WSOL,
       got.mint,
       got.max_spend,
-      got.amount + 2,
+      got.amount,
       got.amount,
     ],
   );

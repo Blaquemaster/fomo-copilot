@@ -560,7 +560,7 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
          (id, intent_id, signature, account, input_mint, output_mint, in_amount, out_amount,
           other_amount_threshold, quote_observed_at, modeled_fill_at, route, model, provider)
        values ('quote:exec:candidate:wave', 'exec:candidate:wave', 'wave-sig', 'fixture-wallet',
-               $1, $2, 5, 5, 3, $3, $3, 'fixture', 'fixture-v1', 'test')`,
+               $1, $2, 5, 3, 3, $3, $3, 'fixture', 'fixture-v1', 'test')`,
       [WSOL_MINT, waveMint, waveNow],
     );
     await pool.query(
