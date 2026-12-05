@@ -204,9 +204,10 @@ export async function runExecutorOnce(
            where w.mint = c.mint and w.step = 'opportunity' and w.detail = 'signing_halt'
          )
        )
+       and not (c.mint = any($3::text[]))
      order by pass_at asc
      limit 1`,
-    [workerId, mode],
+    [workerId, mode, [...finishedMints]],
   );
   const row = found.rows[0];
   if (!row || finishedMints.has(row.mint)) {

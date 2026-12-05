@@ -138,7 +138,11 @@ describe.skipIf(!databaseUrl)("packet 34 durable rules", () => {
     expect(heldOpen.state).toBe("unfilled_paused");
     expect(calls.some((call) => call === `authorize:${pausedRun}`)).toBe(false);
     await db.query("update risk_control set mode = 'open' where id = 1");
-    await runExecutorOnce(db, { now: new Date(t0.getTime() + 21_000), clients: executor });
+    const reopened = await runExecutorOnce(db, {
+      now: new Date(t0.getTime() + 21_000),
+      clients: executor,
+    });
+    expect(reopened.state, JSON.stringify({ reopened, calls })).toBe("signed");
     expect(calls).toContain(`authorize:${pausedRun}`);
 
     const ambiguous = await db.query<{ id: string }>(

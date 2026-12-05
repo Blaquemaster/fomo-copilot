@@ -624,6 +624,13 @@ signal_exit() {
   local sig=$1 expect=$2
   docker exec -d -e PGPASSWORD="$secret" fomo-export-snapshot \
     psql -h 127.0.0.1 -U fomo_export -d fomo -c "BEGIN; LOCK TABLE public.schema_migrations IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(60);" >/dev/null
+  local holding=0
+  for _ in $(seq 1 20); do
+    holding=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo -c "select count(*) from pg_stat_activity where usename = 'fomo_export' and query ilike '%pg_sleep%'")
+    [[ "$holding" != "0" ]] && break
+    sleep 0.2
+  done
+  [[ "$holding" != "0" ]] || fail "export lock did not start"
   python3 - "$sig" "$expect" <<'PY'
 import os, signal, subprocess, sys, time
 sig = int(sys.argv[1])
