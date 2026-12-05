@@ -217,12 +217,7 @@ export async function runSimulatedWorkflow(
       input.runId,
       policy.version,
     ]);
-    await client.query(
-      `insert into cash_entry (run_id, kind, amount, note, recorded_at)
-       select $1, 'fee', 0, 'fee unknown until a real acknowledgement', $2
-       where not exists (select 1 from cash_entry where run_id = $1 and kind = 'fee')`,
-      [input.runId, input.now],
-    );
+    await client.query("select record_legacy_fee($1)", [input.runId]);
     const intentReason = `${input.runId}:${order?.reason ?? "not_admitted"}`;
     await client.query(
       `insert into autobuy_intent (kind, mint, arm, stage, size_usd, quote_price, reason, simulated, created_at)

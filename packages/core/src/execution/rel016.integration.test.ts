@@ -197,15 +197,18 @@ describe.skipIf(!databaseUrl)(
       );
       await db.query(
         `update risk_authorization a set
+           max_spend = leg.quantity,
+           output_mint = 'So11111111111111111111111111111111111111112',
+           assets = leg.mint || ',So11111111111111111111111111111111111111112',
            bound_position = leg.position_id,
            bound_leg = leg.id,
            bound_quantity = leg.quantity,
            bound_mint = leg.mint,
            bound_domain = r.execution_domain,
-           bound_account = r.account
+           bound_account = a.wallet
          from exit_leg leg
          join risk_reservation r on r.id = leg.position_id
-         where a.intent_id = $1 and leg.id = a.intent_id`,
+         where a.intent_id = $1 and leg.id = a.intent_id and a.wallet = r.account`,
         [input.intentId],
       );
     }
@@ -324,6 +327,15 @@ describe.skipIf(!databaseUrl)(
         proceeds: 8,
       });
       expect(first).toEqual({ outcomeId: "o-1" });
+      await box.db.query(
+        "update risk_authorization set max_spend = max_spend + 1 where intent_id = $1",
+        [leg],
+      );
+      await expect(settleSimulatedOutcome(box.exec, "o-1")).rejects.toThrow(/signed exit leg/);
+      await box.db.query(
+        "update risk_authorization set max_spend = bound_quantity where intent_id = $1",
+        [leg],
+      );
       expect(await settleSimulatedOutcome(box.exec, "o-1")).toBe(true);
       // A second quote delivered for the same leg is not a second sale.
       expect(

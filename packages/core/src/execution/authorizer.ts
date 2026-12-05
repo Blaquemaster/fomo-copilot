@@ -882,18 +882,25 @@ export function createPostgresAuthorizationStore(
           await client.query("rollback");
           return false;
         }
-        // The signature binds the leg that already exists. Consumption alone does not.
+        // Bind the leg only when it matches the signed message: fee payer, sold mint,
+        // and sold quantity. Those columns were taken from the message at authorization.
         await client.query(
           `update risk_authorization a set
              bound_position = leg.position_id,
              bound_leg = leg.id,
-             bound_quantity = leg.quantity,
-             bound_mint = leg.mint,
-             bound_domain = r.execution_domain,
-             bound_account = r.account
+             bound_quantity = a.max_spend,
+             bound_mint = split_part(a.assets, ',', 1),
+             bound_domain = x.execution_domain,
+             bound_account = a.wallet
            from exit_leg leg
            join risk_reservation r on r.id = leg.position_id
-           where a.intent_id = $1 and leg.id = a.intent_id and a.signature = $2`,
+           join risk_reservation x on x.id = a.reservation_id and x.purpose = 'exit'
+           where a.intent_id = $1 and leg.id = a.intent_id and a.signature = $2
+             and leg.quantity = a.max_spend
+             and leg.mint = split_part(a.assets, ',', 1)
+             and r.account = a.wallet
+             and r.mint = split_part(a.assets, ',', 1)
+             and a.output_mint = 'So11111111111111111111111111111111111111112'`,
           [intentId, signature],
         );
         await client.query("commit");

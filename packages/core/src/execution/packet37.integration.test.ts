@@ -70,7 +70,7 @@ function buyMessage(wallet: string, mint: string): Uint8Array {
   });
 }
 
-function sellMessage(wallet: string, mint: string): Uint8Array {
+function sellMessage(wallet: string, mint: string, quantity: number): Uint8Array {
   const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
   return buildDryRunSwap({
     wallet: decodeBase58(wallet),
@@ -78,8 +78,8 @@ function sellMessage(wallet: string, mint: string): Uint8Array {
     outputMint: decodeBase58(WSOL),
     inputTokenProgram: tokenProgram,
     outputTokenProgram: tokenProgram,
-    inAmount: 1_000_000,
-    quotedOut: 1_000_000,
+    inAmount: quantity,
+    quotedOut: quantity,
     slippageBps: 50,
     side: "sell",
   });
@@ -127,13 +127,16 @@ async function quoteExit(
     `update risk_authorization a set
        bound_position = leg.position_id,
        bound_leg = leg.id,
-       bound_quantity = leg.quantity,
-       bound_mint = leg.mint,
+       bound_quantity = a.max_spend,
+       bound_mint = split_part(a.assets, ',', 1),
        bound_domain = r.execution_domain,
-       bound_account = r.account
+       bound_account = a.wallet
      from exit_leg leg
      join risk_reservation r on r.id = leg.position_id
-     where a.intent_id = $1 and leg.id = a.intent_id and a.signature is not null`,
+     where a.intent_id = $1 and leg.id = a.intent_id and a.signature is not null
+       and a.max_spend = leg.quantity
+       and split_part(a.assets, ',', 1) = leg.mint
+       and a.wallet = r.account`,
     [input.legId],
   );
   const now = new Date();
@@ -299,18 +302,19 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       return body.signature ?? "";
     };
     // The settlement event is the signature of the authorized exit, recorded by the authorizer.
-    const exitSigned = async (mint: string): Promise<string> => {
+    const exitSigned = async (mint: string, quantity: number): Promise<string> => {
       const intentId = `exit:${mint}`;
+      const message = sellMessage(wallet, mint, quantity);
       const issued = await post(`${authorizer.url}/authorize`, {
         intentId,
         mint,
         purpose: "exit",
-        txMessageBase64: Buffer.from(sellMessage(wallet, mint)).toString("base64"),
+        txMessageBase64: Buffer.from(message).toString("base64"),
         wallet,
         reservationUsd: 0,
       });
       expect(issued.ok).toBe(true);
-      return signWith(intentId, sellMessage(wallet, mint));
+      return signWith(intentId, message);
     };
     const authorizerStore = createPostgresAuthorizationStore(box.auth);
     // The authorizer's own view: bankroll less what it counts as committed.
@@ -438,7 +442,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
         quantity: 10,
       }),
     ).rejects.toThrow(/forged proceeds/);
-    await exitSigned(MINTS[1] ?? "");
+    await exitSigned(MINTS[1] ?? "", 10);
     const lossOutcome = await quoteExit(box.db, box.exec, {
       positionId: fullLoss,
       legId: `exit:${MINTS[1]}`,
@@ -471,7 +475,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     expect(proceeds.rowCount).toBe(1);
 
     const fullGain = await book(MINTS[2] ?? "", "gain");
-    await exitSigned(MINTS[2] ?? "");
+    await exitSigned(MINTS[2] ?? "", 10);
     await quoteExit(box.db, box.exec, {
       positionId: fullGain,
       legId: `exit:${MINTS[2]}`,
@@ -485,7 +489,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     expect(await authorizerSpendable()).toBe(980);
 
     const partial = await book(MINTS[3] ?? "", "part");
-    await exitSigned(MINTS[3] ?? "");
+    await exitSigned(MINTS[3] ?? "", 4);
     await quoteExit(box.db, box.exec, {
       positionId: partial,
       legId: `exit:${MINTS[3]}`,

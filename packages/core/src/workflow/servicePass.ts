@@ -238,6 +238,7 @@ export async function runExecutorOnce(
           executionDomain: input.executionDomain ?? PRIMARY_EXECUTION_DOMAIN,
           positionId: simulatedExit.positionId,
           reserveQuantity: simulatedExit.alreadyReserved ? undefined : simulatedExit.quantity,
+          sellQuantity: simulatedExit.quantity,
         });
       }
     }
@@ -2156,6 +2157,8 @@ async function signSwap(
     executionDomain: string;
     positionId?: string;
     reserveQuantity?: number;
+    /** Sold quantity. It is what the signed message commits, not a later inventory edit. */
+    sellQuantity?: number;
   },
 ): Promise<ServiceReport> {
   let wallet: Uint8Array;
@@ -2185,8 +2188,8 @@ async function signSwap(
     outputMint: wsol,
     inputTokenProgram: tokenProgram,
     outputTokenProgram: tokenProgram,
-    inAmount: 1_000_000,
-    quotedOut: 1_000_000,
+    inAmount: input.sellQuantity ?? 1_000_000,
+    quotedOut: input.sellQuantity ?? 1_000_000,
     slippageBps: 50,
     side: "sell",
   });

@@ -169,6 +169,7 @@ REVOKE EXECUTE ON FUNCTION record_fill_marker(text, text, double precision, text
 GRANT EXECUTE ON FUNCTION apply_execution_receipt(text) TO fomo_exec;
 GRANT EXECUTE ON FUNCTION record_partial_marker(text, text) TO fomo_exec;
 GRANT EXECUTE ON FUNCTION record_checkpoint_fee(text, text) TO fomo_exec;
+GRANT EXECUTE ON FUNCTION record_legacy_fee(text) TO fomo_exec;
 GRANT EXECUTE ON FUNCTION mark_exit_leg_signed(text) TO fomo_exec;
 -- Settlement turns an entry reservation into a simulated holding inside book_simulated_holding.
 -- The executor cannot create a reservation, change its amount or change its purpose.

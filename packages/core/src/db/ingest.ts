@@ -2061,10 +2061,18 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           join exit_leg leg on leg.id = a.bound_leg
           where a.intent_id = outcome.exit_leg_id
             and a.signature is not null
+            -- Bound fields must equal the signed message (wallet, sold mint, sold quantity,
+            -- and a sell into WSOL), not only the current leg or reservation rows.
+            and a.bound_account = a.wallet
+            and a.bound_quantity = a.max_spend
+            and a.bound_mint = split_part(a.assets, ',', 1)
+            and a.output_mint = 'So11111111111111111111111111111111111111112'
             and a.bound_position = outcome.position_id
             and a.bound_leg = outcome.exit_leg_id
             and a.bound_quantity = outcome.quantity
+            and a.bound_quantity = leg.quantity
             and a.bound_domain = outcome.domain
+            and a.bound_domain = x.execution_domain
             and a.bound_account = outcome.account
             and a.bound_mint = leg.mint
             and leg.position_id = outcome.position_id
@@ -2342,6 +2350,18 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     `);
     await client.query("revoke all on function record_checkpoint_fee(text, text) from public");
     await client.query(`
+      create or replace function record_legacy_fee(p_run text) returns boolean
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+      begin
+        insert into cash_entry (run_id, kind, amount, note, recorded_at)
+        select p_run, 'fee', 0, 'fee unknown until a real acknowledgement', now()
+        where not exists (select 1 from cash_entry where run_id = p_run and kind = 'fee');
+        return true;
+      end
+      $$
+    `);
+    await client.query("revoke all on function record_legacy_fee(text) from public");
+    await client.query(`
       create or replace function mark_exit_leg_signed(p_id text) returns boolean
       language plpgsql security definer set search_path = public as $$
       begin
@@ -2419,6 +2439,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'grant execute on function apply_execution_receipt(text) to fomo_exec';
           execute 'grant execute on function record_partial_marker(text, text) to fomo_exec';
           execute 'grant execute on function record_checkpoint_fee(text, text) to fomo_exec';
+          execute 'grant execute on function record_legacy_fee(text) to fomo_exec';
           execute 'grant execute on function mark_exit_leg_signed(text) to fomo_exec';
           execute 'grant select on table qualification to fomo_exec';
           execute 'grant select on table exit_leg to fomo_exec';
