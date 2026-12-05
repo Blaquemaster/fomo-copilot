@@ -58,12 +58,17 @@ type Stack = {
   close: () => Promise<void>;
 };
 
+/** Authorizer and signer clock for tests that run on simulated time. Null is wall time. */
+const simClock: { at: number | null } = { at: null };
+const serviceNow = (): number => simClock.at ?? Date.now();
+
 async function stack(db: pg.Pool): Promise<Stack> {
   const { privateKey, wallet } = walletKey();
   const resolver = { load: () => Promise.resolve(null) };
   const authorizer = await startAuthorizer({
     token: "at",
     store: createPostgresAuthorizationStore(db),
+    now: serviceNow,
   });
   const signer = await startIsolatedSigner({
     token: "st",
@@ -72,6 +77,7 @@ async function stack(db: pg.Pool): Promise<Stack> {
     privateKey,
     signerWallet: wallet,
     resolver,
+    now: serviceNow,
   });
   const wrong = await startIsolatedSigner({
     token: "st",
@@ -237,11 +243,13 @@ describe.skipIf(!databaseUrl)("REL-012 corrections (packet 35)", () => {
       const t0 = new Date("2026-12-05T14:00:00.000Z");
       const at = (sec: number): Date => new Date(t0.getTime() + sec * 1000);
       await candidate(db, MINTS[0] ?? "", t0);
+      simClock.at = at(5).getTime();
       await runExecutorOnce(db, { now: at(5), clients: clients(s) });
       expect((await runEvaluationOnce(db)).enrolled).toBe(1);
       // Enrolled during a signing halt with no executor decision yet: still a member.
       await db.query("update risk_control set mode = 'signing_halt' where id = 1");
       await candidate(db, MINTS[1] ?? "", at(1));
+      simClock.at = at(6).getTime();
       await runExecutorOnce(db, { now: at(6), clients: clients(s) });
       expect((await runEvaluationOnce(db)).enrolled).toBe(2);
       // A second decision pointing at an existing enrollment does not double-count it.
@@ -256,6 +264,7 @@ describe.skipIf(!databaseUrl)("REL-012 corrections (packet 35)", () => {
       await db.query("update frozen_enrollment set enrolled = false where mint = $1", [MINTS[1]]);
       expect((await runEvaluationOnce(db)).enrolled).toBe(1);
     } finally {
+      simClock.at = null;
       await s.close();
     }
   });

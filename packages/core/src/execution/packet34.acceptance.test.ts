@@ -117,6 +117,7 @@ describe("authorization lifecycle", () => {
       txMessage: buyMessage(),
       wallet,
       at: 1_000,
+      entryDeadline: 1_000 + 600_000,
       reservationUsd: 5,
     };
     const issued = await authorizeIntent(store, request);
@@ -167,6 +168,7 @@ describe("authorization lifecycle", () => {
       txMessage: buyMessage(),
       wallet,
       at: 1_000,
+      entryDeadline: 1_000 + 600_000,
       reservationUsd: 5,
     });
     if (!issued.ok) throw new Error("expected authorization");
@@ -198,6 +200,7 @@ describe("authorization lifecycle", () => {
         txMessage: buyMessage(),
         wallet,
         at: 1_100,
+        entryDeadline: 1_100 + 600_000,
         reservationUsd: 5,
       }),
     ).toEqual({ ok: false, reason: "single_intent" });
@@ -231,6 +234,7 @@ describe("authorization lifecycle", () => {
       txMessage: buyMessage(),
       wallet,
       at: 1_000,
+      entryDeadline: 1_000 + 600_000,
       reservationUsd: 5,
     });
     if (!issued.ok) throw new Error("expected authorization");
@@ -262,6 +266,7 @@ describe("authorization lifecycle", () => {
         txMessage: buyMessage(),
         wallet,
         at: 2_000,
+        entryDeadline: 2_000 + 600_000,
         reservationUsd: 5,
       }),
     ).toEqual({ ok: false, reason: "single_intent" });
@@ -277,6 +282,7 @@ describe("authorization lifecycle", () => {
       txMessage: buyMessage(),
       wallet,
       at: 1_000,
+      entryDeadline: 1_000 + 600_000,
       reservationUsd: 5,
     });
     if (!open.ok) throw new Error("expected authorization");
@@ -399,6 +405,7 @@ describe("exit fees and frozen membership", () => {
       txMessage: new Uint8Array(),
       wallet: "wallet",
       at: 1,
+      entryDeadline: 1 + 600_000,
       reservationUsd: 5,
       terms: terms(1),
     });

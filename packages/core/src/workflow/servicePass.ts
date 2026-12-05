@@ -68,6 +68,7 @@ export interface ExecutorClients {
     intentId: string;
     txMessageBase64: string;
     replayOnly?: boolean;
+    /** Diagnostic only. The signer enforces the bound deadline on its own clock. */
     now?: number;
   }) => Promise<SignResult>;
   /** Atomic competitor of consumption: invalidates an unconsumed, unsigned authorization. */
@@ -348,6 +349,43 @@ export async function runExecutorOnce(
   });
   const allowed = positionWriteAllowed(policy);
   const candidateStage = row.stage === "second_wave" ? "second_wave" : "post_graduation";
+  /**
+   * A consumed grant with no durable signature may have been signed. It is signing_unknown:
+   * the reservation stays, the outcome stays unresolved (never a known zero), and
+   * reconciliation owns it. It leaves the entry queue so later entries are not blocked, and it
+   * is never finalized as expired_unfilled by the deadline.
+   */
+  const holdUncertain = async (): Promise<ServiceReport> => {
+    await pool.query(
+      `insert into completion_decision
+         (id, mint, event_ids, list_version, readiness, recorded_at, stage, enrollment_id, arm, execution_state, policy_version)
+       values ($1,$2,$3,$4,'ready',$5,$6,$1,'wallet','signing_unknown',$7)
+       on conflict (id) do update set execution_state = 'signing_unknown', enrollment_id = excluded.enrollment_id`,
+      [
+        runId,
+        row.mint,
+        `${row.signature}:0`,
+        FROZEN_LIST_VERSION,
+        input.now,
+        candidateStage,
+        POLICY_VERSION,
+      ],
+    );
+    await pool.query(
+      `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+       values ($1,'execution',$2,'held','signing_unknown',$3)
+       on conflict (run_id, step) do update set state = 'held', detail = 'signing_unknown', recorded_at = excluded.recorded_at`,
+      [runId, row.mint, input.now],
+    );
+    return {
+      service: "executor",
+      state: "signing_unknown",
+      mint: row.mint,
+      policyVersion: POLICY_VERSION,
+      submit: false,
+      latencyMs: null,
+    };
+  };
   const stage = stageAdmission(candidateStage, size.state === "ready" && allowed.written);
   const admission = allowed.written
     ? admitOne({
@@ -503,6 +541,8 @@ export async function runExecutorOnce(
       const first = await replay();
       if (first === null) return reconcile();
       if (first.ok && first.signature) return recordSigned(first.signature);
+      // Consumed but no durable signature: uncertain, never expired.
+      if (first.reason === "signing_unknown") return holdUncertain();
       if (!input.clients.cancel) return reconcile();
       let cancelled: { ok: boolean } | null;
       try {
@@ -516,6 +556,8 @@ export async function runExecutorOnce(
         const second = await replay();
         if (second === null) return reconcile();
         if (second.ok && second.signature) return recordSigned(second.signature);
+        // Only an invalidated, never-consumed grant (not_signed) proves non-execution.
+        if (second.reason !== "not_signed") return holdUncertain();
       }
     } else {
       // No signing request was ever sent; retire any unconsumed grant before expiring.
@@ -617,16 +659,7 @@ export async function runExecutorOnce(
           latencyMs: null,
         };
       }
-      if (grant.rows[0]?.consumed) {
-        return {
-          service: "executor",
-          state: "signing_unknown",
-          mint: row.mint,
-          policyVersion: POLICY_VERSION,
-          submit: false,
-          latencyMs: null,
-        };
-      }
+      if (grant.rows[0]?.consumed) return holdUncertain();
       const cancelled = await input.clients.cancel?.(runId).catch(() => null);
       if (!cancelled?.ok) {
         return {
@@ -690,7 +723,10 @@ export async function runExecutorOnce(
       submit: false,
     };
   }
-  if (!signed.ok && (signed.reason === "signing_unknown" || signed.reason === "entry_deadline")) {
+  if (!signed.ok && signed.reason === "signing_unknown") return holdUncertain();
+  if (!signed.ok && signed.reason === "entry_deadline") {
+    // Refused at consumption for the bound deadline: nothing was consumed. The reservation
+    // stays until the expiry pass cancels the grant and records expired_unfilled.
     return {
       service: "executor",
       state: signed.reason,
@@ -876,8 +912,9 @@ async function entryMaySign(
 }
 
 /**
- * Extends an exit lease only when database time says at least 30s of it has elapsed.
- * A lost generation or a recorded signature does not renew.
+ * Extends a held exit lease to 120s from database time. It runs every 30s while work is
+ * active. Only the current worker and generation renew, and only while the lease is still
+ * unexpired: an expired lease is never revived. A recorded signature does not renew.
  */
 export async function renewHeldExitLease(
   pool: pg.Pool,
@@ -889,7 +926,6 @@ export async function renewHeldExitLease(
      where intent_id = $1 and worker_id = $2 and generation = $3
        and signature is null
        and leased_until > now()
-       and leased_until <= now() + interval '90 seconds'
      returning intent_id`,
     [input.intentId, input.workerId, input.generation],
   );
@@ -1682,7 +1718,8 @@ async function signSwap(
   const fenced = async (): Promise<boolean> => {
     const renewed = await pool.query(
       `update execution_claim set leased_until = now() + interval '120 seconds'
-       where intent_id = $1 and worker_id = $2 and generation = $3 and signature is null`,
+       where intent_id = $1 and worker_id = $2 and generation = $3 and signature is null
+         and leased_until > now()`,
       [input.runId, workerId, input.generation],
     );
     return (renewed.rowCount ?? 0) > 0;

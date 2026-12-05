@@ -231,7 +231,7 @@ describe.skipIf(!databaseUrl)("REL-012 review gaps", () => {
       wallet,
       at: Date.now(),
       reservationUsd: 5,
-      entryDeadline: Date.now() - 1_000,
+      entryDeadline: Date.now() + 60_000,
     });
     expect(issued.ok).toBe(true);
     if (!issued.ok) return;

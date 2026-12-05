@@ -57,6 +57,12 @@ export interface AuthorizationStore {
     currentBlockHeight?: number | null,
   ): Promise<DurableAuthorization | null>;
   /**
+   * True when an unconsumed, valid grant for this exact message exists but its bound entry
+   * deadline has passed at `at`, so consumption was refused for the deadline and nothing was
+   * consumed. Used only to name the refusal.
+   */
+  entryDeadlinePassed?(intentId: string, txHash: string, at: number): Promise<boolean>;
+  /**
    * Returns an authorization that was already consumed for this exact message and never
    * invalidated, so a signer whose response was lost re-signs the same message (Ed25519 is
    * deterministic, so the signature is identical). It never consumes anything.
@@ -110,6 +116,15 @@ export function issueAuthorization(
     input.purpose !== "reconciliation"
   ) {
     return { ok: false, reason: "exits_only" };
+  }
+  if (input.purpose === "entry") {
+    // The entry deadline is bound into the grant. An entry without one is never authorized,
+    // and one whose deadline has already passed is refused before anything is reserved.
+    const deadline = input.entryDeadline;
+    if (deadline === null || deadline === undefined || !Number.isFinite(deadline)) {
+      return { ok: false, reason: "entry_deadline_missing" };
+    }
+    if (input.at > deadline) return { ok: false, reason: "entry_deadline" };
   }
   if (input.terms.wallet !== input.wallet) return { ok: false, reason: "wallet_mismatch" };
   if (input.terms.txHash !== hashMessage(input.txMessage))
@@ -217,7 +232,12 @@ export async function consumeAuthorization(
     return { ok: true, authorization: replayed, replayed: true };
   }
   const row = await store.consume(input.intentId, input.txHash, input.at);
-  if (!row) return { ok: false, reason: "authorization_not_usable" };
+  if (!row) {
+    if (await store.entryDeadlinePassed?.(input.intentId, input.txHash, input.at)) {
+      return { ok: false, reason: "entry_deadline" };
+    }
+    return { ok: false, reason: "authorization_not_usable" };
+  }
   return { ok: true, authorization: row };
 }
 
@@ -350,8 +370,22 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
     } else if (at > row.expiresAt) {
       return Promise.resolve(null);
     }
+    // The bound entry deadline is enforced at consumption, on the authorizer's clock.
+    if (row.entryDeadline !== null && at > row.entryDeadline) return Promise.resolve(null);
     row.consumed = true;
     return Promise.resolve({ ...row });
+  }
+
+  entryDeadlinePassed(intentId: string, txHash: string, at: number): Promise<boolean> {
+    const row = this.rows.get(intentId);
+    return Promise.resolve(
+      !!row &&
+        row.txHash === txHash &&
+        !row.consumed &&
+        !row.invalidated &&
+        row.entryDeadline !== null &&
+        at > row.entryDeadline,
+    );
   }
 
   refuse(input: { intentId: string; txHash: string; disposition: "refused" }): Promise<boolean> {
@@ -587,6 +621,7 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
         `update risk_authorization
          set consumed_at = now()
          where intent_id = $1 and tx_hash = $2 and consumed_at is null and invalidated_at is null
+           and (entry_deadline is null or entry_deadline >= to_timestamp($3 / 1000.0))
            and (
              (last_valid_block_height is null and expires_at > to_timestamp($3 / 1000.0))
              or (
@@ -600,6 +635,15 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
       );
       const row = result.rows[0];
       return row ? fromAuthorizationRow(row) : null;
+    },
+    async entryDeadlinePassed(intentId, txHash, at) {
+      const result = await pool.query(
+        `select 1 from risk_authorization
+         where intent_id = $1 and tx_hash = $2 and consumed_at is null and invalidated_at is null
+           and entry_deadline is not null and entry_deadline < to_timestamp($3 / 1000.0)`,
+        [intentId, txHash, at],
+      );
+      return (result.rowCount ?? 0) > 0;
     },
     async replay(intentId, txHash) {
       const result = await pool.query<AuthorizationRow>(

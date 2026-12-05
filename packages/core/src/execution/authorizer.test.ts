@@ -43,6 +43,7 @@ describe("risk authorizer", () => {
       txMessage,
       wallet,
       at: 1_000,
+      entryDeadline: 1_000 + 600_000,
       reservationUsd: 5,
     });
     expect(issued.ok).toBe(true);
@@ -54,6 +55,7 @@ describe("risk authorizer", () => {
         txMessage,
         wallet,
         at: 1_000,
+        entryDeadline: 1_000 + 600_000,
         reservationUsd: 5,
       }),
     ).toEqual({ ok: false, reason: "single_intent" });
@@ -80,6 +82,7 @@ describe("risk authorizer", () => {
       txMessage: message(),
       wallet,
       at: 1_000,
+      entryDeadline: 1_000 + 600_000,
       reservationUsd: 5,
     });
     expect(issued.ok).toBe(true);
@@ -104,6 +107,7 @@ describe("risk authorizer", () => {
           txMessage: message(),
           wallet,
           at: 1,
+          entryDeadline: 1 + 600_000,
           reservationUsd: 5,
         })
       ).ok,
@@ -130,6 +134,7 @@ describe("risk authorizer", () => {
       txMessage: message(),
       wallet: encodeBase58(accountFromLabel("wallet")),
       at: 1,
+      entryDeadline: 1 + 600_000,
       reservationUsd: 5,
     });
     expect(result).toEqual({ ok: false, reason: "reserved_for_exit" });

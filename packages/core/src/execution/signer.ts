@@ -34,7 +34,10 @@ export async function signAuthorizedMessage(input: {
   recordSignature?: (intentId: string, txHash: string, signature: string) => Promise<boolean>;
   /** Only return a signature that was already persisted. Never create the first one. */
   replayOnly?: boolean;
-  /** Clock used to enforce a bound entry deadline before a new signature. */
+  /**
+   * The signer's own clock, used to enforce a bound entry deadline before a new signature.
+   * It never comes from the caller's request: an executor-supplied time is not authoritative.
+   */
   now?: number;
   privateKey: KeyObject;
   signerWallet: string;
@@ -115,6 +118,8 @@ export async function startIsolatedSigner(input: {
   signerWallet: string;
   resolver: LookupTableResolver;
   slot?: number;
+  /** Signer clock (tests inject one). Request bodies cannot set it. */
+  now?: () => number;
 }): Promise<{ url: string; close: () => Promise<void> }> {
   if (!input.token || !input.authorizerUrl || !input.authorizerToken) {
     throw new Error("signer requires a token and an authorizer");
@@ -151,6 +156,7 @@ async function handleSign(
     signerWallet: string;
     resolver: LookupTableResolver;
     slot?: number;
+    now?: () => number;
   },
 ): Promise<void> {
   if (!bearer(request.headers.authorization, input.token)) {
@@ -167,7 +173,8 @@ async function handleSign(
     json(response, 400, refused("body"));
     return;
   }
-  let parsed: { intentId?: string; txMessageBase64?: string; replayOnly?: boolean; now?: number };
+  // Any `now` in the body is ignored: the deadline is checked on the signer's clock.
+  let parsed: { intentId?: string; txMessageBase64?: string; replayOnly?: boolean };
   try {
     parsed = JSON.parse(body) as typeof parsed;
   } catch {
@@ -186,7 +193,7 @@ async function handleSign(
     resolver: input.resolver,
     slot: input.slot,
     replayOnly: parsed.replayOnly === true,
-    now: typeof parsed.now === "number" ? parsed.now : Date.now(),
+    now: (input.now ?? Date.now)(),
     consume: async (intentId, txHash, replay) =>
       (await post(
         "/consume",
