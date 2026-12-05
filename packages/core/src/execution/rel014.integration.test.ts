@@ -136,6 +136,19 @@ describe.skipIf(!databaseUrl)("rel014 exposure integrity", () => {
         ]),
       ).rejects.toThrow(/not allowed/);
     }
+    // An unsigned entry stays an entry even with a fill row: the fill is executor-written.
+    await expect(
+      db.query(
+        "update risk_reservation set purpose = 'simulated_holding' where id = 'exec:candidate:1'",
+      ),
+    ).rejects.toThrow(/signed entry/);
+    await db.query(
+      `insert into risk_authorization
+         (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at,
+          created_at, signer_status, signature)
+       values ($1, $1, 'fixture-' || $1, 'fixture-wallet', '', 5, 0, now(), now(), 'signed', $2)`,
+      ["exec:candidate:1", "fixture-sig"],
+    );
     await db.query(
       "update risk_reservation set purpose = 'simulated_holding' where id = 'exec:candidate:1'",
     );

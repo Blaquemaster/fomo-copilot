@@ -416,6 +416,13 @@ describe.skipIf(!databaseUrl)("REL-013 acceptance corrections (packet 36)", () =
       [id, MINTS[0]],
     );
     await db.query(
+      `insert into risk_authorization
+         (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at,
+          created_at, signer_status, signature)
+       values ($1, $1, 'fixture-' || $1, 'fixture-wallet', '', 5, 0, now(), now(), 'signed', $2)`,
+      [id, "sim-sig-role"],
+    );
+    await db.query(
       `insert into cash_entry (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
        values ($1,$1,'sim-fill-role','fill',11500,'quantity=simulated','simulated',now())`,
       [id],

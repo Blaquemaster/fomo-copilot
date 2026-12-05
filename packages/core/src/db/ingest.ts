@@ -1348,6 +1348,14 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         recorded_at timestamptz not null default now()
       )
     `);
+    // The authorizer reads realized simulated cash from these columns, written only by
+    // apply_simulated_settlement. cash_entry is executor-writable and is not a funding source.
+    await client.query(
+      "alter table risk_reservation_audit add column if not exists proceeds double precision not null default 0",
+    );
+    await client.query(
+      "alter table risk_reservation_audit add column if not exists fee double precision not null default 0",
+    );
     await client.query(`
       create table if not exists risk_reservation_backfill_report (
         reservation_id text primary key,
@@ -1444,6 +1452,15 @@ export async function migrate(pool: pg.Pool): Promise<void> {
               and (stage in ('submitted', 'ambiguous') or outcome = 'ambiguous')
           ) then
             raise exception 'uncertain submission cannot be settled'
+              using errcode = '42501';
+          end if;
+          -- The fill row and the inventory are executor-written. The signature is recorded by
+          -- the authorizer from the signer, so an entry that was never signed stays an entry.
+          if not exists (
+            select 1 from risk_authorization a
+            where a.intent_id = old.id and a.signature is not null
+          ) then
+            raise exception 'simulated holding requires a signed entry'
               using errcode = '42501';
           end if;
         end if;
@@ -1584,6 +1601,14 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         if not found then
           raise exception 'no simulated holding to settle' using errcode = '42501';
         end if;
+        -- A settlement names the signed exit it settles. The signature is authorizer-recorded,
+        -- so the executor cannot settle (and release) a holding nobody signed an exit for.
+        if not exists (
+          select 1 from risk_authorization a
+          where a.intent_id = 'exit:' || rec.mint and a.signature is not null and a.signature = p_event
+        ) then
+          raise exception 'settlement requires the signed exit for this holding' using errcode = '42501';
+        end if;
         select quantity, holding into qty, hold from owner_position where mint = rec.mint for update;
         if hold is distinct from 'simulated' or qty is null or qty < p_quantity then
           raise exception 'inventory does not cover the settlement' using errcode = '42501';
@@ -1597,11 +1622,12 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         set quantity = quantity - p_quantity, observed_at = now()
         where mint = rec.mint and holding = 'simulated';
         insert into risk_reservation_audit
-          (reservation_id, mint, purpose, amount, execution_domain, cluster, account, transition, detail)
+          (reservation_id, mint, purpose, amount, execution_domain, cluster, account, transition, detail,
+           proceeds, fee)
         values (
           rec.id, rec.mint, rec.purpose, rec.amount, rec.execution_domain, rec.cluster, rec.account,
           case when qty = p_quantity then 'settled_exit' else 'partial_exit' end,
-          p_event
+          p_event, p_proceeds, p_fee
         );
         if qty = p_quantity then
           delete from risk_reservation where id = p_intent and purpose = 'simulated_holding';
@@ -1673,6 +1699,8 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         if exists (select 1 from pg_roles where rolname = 'fomo_auth') then
           execute 'revoke select, insert, update, delete, truncate on table frozen_enrollment from fomo_auth';
           execute 'grant select (id, t0) on table frozen_enrollment to fomo_auth';
+          execute 'grant select on table risk_reservation_audit to fomo_auth';
+          execute 'revoke insert, update, delete, truncate on table risk_reservation_audit from fomo_auth';
         end if;
         if exists (select 1 from pg_roles where rolname = 'fomo_report') then
           execute 'grant select on table frozen_enrollment to fomo_report';

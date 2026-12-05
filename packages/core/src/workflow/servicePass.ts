@@ -1182,9 +1182,10 @@ export async function openEntryRun(
 }
 
 /**
- * Applies one simulated exit receipt. Proceeds and fees are recorded once; a repeated event
- * id does nothing. A full sale releases the holding. A partial sale keeps it. Calling this
- * without a real receipt is not possible: the database checks the inventory.
+ * Applies one simulated exit receipt. The event id is the signature of the authorized, signed
+ * exit for this holding's mint; the database refuses any other. Proceeds and fees are recorded
+ * once; a repeated event id does nothing. A full sale releases the holding. A partial sale
+ * keeps it. The authorizer counts the settled amounts from the settlement audit.
  */
 export async function settleSimulatedExit(
   pool: pg.Pool,
@@ -1207,7 +1208,8 @@ export async function settleSimulatedExit(
  * A simulated fill turns its entry reservation into the recorded simulated cost and holding.
  * The money stays committed while the simulated tokens are held: the reservation becomes a
  * holding reservation, a cost leg records the amount, and owner_position carries it.
- * A submission that is still uncertain keeps its entry reservation.
+ * A submission that is still uncertain keeps its entry reservation, and so does an entry the
+ * signer never signed: the database refuses that conversion, so it is not attempted.
  */
 export async function settleSimulatedFills(pool: pg.Pool, now: Date): Promise<number> {
   const due = await pool.query<{ id: string; mint: string; amount: number; fill: string }>(
@@ -1216,6 +1218,10 @@ export async function settleSimulatedFills(pool: pg.Pool, now: Date): Promise<nu
      join cash_entry c
        on c.intent_id = r.id and c.kind = 'fill' and c.quantity_kind = 'simulated'
      where r.purpose = 'entry'
+       and exists (
+         select 1 from risk_authorization a
+         where a.intent_id = r.id and a.signature is not null
+       )
        and not exists (
          select 1 from execution_checkpoint k
          where k.intent_id = r.id

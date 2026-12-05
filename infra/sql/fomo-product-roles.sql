@@ -150,6 +150,10 @@ GRANT SELECT ON TABLE
 GRANT SELECT ON TABLE risk_control TO fomo_auth;
 REVOKE SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLE frozen_enrollment FROM fomo_auth;
 GRANT SELECT (id, t0) ON TABLE frozen_enrollment TO fomo_auth;
+-- Spendable cash counts settled simulated exits from the settlement audit, which only the
+-- settlement function writes. It does not read executor-written cash rows.
+GRANT SELECT ON TABLE risk_reservation_audit TO fomo_auth;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE risk_reservation_audit FROM fomo_auth;
 GRANT SELECT, INSERT ON TABLE risk_reservation TO fomo_auth;
 GRANT SELECT, INSERT, UPDATE ON TABLE risk_authorization TO fomo_auth;
 REVOKE DELETE, TRUNCATE ON TABLE risk_reservation, risk_authorization FROM fomo_auth;

@@ -577,10 +577,21 @@ export function createPostgresAuthorizationStore(
       }
     },
     async reservedTotal(excludeIntentId) {
+      // Committed cash in this domain: open reservations, plus the cost of holdings that were
+      // fully sold, less the net proceeds of every settled exit. The settled figures come from
+      // the settlement audit, which only apply_simulated_settlement writes.
       const result = await pool.query<{ total: string }>(
-        `select coalesce(sum(amount), 0)::text as total from risk_reservation
-         where execution_domain = $1 and cluster = $2
-           and ($3::text is null or id <> $3)`,
+        `select (
+           coalesce((select sum(amount) from risk_reservation
+                     where execution_domain = $1 and cluster = $2
+                       and ($3::text is null or id <> $3)), 0)
+         + coalesce((select sum(amount) from risk_reservation_audit
+                     where execution_domain = $1 and cluster = $2
+                       and transition = 'settled_exit'), 0)
+         - coalesce((select sum(proceeds - fee) from risk_reservation_audit
+                     where execution_domain = $1 and cluster = $2
+                       and transition in ('settled_exit', 'partial_exit')), 0)
+         )::text as total`,
         [executionDomain, cluster, excludeIntentId ?? null],
       );
       return Number(result.rows[0]?.total ?? "0");
@@ -836,7 +847,11 @@ export function createPostgresAuthorizationStore(
            and a.invalidated_at is null
            and a.fee_commit_lamports is not null
            and ($2 = '' or a.intent_id <> $2)
-           and exists (select 1 from risk_reservation r where r.id = a.intent_id)`,
+           -- A simulated holding's entry was never broadcast, so its fee is not outstanding.
+           and exists (
+             select 1 from risk_reservation r
+             where r.id = a.intent_id and r.purpose <> 'simulated_holding'
+           )`,
         [wallet, exceptIntentId],
       );
       return Number(result.rows[0]?.total ?? "0");
@@ -984,7 +999,15 @@ async function handleAuthorizer(
     if (feeFunding && parsed.replay !== true) {
       const commitment = await store.feeCommitment?.(parsed.intentId);
       if (commitment && commitment.commitLamports > 0) {
-        const again = await assessFeeFunding(feeFunding, store, commitment.wallet, "", now());
+        // Same requirement as at authorization: this grant's own commitment plus the other open
+        // commitments for the payer. Counting this grant among the "others" would ask twice.
+        const again = await assessFeeFunding(
+          feeFunding,
+          store,
+          commitment.wallet,
+          parsed.intentId,
+          now(),
+        );
         if (!again.ok) {
           json(response, 200, { ok: false, reason: again.reason });
           return;

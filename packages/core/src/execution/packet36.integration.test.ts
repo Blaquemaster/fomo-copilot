@@ -418,6 +418,11 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
       "select count(*)::text as n from risk_authorization",
     );
     expect(grants.rows[0]?.n).toBe("1");
+    // The signer records its signature through the authorizer; stand in for that here.
+    await box.db.query(
+      `update risk_authorization set signer_status = 'signed', signature = intent_id || ':sig'
+       where intent_id in (select id from risk_reservation where purpose = 'entry')`,
+    );
     await box.db.query(
       `insert into cash_entry
          (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)

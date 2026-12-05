@@ -25,6 +25,7 @@ import {
   startAuthorizer,
 } from "./authorizer.js";
 import { serviceExposureConfig } from "./exposure.js";
+import { startIsolatedSigner } from "./signer.js";
 import { TOKEN_PROGRAM_ID } from "./pda.js";
 import { buildDryRunSwap } from "./swapReview.js";
 
@@ -63,6 +64,21 @@ function buyMessage(wallet: string, mint: string): Uint8Array {
     quotedOut: 1_000_000,
     slippageBps: 50,
     side: "buy",
+  });
+}
+
+function sellMessage(wallet: string, mint: string): Uint8Array {
+  const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
+  return buildDryRunSwap({
+    wallet: decodeBase58(wallet),
+    inputMint: decodeBase58(mint),
+    outputMint: decodeBase58(WSOL),
+    inputTokenProgram: tokenProgram,
+    outputTokenProgram: tokenProgram,
+    inAmount: 1_000_000,
+    quotedOut: 1_000_000,
+    slippageBps: 50,
+    side: "sell",
   });
 }
 
@@ -181,7 +197,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
 
   it("runs admission, funding, settlement, and a later enrollment under the shipped roles", async () => {
     const box = await fresh("fomo_p37_life");
-    const { wallet } = walletKey();
+    const { wallet, privateKey } = walletKey();
     const funded = {
       getBalanceLamports: () => Promise.resolve(5_000_000),
       getBalance: () => Promise.resolve({ lamports: 5_000_000, slot: 9 }),
@@ -196,6 +212,46 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       feeFunding: funded,
     });
     closers.push(() => authorizer.close());
+    const lifeSigner = await startIsolatedSigner({
+      token: "st",
+      authorizerUrl: authorizer.url,
+      authorizerToken: "at",
+      privateKey,
+      signerWallet: wallet,
+      resolver: { load: () => Promise.resolve(null) },
+    });
+    closers.push(() => lifeSigner.close());
+    const signWith = async (intentId: string, message: Uint8Array): Promise<string> => {
+      const response = await fetch(`${lifeSigner.url}/sign`, {
+        method: "POST",
+        headers: { authorization: "Bearer st", "content-type": "application/json" },
+        body: JSON.stringify({
+          intentId,
+          txMessageBase64: Buffer.from(message).toString("base64"),
+        }),
+      });
+      const body = (await response.json()) as { signature: string | null };
+      expect(body.signature).toBeTruthy();
+      return body.signature ?? "";
+    };
+    // The settlement event is the signature of the authorized exit, recorded by the authorizer.
+    const exitSigned = async (mint: string): Promise<string> => {
+      const intentId = `exit:${mint}`;
+      const issued = await post(`${authorizer.url}/authorize`, {
+        intentId,
+        mint,
+        purpose: "exit",
+        txMessageBase64: Buffer.from(sellMessage(wallet, mint)).toString("base64"),
+        wallet,
+        reservationUsd: 0,
+      });
+      expect(issued.ok).toBe(true);
+      return signWith(intentId, sellMessage(wallet, mint));
+    };
+    const authorizerStore = createPostgresAuthorizationStore(box.auth);
+    // The authorizer's own view: bankroll less what it counts as committed.
+    const authorizerSpendable = async (): Promise<number> =>
+      1000 - (await authorizerStore.reservedTotal());
     const previous = process.env["EXECUTION_DOMAIN"];
     process.env["EXECUTION_DOMAIN"] = "simulated:alpha";
     const configured = serviceExposureConfig();
@@ -228,6 +284,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     });
     expect(denied).toEqual({ ok: false, reason: "entry_deadline_missing" });
     expect(issued.ok).toBe(true);
+    await signWith(opened.runId, buyMessage(wallet, MINTS[0] ?? ""));
     const domain = await box.db.query<{ execution_domain: string; slot: string | null }>(
       "select execution_domain, fee_slot::text as slot from risk_reservation r join risk_authorization a on a.intent_id = r.id where r.id = $1",
       [opened.runId],
@@ -257,6 +314,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     });
     expect(await settleSimulatedFills(box.exec, new Date())).toBe(1);
     expect(await spendable(box.db, opened.runId)).toBe(980);
+    expect(await authorizerSpendable()).toBe(980);
     await box.db.query(
       `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
        values ($1,'execution',$2,'requested','close_requested',now())
@@ -284,6 +342,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
         ready: true,
       });
       expect(result.ok).toBe(true);
+      await signWith(run.runId, buyMessage(wallet, mint));
       await recordFillInventory(box.exec, {
         mint,
         runId: run.runId,
@@ -298,16 +357,28 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     };
 
     const fullLoss = await book(MINTS[1] ?? "", "loss");
+    await expect(
+      settleSimulatedExit(box.exec, {
+        intentId: fullLoss,
+        eventId: "exit-loss",
+        proceeds: 1_000_000,
+        fee: 0,
+        quantity: 10,
+      }),
+    ).rejects.toThrow(/signed exit/);
+    const lossExit = await exitSigned(MINTS[1] ?? "");
     expect(
       await settleSimulatedExit(box.exec, {
         intentId: fullLoss,
-        eventId: "exit-loss",
+        eventId: lossExit,
         proceeds: 15,
         fee: 3,
         quantity: 10,
       }),
     ).toBe(true);
     expect(await spendable(box.db, fullLoss)).toBe(992);
+    // 980 for the still-open first holding, less the $8 loss: the authorizer counts it.
+    expect(await authorizerSpendable()).toBe(972);
     const again = createPool(
       (() => {
         const url = new URL(databaseUrl ?? "");
@@ -321,41 +392,48 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     expect(
       await settleSimulatedExit(again, {
         intentId: fullLoss,
-        eventId: "exit-loss",
+        eventId: lossExit,
         proceeds: 15,
         fee: 3,
         quantity: 10,
       }),
     ).toBe(false);
     expect(await spendable(box.db, fullLoss)).toBe(992);
+    expect(await authorizerSpendable()).toBe(972);
     const proceeds = await box.db.query(
-      "select 1 from cash_entry where chain_event_id = 'exit-loss' and kind = 'proceeds'",
+      "select 1 from cash_entry where chain_event_id = $1 and kind = 'proceeds'",
+      [lossExit],
     );
     expect(proceeds.rowCount).toBe(1);
 
     const fullGain = await book(MINTS[2] ?? "", "gain");
+    const gainExit = await exitSigned(MINTS[2] ?? "");
     expect(
       await settleSimulatedExit(box.exec, {
         intentId: fullGain,
-        eventId: "exit-gain",
+        eventId: gainExit,
         proceeds: 30,
         fee: 2,
         quantity: 10,
       }),
     ).toBe(true);
     expect(await spendable(box.db, fullGain)).toBe(1008);
+    expect(await authorizerSpendable()).toBe(980);
 
     const partial = await book(MINTS[3] ?? "", "part");
+    const partExit = await exitSigned(MINTS[3] ?? "");
     expect(
       await settleSimulatedExit(box.exec, {
         intentId: partial,
-        eventId: "exit-part",
+        eventId: partExit,
         proceeds: 8,
         fee: 2,
         quantity: 4,
       }),
     ).toBe(true);
     expect(await spendable(box.db, partial)).toBe(986);
+    // Two open $20 holdings, the realized -$8 and +$8, and the partial's +$6.
+    expect(await authorizerSpendable()).toBe(966);
     const qty = await box.db.query<{ quantity: number }>(
       "select quantity::float as quantity from owner_position where mint = $1",
       [MINTS[3]],

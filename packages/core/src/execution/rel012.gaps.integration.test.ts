@@ -207,6 +207,7 @@ describe.skipIf(!databaseUrl)("REL-012 review gaps", () => {
     await db.query("grant select, insert on risk_reservation to fomo_auth_gap");
     await db.query("grant select, insert, update on risk_authorization to fomo_auth_gap");
     await db.query("grant select on frozen_enrollment to fomo_auth_gap");
+    await db.query("grant select on risk_reservation_audit to fomo_auth_gap");
     const enrolledAt = new Date();
     await db.query(
       `insert into frozen_enrollment

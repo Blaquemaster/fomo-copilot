@@ -261,6 +261,13 @@ describe.skipIf(!databaseUrl)("REL-010 corrections", () => {
        values ($1,$2,'entry',20,$3)`,
       [runId, waveMint, at(81_000)],
     );
+    await db.query(
+      `insert into risk_authorization
+         (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at,
+          created_at, signer_status, signature)
+       values ($1, $1, 'fixture-' || $1, 'fixture-wallet', '', 5, 0, now(), now(), 'signed', $2)`,
+      [runId, signature.rows[0]?.sig ?? ""],
+    );
     await recordFillInventory(db, {
       mint: waveMint,
       runId,

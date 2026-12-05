@@ -535,6 +535,14 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
        values ('exec:candidate:wave',$1,'entry',5,$2,'wave-settled')`,
       [waveMint, waveNow],
     );
+    // The settled one was signed; the signer records that through the authorizer.
+    await pool.query(
+      `insert into risk_authorization
+         (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at,
+          created_at, signer_status, signature)
+       values ($1, $1, 'fixture-' || $1, 'fixture-wallet', '', 5, 0, now(), now(), 'signed', $2)`,
+      ["exec:candidate:wave", "wave-sig"],
+    );
     await pool.query(
       `insert into risk_reservation
          (id, mint, purpose, amount, created_at, account)
