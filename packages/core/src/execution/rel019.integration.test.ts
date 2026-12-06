@@ -49,9 +49,7 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
     await admin.end();
   });
 
-  async function setup(
-    name: string,
-  ): Promise<{
+  async function setup(name: string): Promise<{
     db: pg.Pool;
     w1: pg.Pool;
     w2: pg.Pool;
@@ -302,7 +300,10 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
        values ($1, $2, 'post_graduation', 'wallet', 'pass', 'r19', false, false, $1)`,
       [at, mint],
     );
-    await db.query("select qualify_run('r19-screen-run', 'solana', $1, $2, '2026-11-28.3', 'post_graduation')", [mint, at]);
+    await db.query(
+      "select qualify_run('r19-screen-run', 'solana', $1, $2, '2026-11-28.3', 'post_graduation')",
+      [mint, at],
+    );
     const now = new Date();
     const leg = (inAmount: string, outAmount: string) => ({
       inAmount,
@@ -315,9 +316,16 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
     const provider = {
       quote: () => Promise.resolve(null),
       entry: () =>
-        Promise.resolve({ reference: leg("1000000000", "150000000"), order: leg("133200000", "7000000"), provider: "stub" }),
+        Promise.resolve({
+          reference: leg("1000000000", "150000000"),
+          order: leg("133200000", "7000000"),
+          provider: "stub",
+        }),
     };
-    await expect(runEntryQuoteOnce(screen, provider, new Date())).resolves.toEqual({ recorded: 1, refused: 0 });
+    await expect(runEntryQuoteOnce(screen, provider, new Date())).resolves.toEqual({
+      recorded: 1,
+      refused: 0,
+    });
     const recorded = await db.query<{ kind: string; recorded_by: string; in_amount: string }>(
       "select kind, recorded_by, in_amount from reference_quote order by kind",
     );
@@ -326,9 +334,14 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
       { kind: "reference", recorded_by: SCREEN, in_amount: "1000000000" },
     ]);
     // A fresh order is not re-requested while unused...
-    await expect(runEntryQuoteOnce(screen, provider, new Date())).resolves.toEqual({ recorded: 0, refused: 0 });
+    await expect(runEntryQuoteOnce(screen, provider, new Date())).resolves.toEqual({
+      recorded: 0,
+      refused: 0,
+    });
     // ...but once an authorization is bound to it, the next entry gets its own order.
-    const order = await db.query<{ id: string }>("select id from reference_quote where kind = 'order'");
+    const order = await db.query<{ id: string }>(
+      "select id from reference_quote where kind = 'order'",
+    );
     await db.query(
       `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
        values ('r19-other-domain', $1, 'entry', 5, now(), 'acct')`,
@@ -339,6 +352,9 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
        values ('r19-other-domain', 'r19-other-domain', 'h', 'acct', 'a', 133200000, 5000, now() + interval '1 minute', now(), $1)`,
       [order.rows[0]?.id],
     );
-    await expect(runEntryQuoteOnce(screen, provider, new Date())).resolves.toEqual({ recorded: 1, refused: 0 });
+    await expect(runEntryQuoteOnce(screen, provider, new Date())).resolves.toEqual({
+      recorded: 1,
+      refused: 0,
+    });
   }, 120_000);
 });

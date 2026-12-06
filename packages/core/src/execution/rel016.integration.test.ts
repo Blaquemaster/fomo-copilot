@@ -471,7 +471,10 @@ describe.skipIf(!databaseUrl)(
       const quotedMint = encodeBase58(accountFromLabel("rel019-quoted-mint"));
       // The older run has no quotes (for example the quote service got no route for it).
       await admitQualifiedCandidate(box.db, { mint: waiting, at: new Date(Date.now() - 186_000) });
-      await admitQualifiedCandidate(box.db, { mint: quotedMint, at: new Date(Date.now() - 183_000) });
+      await admitQualifiedCandidate(box.db, {
+        mint: quotedMint,
+        at: new Date(Date.now() - 183_000),
+      });
       await recordTestEntryQuotes(box.exec, { mints: [quotedMint] });
       const first = await runExecutorPass(box.exec, { now: new Date(), clients });
       expect(first.mint).toBe(quotedMint);

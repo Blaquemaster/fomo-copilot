@@ -526,7 +526,12 @@ export async function runExecutorOnce(
   // reference it was sized from, and sizes from that same reference. There is no fallback: no
   // seeding, no cached price, no fixed size. A missing quote does not return early: the run
   // must still reach its deadline handling, so it cannot wedge the entry queue.
-  type PricedOrder = { order_id: string; order_in: string; order_out: string; reference_out: string };
+  type PricedOrder = {
+    order_id: string;
+    order_in: string;
+    order_out: string;
+    reference_out: string;
+  };
   const boundOrder = await pool.query<PricedOrder>(
     `select o.id as order_id, o.in_amount as order_in, o.out_amount as order_out,
             r.out_amount as reference_out
