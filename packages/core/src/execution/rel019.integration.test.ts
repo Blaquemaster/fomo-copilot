@@ -325,5 +325,20 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
       { kind: "order", recorded_by: SCREEN, in_amount: "133200000" },
       { kind: "reference", recorded_by: SCREEN, in_amount: "1000000000" },
     ]);
+    // A fresh order is not re-requested while unused...
+    await expect(runEntryQuoteOnce(screen, provider, new Date())).resolves.toEqual({ recorded: 0, refused: 0 });
+    // ...but once an authorization is bound to it, the next entry gets its own order.
+    const order = await db.query<{ id: string }>("select id from reference_quote where kind = 'order'");
+    await db.query(
+      `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
+       values ('r19-other-domain', $1, 'entry', 5, now(), 'acct')`,
+      [mint],
+    );
+    await db.query(
+      `insert into risk_authorization (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at, created_at, order_quote_id)
+       values ('r19-other-domain', 'r19-other-domain', 'h', 'acct', 'a', 133200000, 5000, now() + interval '1 minute', now(), $1)`,
+      [order.rows[0]?.id],
+    );
+    await expect(runEntryQuoteOnce(screen, provider, new Date())).resolves.toEqual({ recorded: 1, refused: 0 });
   }, 120_000);
 });

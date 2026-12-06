@@ -1478,10 +1478,13 @@ export async function runEntryQuoteOnce(
        and not exists (
          select 1 from risk_authorization a where a.intent_id = q.run_id and a.signature is not null
        )
+       -- A fresh order already bound to another authorization does not count: each entry
+       -- (for example another execution domain on the same mint) needs its own order.
        and not exists (
          select 1 from reference_quote o
          where o.kind = 'order' and o.output_mint = q.mint
            and o.request_at >= clock_timestamp() - interval '10 seconds'
+           and not exists (select 1 from risk_authorization a where a.order_quote_id = o.id)
        )`,
     [now, ENTRY_DEADLINE_MS],
   );
