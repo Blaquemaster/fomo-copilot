@@ -1310,7 +1310,7 @@ if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
 fi
 
 echo "stack-c and stack-e against the candidate image"
-stack_image=$(compose images -q screener)
+stack_image="${image:-$(compose images -q screener)}"
 test -n "$stack_image"
 compose exec -T postgres psql -U fomo -d postgres -c "drop database if exists fomo_stack" || true
 compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "create database fomo_stack"
