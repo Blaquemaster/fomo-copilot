@@ -194,9 +194,9 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
       `insert into cash_entry (run_id, intent_id, kind, amount, note, recorded_at)
        values ('pos-h', 'pos-h', 'attempt', 0, 'held', now())`,
     );
-    await box.exec.query(
-      "update execution_checkpoint set worker_id = 'w2' where intent_id = 'ent-u'",
-    );
+    await expect(
+      box.exec.query("update execution_checkpoint set worker_id = 'w2' where intent_id = 'ent-u'"),
+    ).rejects.toThrow(/permission denied/);
     await box.exec.query(
       "insert into owner_position (mint, reserved, observed_at) values ('NewMint', 5, now())",
     );
@@ -220,7 +220,7 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
         `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
          values ('ent-u', 'submitted', 'w2', 'none', now())`,
       ),
-    ).rejects.toThrow(/cannot assert an outcome/);
+    ).rejects.toThrow(/permission denied|cannot assert an outcome/);
     await expect(
       box.exec.query(
         `insert into execution_checkpoint (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
@@ -236,13 +236,15 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
       box.exec.query(
         "update execution_checkpoint set worker_id = 'thief' where intent_id = 'ent-u'",
       ),
-    ).rejects.toThrow(/live lease/);
+    ).rejects.toThrow(/permission denied|live lease/);
     const before = await box.db.query<{ at: Date }>(
       "select recorded_at as at from cash_entry where intent_id = 'pos-h' and kind = 'fill'",
     );
-    await box.exec.query(
-      "update execution_checkpoint set recorded_at = now() - interval '3 hours' where intent_id = 'ent-u'",
-    );
+    await expect(
+      box.exec.query(
+        "update execution_checkpoint set recorded_at = now() - interval '3 hours' where intent_id = 'ent-u'",
+      ),
+    ).rejects.toThrow(/permission denied/);
     const after = await box.db.query<{ at: Date }>(
       "select recorded_at as at from cash_entry where intent_id = 'pos-h' and kind = 'fill'",
     );
@@ -325,6 +327,26 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
                now() - interval '6 minutes', 'v3', '2026-11-28.3', true)`,
     );
     expect(await fill("ent-late", 130, 120, "now()")).toBe("late_quote");
+    await entry(box.db, { id: "ent-grace", mint: "MintGrace", signed: true, minOut: 1 });
+    await box.db.query(
+      `insert into frozen_enrollment
+         (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
+       values ('ent-grace', 'MintGrace', 'wallet', 'post_graduation',
+               clock_timestamp() - interval '4 minutes',
+               clock_timestamp() - interval '1 minute',
+               clock_timestamp() - interval '1 second', 'v3', '2026-11-28.3', true)`,
+    );
+    expect(await fill("ent-grace", 10, 2, "clock_timestamp() - interval '2 seconds'")).toBe(
+      "late_quote",
+    );
+    const kept = await box.db.query<{ modeled: Date }>(
+      `select modeled_fill_at as modeled from cash_entry where intent_id = 'ent-a' and kind = 'fill'`,
+    );
+    await box.db.query("select book_simulated_holding('ent-a')");
+    const afterBook = await box.db.query<{ modeled: Date }>(
+      `select modeled_fill_at as modeled from cash_entry where intent_id = 'ent-a' and kind = 'fill'`,
+    );
+    expect(afterBook.rows[0]?.modeled.toISOString()).toBe(kept.rows[0]?.modeled.toISOString());
     expect(
       (await box.db.query("select 1 from cash_entry where intent_id = 'ent-late'")).rowCount,
     ).toBe(0);

@@ -627,19 +627,35 @@ describe.skipIf(!databaseUrl)(
         ),
       ).rejects.toThrow(/permission denied/);
       const beforeDue = new Date(at.getTime() + 20_000);
-      process.env["WORKER_ID"] = "worker-a";
+      const otherRole = "fomo_exec_r16b";
+      await admin.query(`
+        do $$ begin
+          if not exists (select 1 from pg_roles where rolname = '${otherRole}') then
+            create role ${otherRole} login password 'other-password';
+          end if;
+        end $$
+      `);
+      const otherUrl = new URL(databaseUrl ?? "");
+      otherUrl.pathname = "/fomo_r16_flow";
+      otherUrl.username = otherRole;
+      otherUrl.password = "other-password";
+      await box.db.query(`grant connect on database fomo_r16_flow to ${otherRole}`);
+      await box.db.query(`grant usage on schema public to ${otherRole}`);
+      for (const statement of roleStatements("fomo_exec")) {
+        await box.db.query(statement.replaceAll("fomo_exec", otherRole));
+      }
+      const other = createPool(otherUrl.toString());
+      pools.push(other);
       const scheduled = await runExecutorOnce(box.exec, { now: beforeDue, clients });
       expect(scheduled.state).toBe("scheduled");
-      process.env["WORKER_ID"] = "worker-b";
-      expect((await runExecutorOnce(box.exec, { now: beforeDue, clients })).state).toBe("idle");
+      expect((await runExecutorOnce(other, { now: beforeDue, clients })).state).toBe("idle");
       await box.db.query(
         "update execution_claim set leased_until = now() - interval '1 second' where intent_id = $1",
         [runId],
       );
-      const reclaimed = await runExecutorOnce(box.exec, { now: beforeDue, clients });
+      const reclaimed = await runExecutorOnce(other, { now: beforeDue, clients });
       expect(reclaimed.state).toBe("scheduled");
       expect(reclaimed.mint).toBe(mint);
-      process.env["WORKER_ID"] = "worker-a";
       expect((await runExecutorOnce(box.exec, { now: beforeDue, clients })).state).toBe("idle");
       const still = await box.db.query<{ t0: Date }>(
         "select t0 from frozen_enrollment where id = $1",
@@ -651,11 +667,9 @@ describe.skipIf(!databaseUrl)(
         [mint],
       );
       expect(parked.rowCount).toBe(0);
-      process.env["WORKER_ID"] = "worker-b";
-      const signed = await runExecutorOnce(box.exec, { now: new Date(), clients });
+      const signed = await runExecutorOnce(other, { now: new Date(), clients });
       expect(signed.state).toBe("submission_boundary_held");
       expect(signed.submit).toBe(false);
-      delete process.env["WORKER_ID"];
       // The fill comes from the quote service. The executor cannot record one.
       await expect(
         recordFillInventory(box.exec, {

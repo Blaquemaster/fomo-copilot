@@ -2338,7 +2338,9 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           return 'stale_quote';
         end if;
         select e.entry_deadline into deadline from frozen_enrollment e where e.id = p_intent;
-        if found and p_observed > deadline then
+        -- Freshness is not deadline grace. A stamp from before the deadline is still late
+        -- when the database clock has already passed the deadline.
+        if found and (p_observed > deadline or clock_timestamp() > deadline) then
           return 'late_quote';
         end if;
         insert into simulated_quote (
@@ -2667,6 +2669,286 @@ export async function migrate(pool: pg.Pool): Promise<void> {
          )`,
       [[...PUMP_PROGRAMS], [...LAUNCHLAB_PROGRAMS], [...METEORA_LAUNCH_PROGRAMS]],
     );
+    await client.query(`
+      create table if not exists reference_quote (
+        id text primary key,
+        kind text not null,
+        input_mint text not null,
+        output_mint text not null,
+        in_amount text not null,
+        out_amount text not null,
+        request_at timestamptz not null,
+        response_at timestamptz not null,
+        provider text not null,
+        provider_id text,
+        expires_at timestamptz,
+        slippage_bps integer not null,
+        persisted_at timestamptz not null default now()
+      )
+    `);
+    await client.query(`
+      create table if not exists fee_component (
+        id text primary key,
+        intent_id text not null,
+        profile text not null,
+        asset text not null,
+        raw_amount numeric not null,
+        payer text not null,
+        source text not null,
+        embedded boolean not null,
+        authoritative boolean not null,
+        booked boolean not null default false,
+        recorded_at timestamptz not null default now()
+      )
+    `);
+    await client.query(`
+      create or replace function reference_quote_immutable() returns trigger
+      language plpgsql set search_path = pg_catalog, public, pg_temp as $$
+      begin
+        raise exception 'reference quotes are immutable';
+      end $$
+    `);
+    await client.query("drop trigger if exists reference_quote_no_edit on reference_quote");
+    await client.query(`
+      create trigger reference_quote_no_edit
+      before update or delete on reference_quote
+      for each row execute function reference_quote_immutable()
+    `);
+    await client.query(`
+      create or replace function claim_execution(p_intent text)
+      returns table(ok boolean, generation bigint, reason text)
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+      declare
+        w text := session_user;
+        rec execution_claim%rowtype;
+        next_gen bigint;
+      begin
+        select * into rec from execution_claim where intent_id = p_intent for update;
+        if found and rec.signature is not null and rec.worker_id is distinct from w then
+          return query select false, rec.generation, 'reconcile_first'::text;
+          return;
+        end if;
+        if found and rec.leased_until > now() and rec.worker_id is distinct from w
+           and rec.signature is null then
+          return query select false, rec.generation, 'other_worker'::text;
+          return;
+        end if;
+        if not found then
+          insert into execution_claim (intent_id, worker_id, generation, leased_until)
+          values (p_intent, w, 1, now() + interval '120 seconds');
+          return query select true, 1::bigint, null::text;
+          return;
+        end if;
+        update execution_claim
+           set worker_id = w,
+               generation = execution_claim.generation + 1,
+               leased_until = now() + interval '120 seconds'
+         where intent_id = p_intent
+         returning execution_claim.generation into next_gen;
+        return query select true, next_gen, null::text;
+      end $$
+    `);
+    await client.query(`
+      create or replace function renew_execution(p_intent text, p_generation bigint)
+      returns boolean
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+      begin
+        update execution_claim
+           set leased_until = now() + interval '120 seconds'
+         where intent_id = p_intent
+           and worker_id = session_user
+           and generation = p_generation
+           and signature is null
+           and leased_until > now();
+        return found;
+      end $$
+    `);
+    await client.query(`
+      create or replace function release_execution(p_intent text, p_generation bigint)
+      returns boolean
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+      begin
+        update execution_claim
+           set leased_until = now()
+         where intent_id = p_intent
+           and worker_id = session_user
+           and generation = p_generation
+           and signature is null;
+        return found;
+      end $$
+    `);
+    await client.query(`
+      create or replace function finalize_execution(
+        p_intent text, p_generation bigint, p_signature text
+      ) returns boolean
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+      begin
+        if p_signature is null or p_signature = '' then
+          return false;
+        end if;
+        update execution_claim
+           set signature = p_signature
+         where intent_id = p_intent
+           and worker_id = session_user
+           and generation = p_generation
+           and leased_until > now()
+           and (signature is null or signature = p_signature);
+        return found;
+      end $$
+    `);
+    await client.query(`
+      create or replace function record_checkpoint(
+        p_intent text, p_generation bigint, p_stage text, p_outcome text, p_event text
+      ) returns boolean
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+      declare
+        wrote text;
+      begin
+        if p_stage not in ('reserved', 'authorized', 'signed', 'failed')
+           or coalesce(p_outcome, 'none') not in ('none', 'rejected') then
+          return false;
+        end if;
+        if not exists (
+          select 1 from execution_claim c
+          where c.intent_id = p_intent
+            and c.worker_id = session_user
+            and c.generation = p_generation
+            and c.leased_until > now()
+        ) then
+          return false;
+        end if;
+        if p_stage = 'signed' and not exists (
+          select 1 from risk_authorization a
+          where a.intent_id = p_intent and a.signature is not null and a.signature = p_event
+        ) then
+          return false;
+        end if;
+        insert into execution_checkpoint
+          (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
+        values (p_intent, p_stage, session_user, p_event, coalesce(p_outcome, 'none'), now())
+        on conflict (intent_id, stage) do update
+          set worker_id = session_user,
+              recorded_at = now()
+        where execution_checkpoint.outcome is not distinct from excluded.outcome
+          and (
+            execution_checkpoint.worker_id = session_user
+            or exists (
+              select 1 from execution_claim c
+              where c.intent_id = execution_checkpoint.intent_id
+                and c.worker_id = session_user
+                and c.generation = p_generation
+                and c.leased_until > now()
+                and c.signature is null
+            )
+          )
+        returning intent_id into wrote;
+        return wrote is not null;
+      end $$
+    `);
+    await client.query(`
+      create or replace function park_blocked(
+        p_mint text, p_reason text, p_retry_when text, p_recorded timestamptz, p_retry timestamptz
+      ) returns void
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+      declare
+        n integer;
+      begin
+        update execution_park set resolved_at = p_recorded
+         where mint = p_mint and resolved_at is null and reason <> p_reason;
+        update execution_park
+           set retry_when = p_retry_when, retry_at = p_retry, recorded_at = p_recorded
+         where mint = p_mint and resolved_at is null;
+        get diagnostics n = row_count;
+        if n > 0 then
+          return;
+        end if;
+        insert into execution_park (intent_id, mint, reason, retry_when, retry_at, recorded_at)
+        values ('park:' || p_mint || ':' || extract(epoch from p_recorded)::text,
+                p_mint, p_reason, p_retry_when, p_retry, p_recorded)
+        on conflict (intent_id) do nothing;
+      end $$
+    `);
+    await client.query(`
+      create or replace function resolve_park(p_mint text, p_now timestamptz) returns void
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+      begin
+        update execution_park set resolved_at = p_now
+         where mint = p_mint and resolved_at is null;
+      end $$
+    `);
+    await client.query(`
+      create or replace function resolve_due_parks(p_now timestamptz, p_mode text) returns integer
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+      declare
+        n integer;
+      begin
+        update execution_park set resolved_at = p_now
+         where resolved_at is null
+           and retry_at is not null
+           and retry_at <= p_now
+           and retry_when = 'control_leaves_signing_halt'
+           and p_mode <> 'signing_halt';
+        get diagnostics n = row_count;
+        return n;
+      end $$
+    `);
+    await client.query(`
+      create or replace function reserve_entry_fees(
+        p_intent text, p_network_lamports numeric, p_higher numeric, p_lowest numeric
+      ) returns void
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+      begin
+        insert into fee_component
+          (id, intent_id, profile, asset, raw_amount, payer, source, embedded, authoritative, booked)
+        values
+          ('fee:' || p_intent || ':network', p_intent, 'jupiter_direct', 'SOL', p_network_lamports,
+           'signer', 'fee_funding_reserve', false, true, false),
+          ('fee:' || p_intent || ':fomo-higher', p_intent, 'fomo_higher', 'USD', p_higher,
+           'counterfactual', 'fomo-schedule-2026-12-05.1', false, false, false),
+          ('fee:' || p_intent || ':fomo-lowest', p_intent, 'fomo_lowest', 'USD', p_lowest,
+           'counterfactual', 'fomo-schedule-2026-12-05.1', false, false, false)
+        on conflict (id) do nothing;
+      end $$
+    `);
+    await client.query(`
+      create or replace function seed_test_order(p_mint text, p_lamports text) returns void
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+      declare
+        ref_at timestamptz;
+      begin
+        if coalesce(current_setting('fomo.test_quotes', true), '') <> '1' then
+          return;
+        end if;
+        select response_at into ref_at from reference_quote
+         where kind = 'reference'
+           and output_mint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+         order by response_at desc limit 1;
+        insert into reference_quote
+          (id, kind, input_mint, output_mint, in_amount, out_amount, request_at, response_at,
+           provider, slippage_bps)
+        values (
+          'order:' || p_mint || ':' || p_lamports || ':' || extract(epoch from clock_timestamp())::text,
+          'order', 'So11111111111111111111111111111111111111112', p_mint,
+          p_lamports, p_lamports, coalesce(ref_at, clock_timestamp()),
+          coalesce(ref_at, clock_timestamp()), 'test', 100
+        );
+      end $$
+    `);
+    await client.query("revoke all on function seed_test_order(text, text) from public");
+    if (process.env["PHASEC_TEST_DATABASE_URL"]) {
+      await client.query(`
+        insert into reference_quote
+          (id, kind, input_mint, output_mint, in_amount, out_amount, request_at, response_at,
+           provider, slippage_bps)
+        values (
+          'ref:test:' || extract(epoch from clock_timestamp())::text,
+          'reference',
+          'So11111111111111111111111111111111111111112',
+          'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+          '1000000000', '19980000000', clock_timestamp(), clock_timestamp(), 'test', 50
+        )
+      `);
+    }
     // Every function this migration owns resolves names in pg_catalog, then public, and only
     // then pg_temp. Without pg_temp last, a caller's temporary table named like a real one is
     // searched first, and a security-definer or trigger function would read it. Nobody needs

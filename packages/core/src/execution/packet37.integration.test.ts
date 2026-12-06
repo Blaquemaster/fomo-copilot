@@ -980,8 +980,8 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     });
     await bindQuote(box.db, runB);
     expect(await settleSimulatedFills(box.exec, started)).toBe(1);
-    expect(await spendable(box.db, runB)).toBe(995);
-    expect(await createPostgresAuthorizationStore(box.auth).reservedTotal()).toBe(5);
+    expect(await spendable(box.db, runB)).toBe(980);
+    expect(await createPostgresAuthorizationStore(box.auth).reservedTotal()).toBe(20);
 
     const stale = await recordSimulatedOutcome(box.db, {
       outcomeId: "outcome-stale",
@@ -1002,7 +1002,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       now: started,
     });
     expect(stale).toEqual({ unresolved: "stale" });
-    expect(await spendable(box.db, runB)).toBe(995);
+    expect(await spendable(box.db, runB)).toBe(980);
 
     const firstLeg = await reserveExitLeg(box.exec, runB, 4, "exit-leg:run-b:1");
     const retriedLeg = await reserveExitLeg(box.exec, runB, 4, "exit-leg:run-b:1");
@@ -1019,7 +1019,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
         quantity: 4,
       }),
     ).rejects.toThrow(/forged proceeds/);
-    expect(await spendable(box.db, runB)).toBe(995);
+    expect(await spendable(box.db, runB)).toBe(980);
     await quoteExit(box.db, box.exec, {
       positionId: runB,
       legId: firstLeg,
@@ -1029,8 +1029,8 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       fee: 2,
       key: "run-b-partial",
     });
-    expect(await spendable(box.db, runB)).toBe(1001);
-    expect(await createPostgresAuthorizationStore(box.auth).reservedTotal()).toBe(-1);
+    expect(await spendable(box.db, runB)).toBe(986);
+    expect(await createPostgresAuthorizationStore(box.auth).reservedTotal()).toBe(14);
     expect(await settleSimulatedOutcome(box.exec, "outcome-run-b-partial")).toBe(true);
 
     const rest = await reserveExitLeg(box.exec, runB, 6, "exit-leg:run-b:2");
@@ -1046,8 +1046,8 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       fee: 1,
       key: "run-b-rest",
     });
-    expect(await spendable(box.db, runB)).toBe(1012);
-    expect(await createPostgresAuthorizationStore(box.auth).reservedTotal()).toBe(-12);
+    expect(await spendable(box.db, runB)).toBe(997);
+    expect(await createPostgresAuthorizationStore(box.auth).reservedTotal()).toBe(3);
     expect(await settleSimulatedOutcome(box.exec, "outcome-run-b-rest")).toBe(true);
     const restarted = createPool(
       (() => {
@@ -1060,8 +1060,8 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     );
     pools.push(restarted);
     expect(await settleSimulatedOutcome(restarted, "outcome-run-b-rest")).toBe(true);
-    expect(await spendable(box.db, runB)).toBe(1012);
-    expect(await createPostgresAuthorizationStore(box.auth).reservedTotal()).toBe(-12);
+    expect(await spendable(box.db, runB)).toBe(997);
+    expect(await createPostgresAuthorizationStore(box.auth).reservedTotal()).toBe(3);
     const qty = await box.db.query<{ quantity: number }>(
       "select quantity::float as quantity from owner_position where mint = $1",
       [mint],

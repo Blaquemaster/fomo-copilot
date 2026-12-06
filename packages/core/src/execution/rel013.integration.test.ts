@@ -338,7 +338,7 @@ describe.skipIf(!databaseUrl)("REL-013 acceptance corrections (packet 36)", () =
     const exitRun = `exit:${mint}`;
     await db.query(
       `insert into execution_claim (intent_id, worker_id, generation, leased_until)
-       values ($1, 'worker-a', 1, now() + interval '95 seconds')`,
+       values ($1, session_user, 1, now() + interval '95 seconds')`,
       [exitRun],
     );
     // Less than 30s elapsed is still renewed: a timer tick a few ms early must not skip.

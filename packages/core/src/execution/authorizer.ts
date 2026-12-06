@@ -4,7 +4,9 @@ import { timingSafeEqual } from "node:crypto";
 import type pg from "pg";
 
 import { ENTRY_DEADLINE_MS, ENTRY_DUE_MS } from "./entryWindow.js";
+import { sizeEntryLamports } from "./entrySizing.js";
 import { exposureKey, PRIMARY_CLUSTER, PRIMARY_EXECUTION_DOMAIN } from "./exposure.js";
+import { fomoFeeUsd } from "../phasec/quote.js";
 import { LIVE_FEE_RESERVE_LAMPORTS, type FeeFundingRpc } from "./feeFunding.js";
 import { readRiskMode, type RiskMode } from "./ledger.js";
 import { hashMessage } from "./message.js";
@@ -104,6 +106,12 @@ export interface AuthorizationStore {
   configuredAccount?(): string | null;
   /** Qualification for this run, when the admission path recorded one. */
   qualificationFor?(runId: string): Promise<{ mint: string; policy: string } | null>;
+  /**
+   * Lamports authorized for a new entry, taken from the latest fresh SOL→USDC reference
+   * quote. Null when that quote is missing, stale, or not USDC. The executor does not
+   * supply this number.
+   */
+  boundEntryLamports?(): Promise<number | null>;
 }
 
 export function issueAuthorization(
@@ -240,6 +248,11 @@ export async function authorizeIntent(
     // The frozen schedule enters at T0+180s. Before that the run is scheduled, not signable,
     // whatever the executor's clock says. Nothing is reserved.
     if (entryDue !== null && input.at < entryDue) return { ok: false, reason: "entry_not_due" };
+    if (store.boundEntryLamports) {
+      const lamports = await store.boundEntryLamports();
+      if (lamports === null) return { ok: false, reason: "reference_quote_missing" };
+      if (reviewed.terms.inAmount !== lamports) return { ok: false, reason: "size_mismatch" };
+    }
   }
   const issued = issueAuthorization(control, await store.reservedTotal(input.intentId), {
     ...input,
@@ -646,6 +659,23 @@ export function createPostgresAuthorizationStore(
       );
       return Number(result.rows[0]?.total ?? "0");
     },
+    async boundEntryLamports() {
+      const quote = await pool.query<{ out_amount: string }>(
+        `select out_amount from reference_quote
+         where kind = 'reference'
+           and input_mint = 'So11111111111111111111111111111111111111112'
+           and output_mint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+           and response_at >= clock_timestamp() - interval '15 seconds'
+           and (expires_at is null or expires_at > clock_timestamp())
+         order by response_at desc
+         limit 1`,
+      );
+      const atoms = quote.rows[0]?.out_amount;
+      if (!atoms) return null;
+      const lamports = sizeEntryLamports({ usdcAtomsOut: atoms });
+      if (lamports === null || lamports > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+      return Number(lamports);
+    },
     async save(input) {
       const client = await pool.connect();
       const values = [
@@ -723,6 +753,14 @@ export function createPostgresAuthorizationStore(
              where intent_id = $1 and reservation_id = $2`,
             values,
           );
+          if (input.reservation.purpose === "entry") {
+            await client.query("select reserve_entry_fees($1, $2, $3, $4)", [
+              input.authorization.intentId,
+              5_000,
+              fomoFeeUsd(20, "solana_other"),
+              fomoFeeUsd(20, "solana_lowest_fee"),
+            ]);
+          }
           await client.query("commit");
           return "created";
         }
@@ -769,6 +807,14 @@ export function createPostgresAuthorizationStore(
              to_timestamp($15::double precision / 1000.0), now())`,
           values,
         );
+        if (input.reservation.purpose === "entry") {
+          await client.query("select reserve_entry_fees($1, $2, $3, $4)", [
+            input.authorization.intentId,
+            5_000,
+            fomoFeeUsd(20, "solana_other"),
+            fomoFeeUsd(20, "solana_lowest_fee"),
+          ]);
+        }
         await client.query("commit");
         return "created";
       } catch (error) {

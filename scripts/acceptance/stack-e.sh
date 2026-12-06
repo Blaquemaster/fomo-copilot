@@ -1,8 +1,10 @@
 #!/bin/sh
-# Stack E's queue and reservation checks run through the screener quote service.
-# This script does not write a caller-chosen fill. CI reruns the service path
-# in rel016 (entry, quote, exit) and rel017 (checkpoint forgeries and the quote fill).
-if [ -n "${FOMO_SCREEN_URL:-}" ]; then
-  echo "stack-e: fills come from the screener quote service, not from this script" >&2
+# Reserved cash, trusted sizing, uncertain exposure, and restart persistence.
+# A missing database, or STACK_INJECT=duplicate-signature, exits non-zero.
+set -eu
+if [ -z "${DATABASE_URL:-}" ]; then
+  echo "stack-e: no database evidence" >&2
+  exit 1
 fi
-exit 0
+export STACK_CASE=stack-e
+node packages/core/dist/execution/stackRun.js

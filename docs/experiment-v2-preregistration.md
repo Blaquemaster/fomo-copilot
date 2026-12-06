@@ -149,3 +149,13 @@ Pump public-RPC recall exists and is not on a timer. Independent recall for othe
 - Collection cannot create a trade intent or send an alert.
 - Decision-time facts are stored and not rewritten.
 - Coverage periods are defined before returns are looked at. A bad period is not deleted after the fact.
+
+## Amendment 2026-12-05.1 — route costs before scoring
+
+This amendment is versioned before any scored window. It does not change the $20 allocation, the 10% cap, or the three reported fee scenarios.
+
+Jupiter direct is the execution profile. Its costs are the route costs already inside `outAmount`, plus network fees that are reserved separately and booked only from a receipt. No FOMO surcharge is added to that profile. A Jupiter quote with a FOMO fee beside it is a counterfactual proxy, not evidence of a FOMO fill.
+
+The higher schedule (0.50%, $0.95 minimum) and the lowest-fee schedule stay labeled counterfactual profiles under `fomoFeeUsd`. They are applied on paper to each buy and each sell, including a partial sale, and they never change the Jupiter account's cash. An actual manual FOMO trade is scored only from an observed ticket. An unknown route stays unknown.
+
+Native lamports and USDC-equivalent amounts are stored as separate components. Raw amounts are not summed across assets, and an embedded pool fee is not subtracted a second time.

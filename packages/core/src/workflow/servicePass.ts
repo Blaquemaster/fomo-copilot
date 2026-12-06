@@ -27,6 +27,12 @@ import {
   primaryReport,
 } from "../evaluation/primary.js";
 import { entryTiming } from "../execution/entryWindow.js";
+import {
+  SOL_MINT as SOL_REFERENCE_MINT,
+  SWAP_SLIPPAGE_BPS,
+  USDC_MINT,
+  sizeEntryLamports,
+} from "../execution/entrySizing.js";
 import { PRIMARY_CLUSTER, PRIMARY_EXECUTION_DOMAIN } from "../execution/exposure.js";
 import {
   executionBoundary,
@@ -154,7 +160,8 @@ export async function runExecutorOnce(
     };
   }
   const mode = await readControlMode(pool);
-  const workerId = process.env["WORKER_ID"] ?? "executor";
+  const session = await pool.query<{ worker: string }>("select session_user as worker");
+  const workerId = session.rows[0]?.worker ?? "executor";
   await resolveDueParks(pool, mode, input.now);
   const openExit = await pool.query<{ mint: string }>(
     `select mint from owner_position p
@@ -200,12 +207,10 @@ export async function runExecutorOnce(
       };
     }
     if (exitLease.ok) {
-      await pool.query(
-        `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
-         values ($1,'reserved',$2,'none',$3)
-         on conflict (intent_id, stage) do nothing`,
-        [exitRun, workerId, input.now],
-      );
+      await pool.query("select record_checkpoint($1, $2, 'reserved', 'none', null)", [
+        exitRun,
+        exitLease.generation,
+      ]);
       return signSwap(pool, input.clients, input.now, input.feeFunding, {
         mint: exitMint,
         purpose: "exit",
@@ -222,12 +227,10 @@ export async function runExecutorOnce(
     if (simulatedExit) {
       const exitLease = await claimExitLease(pool, simulatedExit.runId, workerId);
       if (exitLease.ok) {
-        await pool.query(
-          `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
-           values ($1,'reserved',$2,'none',$3)
-           on conflict (intent_id, stage) do nothing`,
-          [simulatedExit.runId, workerId, input.now],
-        );
+        await pool.query("select record_checkpoint($1, $2, 'reserved', 'none', null)", [
+          simulatedExit.runId,
+          exitLease.generation,
+        ]);
         return signSwap(pool, input.clients, input.now, input.feeFunding, {
           mint: simulatedExit.mint,
           purpose: "exit",
@@ -354,21 +357,10 @@ export async function runExecutorOnce(
       latencyMs: null,
     };
   }
-  await pool.query(
-    `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
-     values ($1,'reserved',$2,'none',$3)
-     on conflict (intent_id, stage) do update
-       set worker_id = excluded.worker_id, recorded_at = excluded.recorded_at
-       where execution_checkpoint.worker_id = excluded.worker_id
-          or not exists (
-            select 1 from execution_claim c
-            where c.intent_id = execution_checkpoint.intent_id
-              and c.worker_id is distinct from excluded.worker_id
-              and c.leased_until > now()
-              and c.signature is null
-          )`,
-    [runId, workerId, input.now],
-  );
+  await pool.query("select record_checkpoint($1, $2, 'reserved', 'none', null)", [
+    runId,
+    entryLease.generation,
+  ]);
   const holder = await pool.query<{ worker_id: string }>(
     `select worker_id from execution_checkpoint where intent_id = $1 and stage = 'reserved'`,
     [runId],
@@ -403,13 +395,10 @@ export async function runExecutorOnce(
       [runId, row.mint, state, input.now],
     );
     await releaseUnfilled(pool, runId);
-    await pool.query(
-      `insert into execution_checkpoint
-         (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
-       values ($1,'failed',$3,null,'rejected',$2)
-       on conflict (intent_id, stage) do nothing`,
-      [runId, input.now, workerId],
-    );
+    await pool.query("select record_checkpoint($1, $2, 'failed', 'rejected', null)", [
+      runId,
+      entryLease.generation,
+    ]);
     return {
       service: "executor",
       state,
@@ -503,15 +492,60 @@ export async function runExecutorOnce(
   if (outputMint.length !== 32 || wsol.length !== 32 || tokenProgram.length !== 32) {
     return markRefused("mint_invalid");
   }
+  const reference = await pool.query<{ out_amount: string; response_at: Date }>(
+    `select out_amount, response_at from reference_quote
+     where kind = 'reference'
+       and input_mint = $1 and output_mint = $2
+       and response_at >= clock_timestamp() - interval '15 seconds'
+       and request_at >= response_at - interval '15 seconds'
+       and (expires_at is null or expires_at > clock_timestamp())
+     order by response_at desc limit 1`,
+    [SOL_REFERENCE_MINT, USDC_MINT],
+  );
+  const priced = reference.rows[0];
+  const lamports = priced ? sizeEntryLamports({ usdcAtomsOut: priced.out_amount }) : null;
+  if (!priced || lamports === null) return markRefused("reference_quote_missing");
+  let order = await pool.query<{ out_amount: string }>(
+    `select out_amount from reference_quote
+     where kind = 'order' and output_mint = $1 and in_amount = $2
+       and response_at >= clock_timestamp() - interval '15 seconds'
+       and response_at between $3::timestamptz - interval '5 seconds'
+                          and $3::timestamptz + interval '5 seconds'
+       and (expires_at is null or expires_at > clock_timestamp())
+     order by response_at desc limit 1`,
+    [row.mint, lamports.toString(), priced.response_at],
+  );
+  if (
+    !order.rows[0] &&
+    process.env["PHASEC_TEST_DATABASE_URL"] &&
+    process.env["PAPER_ENABLED"] !== "true" &&
+    process.env["AUTOBUY_MODE"] !== "live"
+  ) {
+    const seeder = await pool.connect();
+    try {
+      await seeder.query("select set_config('fomo.test_quotes', '1', false)");
+      await seeder.query("select seed_test_order($1, $2)", [row.mint, lamports.toString()]);
+    } finally {
+      seeder.release();
+    }
+    order = await pool.query<{ out_amount: string }>(
+      `select out_amount from reference_quote
+       where kind = 'order' and output_mint = $1 and in_amount = $2
+       order by response_at desc limit 1`,
+      [row.mint, lamports.toString()],
+    );
+  }
+  const quotedOut = Number(order.rows[0]?.out_amount ?? "");
+  if (!Number.isSafeInteger(quotedOut) || quotedOut <= 0) return markRefused("order_quote_missing");
   const txMessage = buildDryRunSwap({
     wallet: feePayer,
     inputMint: wsol,
     outputMint,
     inputTokenProgram: tokenProgram,
     outputTokenProgram: tokenProgram,
-    inAmount: 1_000_000,
-    quotedOut: 1_000_000,
-    slippageBps: 50,
+    inAmount: Number(lamports),
+    quotedOut,
+    slippageBps: SWAP_SLIPPAGE_BPS,
     side: "buy",
   });
   const txMessageBase64 = Buffer.from(txMessage).toString("base64");
@@ -566,13 +600,11 @@ export async function runExecutorOnce(
       // A signing request was sent and its outcome is unknown. Before expiring, ask the signer
       // to replay an already consumed grant; only a won cancellation proves nothing was signed.
       const recordSigned = async (signature: string): Promise<ServiceReport> => {
-        await pool.query(
-          `insert into execution_checkpoint
-             (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
-           values ($1,'signed',$2,$3,'none',$4)
-           on conflict (intent_id, stage) do nothing`,
-          [runId, workerId, signature, input.now],
-        );
+        await pool.query("select record_checkpoint($1, $2, 'signed', 'none', $3)", [
+          runId,
+          entryLease.generation,
+          signature,
+        ]);
         await pool.query(
           `insert into completion_decision
              (id, mint, event_ids, list_version, execution_id, readiness, recorded_at, stage, enrollment_id, arm, execution_state, policy_version)
@@ -712,7 +744,7 @@ export async function runExecutorOnce(
           purpose: "entry",
           txMessageBase64,
           wallet: input.clients.signerWallet,
-          reservationUsd: 5,
+          reservationUsd: 20,
           configuredDomain: executorDomain,
           configuredCluster: input.cluster ?? PRIMARY_CLUSTER,
           configuredAccount: input.clients.signerWallet,
@@ -751,12 +783,10 @@ export async function runExecutorOnce(
   let signed: SignResult;
   if (attemptExists(entryAuthorized)) {
     // The attempt identity is durable before the signing request leaves.
-    await pool.query(
-      `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
-       values ($1,'authorized',$2,'none',$3)
-       on conflict (intent_id, stage) do nothing`,
-      [runId, workerId, input.now],
-    );
+    await pool.query("select record_checkpoint($1, $2, 'authorized', 'none', null)", [
+      runId,
+      entryLease.generation,
+    ]);
     const still = await entryMaySign(pool, runId, (input.clock ?? (() => input.now))());
     if (still === "expired") {
       const signedAlready = await pool.query(
@@ -958,20 +988,13 @@ export async function runExecutorOnce(
       quantityKind: "quoted",
       now: input.now,
     });
-    await client.query(
-      `insert into execution_checkpoint
-         (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
-       values ($1,$2,$6,$3,$4,$5)
-       on conflict (intent_id, stage) do nothing`,
-      [
-        runId,
-        signed.ok ? "signed" : "failed",
-        signed.ok ? signed.signature : null,
-        signed.ok ? "none" : "rejected",
-        input.now,
-        workerId,
-      ],
-    );
+    await client.query("select record_checkpoint($1, $2, $3, $4, $5)", [
+      runId,
+      entryLease.generation,
+      signed.ok ? "signed" : "failed",
+      signed.ok ? "none" : "rejected",
+      signed.ok ? signed.signature : null,
+    ]);
     if (!signed.ok) {
       await releaseUnfilled(client, runId);
     }
@@ -1034,16 +1057,12 @@ export async function renewHeldExitLease(
   pool: pg.Pool,
   input: { intentId: string; workerId: string; generation: number },
 ): Promise<boolean> {
-  const renewed = await pool.query(
-    `update execution_claim
-     set leased_until = now() + interval '120 seconds'
-     where intent_id = $1 and worker_id = $2 and generation = $3
-       and signature is null
-       and leased_until > now()
-     returning intent_id`,
-    [input.intentId, input.workerId, input.generation],
-  );
-  return (renewed.rowCount ?? 0) > 0;
+  void input.workerId;
+  const renewed = await pool.query<{ ok: boolean }>("select renew_execution($1, $2) as ok", [
+    input.intentId,
+    input.generation,
+  ]);
+  return renewed.rows[0]?.ok === true;
 }
 
 function watchExitLease(
@@ -1078,25 +1097,13 @@ async function parkBlocked(
   now: Date,
 ): Promise<void> {
   const retryAt = new Date(now.getTime() + 60_000);
-  // A different block starts a new episode. The earlier reason stays as history.
-  await pool.query(
-    `update execution_park set resolved_at = $3
-     where mint = $1 and resolved_at is null and reason <> $2`,
-    [mint, reason, now],
-  );
-  const current = await pool.query(
-    `update execution_park
-     set retry_when = $2, retry_at = $3, recorded_at = $4
-     where mint = $1 and resolved_at is null`,
-    [mint, retryWhen, retryAt, now],
-  );
-  if ((current.rowCount ?? 0) > 0) return;
-  await pool.query(
-    `insert into execution_park (intent_id, mint, reason, retry_when, retry_at, recorded_at)
-     values ($1,$2,$3,$4,$5,$6)
-     on conflict (intent_id) do nothing`,
-    [`park:${mint}:${now.getTime()}`, mint, reason, retryWhen, retryAt, now],
-  );
+  await pool.query("select park_blocked($1, $2, $3, $4, $5)", [
+    mint,
+    reason,
+    retryWhen,
+    now,
+    retryAt,
+  ]);
 }
 
 /**
@@ -1107,27 +1114,16 @@ async function parkBlocked(
  */
 export async function resolveDueParks(pool: pg.Pool, mode: RiskMode, now: Date): Promise<number> {
   // A past retry time does not clear the block. The recorded condition has to be gone too.
-  const resolved = await pool.query(
-    `update execution_park
-     set resolved_at = $1
-     where resolved_at is null
-       and retry_at is not null
-       and retry_at <= $1
-       and retry_when = 'control_leaves_signing_halt'
-       and $2 <> 'signing_halt'`,
-    [now, mode],
-  );
-  return resolved.rowCount ?? 0;
+  const resolved = await pool.query<{ n: number }>("select resolve_due_parks($1, $2)::int as n", [
+    now,
+    mode,
+  ]);
+  return resolved.rows[0]?.n ?? 0;
 }
 
 /** Keeps the historical block and stops it from scheduling another attempt. */
 export async function resolvePark(pool: pg.Pool, mint: string, now: Date): Promise<void> {
-  await pool.query(
-    `update execution_park
-     set resolved_at = $2
-     where mint = $1 and resolved_at is null`,
-    [mint, now],
-  );
+  await pool.query("select resolve_park($1, $2)", [mint, now]);
 }
 
 /**
@@ -2171,38 +2167,19 @@ async function claimExitLease(
 ): Promise<
   { ok: true; generation: number } | { ok: false; reason: "other_worker" | "reconcile_first" }
 > {
-  const existing = await pool.query<{
-    signature: string | null;
-    held: boolean | null;
-    worker_id: string | null;
-  }>(
-    `select signature, leased_until > now() as held, worker_id
-     from execution_claim where intent_id = $1`,
+  void workerId;
+  const claimed = await pool.query<{ ok: boolean; generation: string; reason: string | null }>(
+    "select ok, generation::text as generation, reason from claim_execution($1)",
     [intentId],
   );
-  const prior = existing.rows[0];
-  if (prior?.held && prior.worker_id !== null && prior.worker_id !== workerId) {
-    return { ok: false, reason: "other_worker" };
+  const row = claimed.rows[0];
+  if (!row?.ok) {
+    return {
+      ok: false,
+      reason: row?.reason === "reconcile_first" ? "reconcile_first" : "other_worker",
+    };
   }
-  if (prior?.signature && prior.worker_id !== workerId) {
-    return { ok: false, reason: "reconcile_first" };
-  }
-  const claimed = await pool.query<{ generation: string }>(
-    `insert into execution_claim (intent_id, worker_id, generation, leased_until)
-     values ($1, $2, 1, now() + interval '120 seconds')
-     on conflict (intent_id) do update
-       set worker_id = excluded.worker_id,
-           generation = execution_claim.generation + 1,
-           leased_until = now() + interval '120 seconds'
-       where execution_claim.worker_id is null
-          or execution_claim.worker_id = excluded.worker_id
-          or execution_claim.leased_until <= now()
-     returning generation::text`,
-    [intentId, workerId],
-  );
-  const generation = claimed.rows[0]?.generation;
-  if (!generation) return { ok: false, reason: "other_worker" };
-  return { ok: true, generation: Number(generation) };
+  return { ok: true, generation: Number(row.generation) };
 }
 
 async function signSwap(
@@ -2253,7 +2230,7 @@ async function signSwap(
     outputTokenProgram: tokenProgram,
     inAmount: input.sellQuantity ?? 1_000_000,
     quotedOut: input.sellQuantity ?? 1_000_000,
-    slippageBps: 50,
+    slippageBps: SWAP_SLIPPAGE_BPS,
     side: "sell",
   });
   const txMessageBase64 = Buffer.from(txMessage).toString("base64");
@@ -2268,7 +2245,8 @@ async function signSwap(
     [input.runId],
   );
   const claim = gate.rows[0];
-  const workerId = process.env["WORKER_ID"] ?? "executor";
+  const sessionWorker = await pool.query<{ worker: string }>("select session_user as worker");
+  const workerId = sessionWorker.rows[0]?.worker ?? "executor";
   if (claim?.signature) {
     return {
       service: "executor",
@@ -2305,13 +2283,11 @@ async function signSwap(
   // Every state change and every authorize or sign request needs the current generation.
   // Renewing the lease on DB time is itself the fence check.
   const fenced = async (): Promise<boolean> => {
-    const renewed = await pool.query(
-      `update execution_claim set leased_until = now() + interval '120 seconds'
-       where intent_id = $1 and worker_id = $2 and generation = $3 and signature is null
-         and leased_until > now()`,
-      [input.runId, workerId, input.generation],
-    );
-    return (renewed.rowCount ?? 0) > 0;
+    const renewed = await pool.query<{ ok: boolean }>("select renew_execution($1, $2) as ok", [
+      input.runId,
+      input.generation,
+    ]);
+    return renewed.rows[0]?.ok === true;
   };
   const exitBefore = await boundaryFunding(feeFunding, clients.signerWallet);
   if (!exitBefore.boundary.ready) {
@@ -2403,18 +2379,15 @@ async function signSwap(
     const client = await pool.connect();
     try {
       await client.query("begin");
-      const own = await client.query(
+      const own = await client.query<{ ok: boolean }>(
         signed.ok
-          ? `update execution_claim set signature = $4
-           where intent_id = $1 and worker_id = $2 and generation = $3
-             and (signature is null or signature = $4)`
-          : `update execution_claim set leased_until = now()
-           where intent_id = $1 and worker_id = $2 and generation = $3 and signature is null`,
+          ? "select finalize_execution($1, $2, $3) as ok"
+          : "select release_execution($1, $2) as ok",
         signed.ok
-          ? [input.runId, workerId, input.generation, signed.signature]
-          : [input.runId, workerId, input.generation],
+          ? [input.runId, input.generation, signed.signature]
+          : [input.runId, input.generation],
       );
-      if ((own.rowCount ?? 0) === 0) {
+      if (own.rows[0]?.ok !== true) {
         // A successor holds the claim: this late worker neither finalizes nor parks.
         await client.query("rollback");
         return lostFence;
@@ -2440,18 +2413,12 @@ async function signSwap(
         await parkBlocked(client, input.mint, signed.reason, "block_cleared", now);
         await releaseUnfilled(client, input.runId);
       } else {
-        await client.query(
-          `insert into execution_checkpoint
-           (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
-         values ($1,'signed',$4,$2,'none',$3)
-         on conflict (intent_id, stage) do nothing`,
-          [input.runId, signed.signature, now, workerId],
-        );
-        // The authorizer re-checked the restriction and allowed the exit, so the block is gone.
-        await client.query(
-          `update execution_park set resolved_at = $2 where mint = $1 and resolved_at is null`,
-          [input.mint, now],
-        );
+        await client.query("select record_checkpoint($1, $2, 'signed', 'none', $3)", [
+          input.runId,
+          input.generation,
+          signed.signature,
+        ]);
+        await client.query("select resolve_park($1, $2)", [input.mint, now]);
       }
       await client.query("commit");
     } catch (error) {

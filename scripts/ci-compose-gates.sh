@@ -290,7 +290,7 @@ wait_log() {
 }
 startup_mode=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select mode from risk_control where id = 1")
 test "$startup_mode" = "signing_halt"
-compose exec -T postgres psql -U fomo -d fomo -c "update risk_control set mode = 'open' where id = 1"
+compose exec -T postgres psql -U fomo -d fomo -c "update risk_control set mode = 'open', bankroll = 1000 where id = 1"
 compose exec -T postgres psql -U fomo -d fomo -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now() - interval '190 seconds', '9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK', 'post_graduation', 'wallet', 'pass', 'admitted', false, false, now() - interval '190 seconds')"
 docker rm -f fomo-ci-fee >/dev/null 2>&1 || true
 docker run -d --name fomo-ci-fee --network "$network" --entrypoint node "$image" -e 'const http=require("node:http");http.createServer((req,res)=>{req.on("data",()=>{});req.on("end",()=>{res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify({jsonrpc:"2.0",id:1,result:{context:{slot:1},value:5000000}}));});}).listen(8792,"0.0.0.0");'
@@ -319,6 +319,7 @@ docker run -d --name fomo-ci-signer --network container:fomo-ci-executor --entry
   "$image" apps/ingestor/dist/signer.js
 wait_log fomo-ci-signer "signer listening"
 wait_log fomo-ci-authorizer "authorizer listening"
+compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d fomo -c "insert into reference_quote (id, kind, input_mint, output_mint, in_amount, out_amount, request_at, response_at, provider, slippage_bps) values ('ref:ci', 'reference', 'So11111111111111111111111111111111111111112', 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', '1000000000', '19980000000', now(), now(), 'ci', 50), ('order:ci', 'order', 'So11111111111111111111111111111111111111112', '9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK', '1000000', '1000000', now(), now(), 'ci', 100)"
 wait_log fomo-ci-executor "submission_boundary_held"
 docker logs fomo-ci-executor 2>&1 | grep -q '"submit":false' || [[ $? -eq 141 ]]
 intents=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:candidate:%'")
@@ -1307,6 +1308,29 @@ if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
   bash scripts/rehearse-production-backup.sh --approval owner-approved --check >/tmp/fomo-backup-ci.txt 2>&1 || true
   grep -q "production dump is not a CI artifact" /tmp/fomo-backup-ci.txt
 fi
+
+echo "stack-c and stack-e against the candidate image"
+stack_image=$(compose images -q screener)
+test -n "$stack_image"
+compose exec -T postgres psql -U fomo -d postgres -c "drop database if exists fomo_stack" || true
+compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "create database fomo_stack"
+run_stack() {
+  docker run --rm --network "$network" \
+    -e DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo_stack \
+    -e STACK_CASE="$1" \
+    -e STACK_INJECT="${2:-}" \
+    --entrypoint node "$stack_image" packages/core/dist/execution/stackRun.js
+}
+run_stack stack-c
+run_stack stack-e
+set +e
+run_stack stack-c wrong-balance
+stack_c_negative=$?
+run_stack stack-e duplicate-signature
+stack_e_negative=$?
+set -e
+test "$stack_c_negative" -ne 0
+test "$stack_e_negative" -ne 0
 
 echo "docker daemon restart brings an unless-stopped container back"
 marker_image=$(docker images -q fomo-ci-screener:latest | head -n 1)

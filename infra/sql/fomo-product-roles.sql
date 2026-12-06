@@ -180,6 +180,21 @@ REVOKE UPDATE ON TABLE risk_reservation FROM fomo_exec;
 GRANT SELECT ON TABLE
   risk_control, risk_reservation, risk_authorization, replay_observation, execution_receipt
   TO fomo_exec;
+-- Claim, checkpoint and park writes go through functions. The worker id is session_user.
+REVOKE INSERT, UPDATE, DELETE ON TABLE execution_claim FROM fomo_exec;
+REVOKE INSERT, UPDATE ON TABLE execution_checkpoint FROM fomo_exec;
+REVOKE UPDATE (worker_id, recorded_at) ON TABLE execution_checkpoint FROM fomo_exec;
+REVOKE INSERT, UPDATE ON TABLE execution_park FROM fomo_exec;
+GRANT EXECUTE ON FUNCTION claim_execution(text) TO fomo_exec;
+GRANT EXECUTE ON FUNCTION renew_execution(text, bigint) TO fomo_exec;
+GRANT EXECUTE ON FUNCTION release_execution(text, bigint) TO fomo_exec;
+GRANT EXECUTE ON FUNCTION finalize_execution(text, bigint, text) TO fomo_exec;
+GRANT EXECUTE ON FUNCTION record_checkpoint(text, bigint, text, text, text) TO fomo_exec;
+GRANT EXECUTE ON FUNCTION park_blocked(text, text, text, timestamptz, timestamptz) TO fomo_exec;
+GRANT EXECUTE ON FUNCTION resolve_park(text, timestamptz) TO fomo_exec;
+GRANT EXECUTE ON FUNCTION resolve_due_parks(timestamptz, text) TO fomo_exec;
+GRANT EXECUTE ON FUNCTION seed_test_order(text, text) TO fomo_exec;
+GRANT SELECT ON TABLE reference_quote TO fomo_exec;
 
 -- fomo_auth issues one authorization and does not delete it. It reads only the enrollment
 -- identity and T0 it needs to derive the entry deadline.
@@ -188,6 +203,8 @@ REVOKE SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLE frozen_enrollment FROM 
 GRANT SELECT (id, t0) ON TABLE frozen_enrollment TO fomo_auth;
 GRANT SELECT ON TABLE qualification TO fomo_auth;
 GRANT SELECT ON TABLE exit_leg TO fomo_auth;
+GRANT SELECT ON TABLE reference_quote TO fomo_auth;
+GRANT EXECUTE ON FUNCTION reserve_entry_fees(text, numeric, numeric, numeric) TO fomo_auth;
 -- Spendable cash counts settled simulated exits from the settlement audit, which only the
 -- settlement function writes. It does not read executor-written cash rows.
 GRANT SELECT ON TABLE risk_reservation_audit TO fomo_auth;
