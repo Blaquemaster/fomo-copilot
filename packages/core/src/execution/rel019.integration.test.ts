@@ -7,6 +7,7 @@ import type pg from "pg";
 
 import { createPool, migrate } from "../index.js";
 import { fomoFeeUsd } from "../phasec/quote.js";
+import { runEntryQuoteOnce } from "../workflow/servicePass.js";
 import { createPostgresAuthorizationStore } from "./authorizer.js";
 
 const databaseUrl = process.env["PHASEC_TEST_DATABASE_URL"];
@@ -14,17 +15,18 @@ const W1 = "fomo_exec_r19a";
 const W2 = "fomo_exec_r19b";
 // "_" is a LIKE wildcard: this name matched 'fomo_exec%' without being a worker.
 const LOOKALIKE = "fomo_execxr19";
+const SCREEN = "fomo_screen_r19";
 const SOL = "So11111111111111111111111111111111111111112";
 const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 
-function execStatements(): string[] {
+function roleStatements(role: string): string[] {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
   const file = readFileSync(path.join(root, "infra/sql/fomo-product-roles.sql"), "utf8");
   return file
     .replace(/^--.*$/gm, "")
     .split(";")
     .map((statement) => statement.trim())
-    .filter((statement) => /\b(TO|FROM) fomo_exec$/.test(statement));
+    .filter((statement) => new RegExp(`\\b(TO|FROM) ${role}$`).test(statement));
 }
 
 describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee booking", () => {
@@ -38,10 +40,10 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
       const url = new URL(databaseUrl ?? "");
       url.pathname = `/${name}`;
       const db = createPool(url.toString());
-      await db.query(`drop owned by ${W1}, ${W2}, ${LOOKALIKE}`).catch(() => undefined);
+      await db.query(`drop owned by ${W1}, ${W2}, ${LOOKALIKE}, ${SCREEN}`).catch(() => undefined);
       await db.end();
     }
-    for (const role of [W1, W2, LOOKALIKE]) {
+    for (const role of [W1, W2, LOOKALIKE, SCREEN]) {
       await admin.query(`drop role if exists ${role}`).catch(() => undefined);
     }
     await admin.end();
@@ -49,7 +51,13 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
 
   async function setup(
     name: string,
-  ): Promise<{ db: pg.Pool; w1: pg.Pool; w2: pg.Pool; look: pg.Pool }> {
+  ): Promise<{
+    db: pg.Pool;
+    w1: pg.Pool;
+    w2: pg.Pool;
+    look: pg.Pool;
+    login: (role: string) => pg.Pool;
+  }> {
     await admin.query(`
       do $$ begin
         if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
@@ -60,6 +68,12 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
         end if;
         if not exists (select 1 from pg_roles where rolname = '${W2}') then
           create role ${W2} login password 'password1' in role fomo_exec;
+        end if;
+        if not exists (select 1 from pg_roles where rolname = 'fomo_screen') then
+          create role fomo_screen nologin;
+        end if;
+        if not exists (select 1 from pg_roles where rolname = '${SCREEN}') then
+          create role ${SCREEN} login password 'password1' in role fomo_screen;
         end if;
         if not exists (select 1 from pg_roles where rolname = '${LOOKALIKE}') then
           create role ${LOOKALIKE} login password 'password1';
@@ -76,7 +90,7 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
     await migrate(db);
     await db.query(`grant connect on database ${name} to fomo_exec, ${LOOKALIKE}`);
     await db.query(`grant usage on schema public to fomo_exec, ${LOOKALIKE}`);
-    for (const statement of execStatements()) await db.query(statement);
+    for (const statement of roleStatements("fomo_exec")) await db.query(statement);
     const login = (role: string): pg.Pool => {
       const u = new URL(url.toString());
       u.username = role;
@@ -85,7 +99,7 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
       pools.push(pool);
       return pool;
     };
-    return { db, w1: login(W1), w2: login(W2), look: login(LOOKALIKE) };
+    return { db, w1: login(W1), w2: login(W2), look: login(LOOKALIKE), login };
   }
 
   it("keeps workers distinct, refuses spoofed ids and direct writes, and migrate does not re-grant them", async () => {
@@ -272,5 +286,44 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
         expect(Number(sql.rows[0]?.fee)).toBeCloseTo(fomoFeeUsd(notional, schedule), 9);
       }
     }
+  }, 120_000);
+
+  it("lets the screener role run the entry quote step with only its shipped grants", async () => {
+    const { db, login } = await setup("fomo_rel019_screen");
+    await db.query("grant connect on database fomo_rel019_screen to fomo_screen");
+    await db.query("grant usage on schema public to fomo_screen");
+    for (const statement of roleStatements("fomo_screen")) await db.query(statement);
+    await migrate(db);
+    const screen = login(SCREEN);
+    const mint = "R19ScreenMint1111111111111111111111111111111";
+    const at = new Date(Date.now() - 175_000);
+    await db.query(
+      `insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
+       values ($1, $2, 'post_graduation', 'wallet', 'pass', 'r19', false, false, $1)`,
+      [at, mint],
+    );
+    await db.query("select qualify_run('r19-screen-run', 'solana', $1, $2, '2026-11-28.3', 'post_graduation')", [mint, at]);
+    const now = new Date();
+    const leg = (inAmount: string, outAmount: string) => ({
+      inAmount,
+      outAmount,
+      requestAt: now,
+      responseAt: now,
+      expiresAt: null,
+      providerId: null,
+    });
+    const provider = {
+      quote: () => Promise.resolve(null),
+      entry: () =>
+        Promise.resolve({ reference: leg("1000000000", "150000000"), order: leg("133200000", "7000000"), provider: "stub" }),
+    };
+    await expect(runEntryQuoteOnce(screen, provider, new Date())).resolves.toEqual({ recorded: 1, refused: 0 });
+    const recorded = await db.query<{ kind: string; recorded_by: string; in_amount: string }>(
+      "select kind, recorded_by, in_amount from reference_quote order by kind",
+    );
+    expect(recorded.rows).toEqual([
+      { kind: "order", recorded_by: SCREEN, in_amount: "133200000" },
+      { kind: "reference", recorded_by: SCREEN, in_amount: "1000000000" },
+    ]);
   }, 120_000);
 });

@@ -131,6 +131,8 @@ GRANT EXECUTE ON FUNCTION record_simulated_fill(text, double precision, double p
 -- The quote service records entry quotes. The executor reads them and cannot write them.
 GRANT EXECUTE ON FUNCTION record_entry_quotes(text, text, timestamptz, timestamptz, timestamptz, text, text, text, timestamptz, timestamptz, timestamptz, text, text) TO fomo_screen;
 GRANT SELECT ON TABLE reference_quote TO fomo_screen;
+-- The entry quote step reads which runs are inside their window. It cannot write qualification.
+GRANT SELECT ON TABLE qualification TO fomo_screen;
 GRANT USAGE, SELECT ON SEQUENCE phasec_candidate_id_seq, phasec_alert_id_seq TO fomo_screen;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE raw_events FROM fomo_screen;
 

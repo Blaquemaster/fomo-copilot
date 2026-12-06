@@ -2670,6 +2670,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'grant execute on function create_simulated_outcome(text, text, text, double precision, text, text, text, double precision, double precision, timestamptz, timestamptz, text, text, timestamptz) to fomo_screen';
           execute 'grant select on table exit_leg, simulated_outcome, risk_authorization, risk_reservation to fomo_screen';
           execute 'grant select on table cash_entry, execution_checkpoint to fomo_screen';
+          execute 'grant select on table qualification to fomo_screen';
           execute 'grant execute on function record_simulated_fill(text, double precision, double precision, double precision, timestamptz, text, text, text, double precision, text, text, text) to fomo_screen';
           if to_regprocedure('record_entry_quotes(text, text, timestamptz, timestamptz, timestamptz, text, text, text, timestamptz, timestamptz, timestamptz, text, text)') is not null then
             execute 'grant execute on function record_entry_quotes(text, text, timestamptz, timestamptz, timestamptz, text, text, text, timestamptz, timestamptz, timestamptz, text, text) to fomo_screen';
