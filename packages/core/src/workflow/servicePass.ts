@@ -307,8 +307,25 @@ export async function runExecutorOnce(
          where d.id = q.run_id
            and d.execution_state = 'unfilled_paused'
        )
+     -- A due run that is still waiting for its quotes must not hold the head of the queue:
+     -- due runs with a fresh order (or an authorization, or a passed deadline to finalize)
+     -- go first, then due runs still waiting, then runs not yet due.
      order by
-       case when q.qualified_at + interval '180 seconds' <= $6 then 0 else 1 end,
+       case
+         when q.qualified_at + interval '180 seconds' <= $6
+          and (
+            q.qualified_at + make_interval(secs => $7::double precision / 1000) <= $6
+            or exists (select 1 from risk_authorization a where a.intent_id = q.run_id)
+            or exists (
+              select 1 from reference_quote o
+              where o.kind = 'order' and o.output_mint = q.mint
+                and o.request_at >= clock_timestamp() - interval '15 seconds'
+                and (o.expires_at is null or o.expires_at > clock_timestamp())
+            )
+          ) then 0
+         when q.qualified_at + interval '180 seconds' <= $6 then 1
+         else 2
+       end,
        q.qualified_at asc
      limit 1`,
     [
@@ -318,6 +335,7 @@ export async function runExecutorOnce(
       input.cluster ?? PRIMARY_CLUSTER,
       input.clients.signerWallet,
       input.now,
+      ENTRY_DEADLINE_MS,
     ],
   );
   const row = found.rows[0];
@@ -502,79 +520,72 @@ export async function runExecutorOnce(
   if (outputMint.length !== 32 || wsol.length !== 32 || tokenProgram.length !== 32) {
     return markRefused("mint_invalid");
   }
-  // Entry quotes come from the quote service (record_entry_quotes). The executor reads the
-  // newest fresh order for this mint together with the reference it was sized from, and sizes
-  // from that same reference. There is no fallback: no seeding, no cached price, no fixed size.
-  const quoted = await pool.query<{
-    order_id: string;
-    order_in: string;
-    order_out: string;
-    reference_out: string;
-  }>(
+  // Entry quotes come from the quote service (record_entry_quotes). An intent that already has an
+  // authorization keeps the order it was bound to, so a retry or replay presents the same
+  // message. Otherwise the executor reads the newest fresh order for this mint together with the
+  // reference it was sized from, and sizes from that same reference. There is no fallback: no
+  // seeding, no cached price, no fixed size. A missing quote does not return early: the run
+  // must still reach its deadline handling, so it cannot wedge the entry queue.
+  type PricedOrder = { order_id: string; order_in: string; order_out: string; reference_out: string };
+  const boundOrder = await pool.query<PricedOrder>(
     `select o.id as order_id, o.in_amount as order_in, o.out_amount as order_out,
             r.out_amount as reference_out
-     from reference_quote o
+     from risk_authorization a
+     join reference_quote o on o.id = a.order_quote_id and o.kind = 'order'
      join reference_quote r on r.id = o.reference_id and r.kind = 'reference'
-     where o.kind = 'order'
-       and o.input_mint = $1 and o.output_mint = $2
-       and r.input_mint = $1 and r.output_mint = $3
-       and o.request_at >= clock_timestamp() - interval '15 seconds'
-       and r.request_at >= clock_timestamp() - interval '15 seconds'
-       and (o.expires_at is null or o.expires_at > clock_timestamp())
-       and (r.expires_at is null or r.expires_at > clock_timestamp())
-       and not exists (
-         select 1 from risk_authorization a
-         where a.order_quote_id = o.id and a.intent_id <> $4
-       )
-     order by o.response_at desc limit 1`,
-    [SOL_REFERENCE_MINT, row.mint, USDC_MINT, runId],
+     where a.intent_id = $1`,
+    [runId],
   );
+  const quoted =
+    boundOrder.rows[0] !== undefined
+      ? boundOrder
+      : await pool.query<PricedOrder>(
+          `select o.id as order_id, o.in_amount as order_in, o.out_amount as order_out,
+                  r.out_amount as reference_out
+           from reference_quote o
+           join reference_quote r on r.id = o.reference_id and r.kind = 'reference'
+           where o.kind = 'order'
+             and o.input_mint = $1 and o.output_mint = $2
+             and r.input_mint = $1 and r.output_mint = $3
+             and o.request_at >= clock_timestamp() - interval '15 seconds'
+             and r.request_at >= clock_timestamp() - interval '15 seconds'
+             and (o.expires_at is null or o.expires_at > clock_timestamp())
+             and (r.expires_at is null or r.expires_at > clock_timestamp())
+             and not exists (
+               select 1 from risk_authorization a
+               where a.order_quote_id = o.id and a.intent_id <> $4
+             )
+           order by o.response_at desc limit 1`,
+          [SOL_REFERENCE_MINT, row.mint, USDC_MINT, runId],
+        );
   const priced = quoted.rows[0];
-  if (!priced) {
-    return {
-      service: "executor",
-      state: "order_quote_missing",
-      mint: row.mint,
-      policyVersion: POLICY_VERSION,
-      submit: false,
-      latencyMs: null,
-    };
-  }
-  const lamports = sizeEntryLamports({ usdcAtomsOut: priced.reference_out });
-  if (lamports === null) {
-    return {
-      service: "executor",
-      state: "reference_quote_missing",
-      mint: row.mint,
-      policyVersion: POLICY_VERSION,
-      submit: false,
-      latencyMs: null,
-    };
-  }
+  const lamports =
+    priced === undefined ? null : sizeEntryLamports({ usdcAtomsOut: priced.reference_out });
   // A size change (for example a new reference) needs a new order at the new size.
-  const quotedOut = priced.order_in === lamports.toString() ? Number(priced.order_out) : NaN;
-  if (!Number.isSafeInteger(quotedOut) || quotedOut <= 0) {
-    return {
-      service: "executor",
-      state: "order_quote_missing",
-      mint: row.mint,
-      policyVersion: POLICY_VERSION,
-      submit: false,
-      latencyMs: null,
-    };
-  }
-  const txMessage = buildDryRunSwap({
-    wallet: feePayer,
-    inputMint: wsol,
-    outputMint,
-    inputTokenProgram: tokenProgram,
-    outputTokenProgram: tokenProgram,
-    inAmount: Number(lamports),
-    quotedOut,
-    slippageBps: SWAP_SLIPPAGE_BPS,
-    side: "buy",
-  });
-  const txMessageBase64 = Buffer.from(txMessage).toString("base64");
+  const quotedOut =
+    priced !== undefined && lamports !== null && priced.order_in === lamports.toString()
+      ? Number(priced.order_out)
+      : NaN;
+  let quoteState: "order_quote_missing" | "reference_quote_missing" | null = null;
+  if (priced === undefined) quoteState = "order_quote_missing";
+  else if (lamports === null) quoteState = "reference_quote_missing";
+  else if (!Number.isSafeInteger(quotedOut) || quotedOut <= 0) quoteState = "order_quote_missing";
+  const txMessageBase64: string | null =
+    quoteState === null && lamports !== null
+      ? Buffer.from(
+          buildDryRunSwap({
+            wallet: feePayer,
+            inputMint: wsol,
+            outputMint,
+            inputTokenProgram: tokenProgram,
+            outputTokenProgram: tokenProgram,
+            inAmount: Number(lamports),
+            quotedOut,
+            slippageBps: SWAP_SLIPPAGE_BPS,
+            side: "buy",
+          }),
+        ).toString("base64")
+      : null;
   if (!row.received_at) return markRefused("window_missing");
   await pool.query("select enroll_admitted_run($1)", [row.mint]);
   const frozen = await pool.query<{ t0: Date }>("select t0 from frozen_enrollment where id = $1", [
@@ -650,11 +661,14 @@ export async function runExecutorOnce(
         return reconcile();
       };
       const signer = input.clients;
+      // Without the bound order the signed message cannot be rebuilt; reconciliation owns it.
+      if (txMessageBase64 === null) return reconcile();
+      const message: string = txMessageBase64;
       const replay = async (): Promise<SignResult | null> => {
         try {
           return await signer.sign({
             intentId: runId,
-            txMessageBase64,
+            txMessageBase64: message,
             replayOnly: true,
             now: (input.clock ?? (() => input.now))().getTime(),
           });
@@ -737,6 +751,16 @@ export async function runExecutorOnce(
     return {
       service: "executor",
       state: "scheduled",
+      mint: row.mint,
+      policyVersion: POLICY_VERSION,
+      submit: false,
+      latencyMs: null,
+    };
+  }
+  if (txMessageBase64 === null) {
+    return {
+      service: "executor",
+      state: quoteState ?? "order_quote_missing",
       mint: row.mint,
       policyVersion: POLICY_VERSION,
       submit: false,
