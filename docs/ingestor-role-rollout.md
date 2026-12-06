@@ -39,6 +39,10 @@ The completed compose ingestor sets `INGESTOR_SKIP_MIGRATE=true` and `POSTGRES_U
 
 `infra/sql/fomo-product-roles.sql` names every grant. CI applies that file and does not keep a second grant list. The grants include history (`minute_aggregate`, `raw_market_evidence`), social (`social_observation`), creator (`creator_launch`, `creator_holding`, `creator_sale`, `creator_relationship`, `creator_event`), and pump (`pump_coin`, `pump_trade`, `pump_coin_stats`), plus the ingest bookkeeping tables the loop writes. `raw_events` stays append-only. `fomo_ingest` cannot create tables.
 
+Executor workers do not share a login. `fomo_exec` is a NOLOGIN group that holds the executor grants; `fomo_exec_w1` and `fomo_exec_w2` are separate logins that inherit it without `SET ROLE` to the group or to each other. Each executor process connects as its own worker login, and the lease, checkpoint and park functions take the worker id from `session_user` and refuse a supplied id that names another login. Applying the roles file to a database where `fomo_exec` was a login turns it into the group. `migrate()` does not grant direct claim, park or checkpoint writes; it revokes them on every run.
+
+Entry quotes are evidence the executor cannot write. The quote step in the screener (`fomo_screen`) records a one-SOL reference and the order sized from it through `record_entry_quotes`. The authorizer binds an entry message to one recorded order and its reference and records both ids on the authorization.
+
 `migrate()` runs only in the `migrate` service, as the database owner. The ingestor service sets `INGESTOR_SKIP_MIGRATE=true`, so it does not migrate. `docker compose up` does not start the migrate profile. Postgres keeps `POSTGRES_USER` from `.env`, which stays `fomo`. Do not point that variable at `fomo_ingest`.
 
 ### Rollout

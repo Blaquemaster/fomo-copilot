@@ -269,6 +269,7 @@ export {
 export { signAuthorizedMessage, startIsolatedSigner, type SignResult } from "./execution/signer.js";
 export {
   authorizeIntent,
+  bindEntryQuotes,
   consumeAuthorization,
   createPostgresAuthorizationStore,
   issueAuthorization,
@@ -306,6 +307,7 @@ export {
   recoverDurable,
   startupControlMode,
   runCreatorOnce,
+  runEntryQuoteOnce,
   runEvaluationOnce,
   runExecutorOnce,
   runHistoryOnce,

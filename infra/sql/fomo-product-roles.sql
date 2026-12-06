@@ -13,18 +13,31 @@ CREATE ROLE fomo_ingest LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
   CONNECTION LIMIT 4 PASSWORD :'role_password';
 CREATE ROLE fomo_screen LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
   CONNECTION LIMIT 4 PASSWORD :'role_password';
-CREATE ROLE fomo_exec LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
-  CONNECTION LIMIT 4 PASSWORD :'role_password';
+-- fomo_exec is the executor privilege group. It cannot log in. Each executor worker is its
+-- own login that inherits the group's grants and cannot SET ROLE to the group or a sibling,
+-- so a lease holder is identified by session_user and one worker cannot act as another.
+CREATE ROLE fomo_exec NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
 CREATE ROLE fomo_auth LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
   CONNECTION LIMIT 4 PASSWORD :'role_password';
 CREATE ROLE fomo_report LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
   CONNECTION LIMIT 4 PASSWORD :'role_password';
 
+-- Upgrade from a database where fomo_exec was a login: it becomes the NOLOGIN group.
+ALTER ROLE fomo_exec NOLOGIN PASSWORD NULL;
+SELECT format(
+  'CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT CONNECTION LIMIT 4 PASSWORD %L',
+  r, :'role_password')
+FROM unnest(ARRAY['fomo_exec_w1', 'fomo_exec_w2']) AS r
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r)
+\gexec
+GRANT fomo_exec TO fomo_exec_w1, fomo_exec_w2 WITH INHERIT TRUE, SET FALSE;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-REVOKE CREATE ON SCHEMA public FROM fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
+REVOKE CREATE ON SCHEMA public FROM fomo_ingest, fomo_screen, fomo_exec, fomo_exec_w1, fomo_exec_w2,
+  fomo_auth, fomo_report;
 -- No service needs temporary tables. A temporary table can shadow a real one by name.
 REVOKE TEMPORARY ON DATABASE :"dbname" FROM PUBLIC;
-GRANT CONNECT ON DATABASE :"dbname" TO fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
+GRANT CONNECT ON DATABASE :"dbname" TO fomo_ingest, fomo_screen, fomo_exec, fomo_exec_w1, fomo_exec_w2,
+  fomo_auth, fomo_report;
 GRANT USAGE ON SCHEMA public TO fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
 
 -- Reporting reads diagnostic_spend. The table is created here so this grant has a target.
@@ -115,6 +128,9 @@ GRANT SELECT ON TABLE risk_authorization TO fomo_screen;
 -- The quote service records simulated entry fills from a fresh quote, through a checked function.
 GRANT SELECT ON TABLE cash_entry, execution_checkpoint TO fomo_screen;
 GRANT EXECUTE ON FUNCTION record_simulated_fill(text, double precision, double precision, double precision, timestamptz, text, text, text, double precision, text, text, text) TO fomo_screen;
+-- The quote service records entry quotes. The executor reads them and cannot write them.
+GRANT EXECUTE ON FUNCTION record_entry_quotes(text, text, timestamptz, timestamptz, timestamptz, text, text, text, timestamptz, timestamptz, timestamptz, text, text) TO fomo_screen;
+GRANT SELECT ON TABLE reference_quote TO fomo_screen;
 GRANT USAGE, SELECT ON SEQUENCE phasec_candidate_id_seq, phasec_alert_id_seq TO fomo_screen;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE raw_events FROM fomo_screen;
 
@@ -180,7 +196,8 @@ REVOKE UPDATE ON TABLE risk_reservation FROM fomo_exec;
 GRANT SELECT ON TABLE
   risk_control, risk_reservation, risk_authorization, replay_observation, execution_receipt
   TO fomo_exec;
--- Claim, checkpoint and park writes go through functions. The worker id is session_user.
+-- Claim, checkpoint and park writes go through functions. The worker id is session_user, and a
+-- supplied id that names another login is refused.
 REVOKE INSERT, UPDATE, DELETE ON TABLE execution_claim FROM fomo_exec;
 REVOKE INSERT, UPDATE ON TABLE execution_checkpoint FROM fomo_exec;
 REVOKE UPDATE (worker_id, recorded_at) ON TABLE execution_checkpoint FROM fomo_exec;
@@ -193,7 +210,6 @@ GRANT EXECUTE ON FUNCTION record_checkpoint(text, bigint, text, text, text, text
 GRANT EXECUTE ON FUNCTION park_blocked(text, text, text, timestamptz, timestamptz) TO fomo_exec;
 GRANT EXECUTE ON FUNCTION resolve_park(text, timestamptz) TO fomo_exec;
 GRANT EXECUTE ON FUNCTION resolve_due_parks(timestamptz, text) TO fomo_exec;
-GRANT EXECUTE ON FUNCTION seed_test_order(text, text) TO fomo_exec;
 GRANT SELECT ON TABLE reference_quote TO fomo_exec;
 
 -- fomo_auth issues one authorization and does not delete it. It reads only the enrollment

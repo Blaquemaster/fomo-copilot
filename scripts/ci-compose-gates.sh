@@ -295,7 +295,7 @@ compose exec -T postgres psql -U fomo -d fomo -c "insert into phasec_candidate (
 docker rm -f fomo-ci-fee >/dev/null 2>&1 || true
 docker run -d --name fomo-ci-fee --network "$network" --entrypoint node "$image" -e 'const http=require("node:http");http.createServer((req,res)=>{req.on("data",()=>{});req.on("end",()=>{res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify({jsonrpc:"2.0",id:1,result:{context:{slot:1},value:5000000}}));});}).listen(8792,"0.0.0.0");'
 compose --profile paper run -d --name fomo-ci-executor --no-deps --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
+  -e DATABASE_URL=postgres://fomo_exec_w1:password1@postgres:5432/fomo \
   -e SIGNER_URL=http://127.0.0.1:8790 \
   -e AUTHORIZER_URL=http://127.0.0.1:8791 \
   -e SIGNER_TOKEN=ci-signer-token \
@@ -352,7 +352,7 @@ test "$sells" = "0"
 used=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from risk_authorization where consumed_at is not null")
 test "$used" = "1"
 compose --profile paper run -d --name fomo-ci-reconcile --no-deps --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
+  -e DATABASE_URL=postgres://fomo_exec_w1:password1@postgres:5432/fomo \
   -e AUTOBUY_MODE=dry_run \
   screener apps/ingestor/dist/serviceLoop.js reconcile
 compose exec -T postgres psql -U fomo -d fomo <<'SQL'
@@ -396,7 +396,7 @@ test "$movement" = "swap"
 missing=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select missing from wallet_evidence_report where wallet = 'wallet-ci'")
 test "$missing" = "1"
 compose --profile paper run --rm --no-deps --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
+  -e DATABASE_URL=postgres://fomo_exec_w1:password1@postgres:5432/fomo \
   screener --input-type=module -e "$(cat <<'JS'
 import { createPool, recordParkedStrategies } from "@fomo/core";
 const pool = createPool(process.env.DATABASE_URL);
@@ -482,7 +482,7 @@ if grep -q '^DATABASE_URL=' /tmp/fomo-signer-env.txt; then
   exit 1
 fi
 docker exec fomo-ci-executor node --input-type=module -e 'const response = await fetch("http://127.0.0.1:8790/sign"); if (response.status !== 401) throw new Error(String(response.status));'
-denied_policy=$(compose exec -T postgres psql -U fomo_exec -d fomo -At -c "update risk_control set mode = 'signing_halt'" 2>&1 || true)
+denied_policy=$(compose exec -T postgres psql -U fomo_exec_w1 -d fomo -At -c "update risk_control set mode = 'signing_halt'" 2>&1 || true)
 echo "$denied_policy" | grep -q 'permission denied'
 buys_before=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
 compose exec -T postgres psql -U fomo -d fomo -c "notify fomo_admission, 'not-a-real-mint'"
@@ -540,7 +540,7 @@ docker exec fomo-ci-executor node --input-type=module -e 'const response = await
 expired_kept=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from risk_authorization where intent_id = 'expired-intent' and consumed_at is null")
 test "$expired_kept" = "1"
 docker update --restart unless-stopped fomo-ci-executor
-compose exec -T postgres psql -U fomo -d fomo -c "select pg_terminate_backend(pid) from pg_stat_activity where usename = 'fomo_exec' and query ilike 'listen%'"
+compose exec -T postgres psql -U fomo -d fomo -c "select pg_terminate_backend(pid) from pg_stat_activity where usename in ('fomo_exec_w1', 'fomo_exec_w2') and query ilike 'listen%'"
 compose exec -T postgres psql -U fomo -d fomo -c "notify fomo_admission, 'not-a-real-mint'"
 compose exec -T postgres psql -U fomo -d fomo -c "notify fomo_admission, 'not-a-real-mint'"
 catchup=$(compose exec -T postgres psql -U fomo -d fomo -At -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), 'metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s', 'post_graduation', 'wallet', 'pass', 'catch-up', false, false, now()) returning id")
@@ -588,7 +588,7 @@ compose exec -T postgres psql -U fomo -d fomo -c "update phasec_candidate set re
 race_id=$(compose exec -T postgres psql -U fomo -d fomo -At -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), 'race-mint', 'post_graduation', 'wallet', 'pass', 'two-workers', false, false, now()) returning id")
 compose exec -T postgres psql -U fomo -d fomo -c "insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at) values ('exec:candidate:${race_id}', 'reserved', 'executor', 'none', now()) on conflict do nothing"
 docker run --rm --network fomo-ci_internal --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
+  -e DATABASE_URL=postgres://fomo_exec_w1:password1@postgres:5432/fomo \
   -e RACE_ID="exec:candidate:${race_id}" \
   "$image" --input-type=module -e 'import { createPool, claimWork } from "@fomo/core"; const pool = createPool(process.env.DATABASE_URL); const found = await pool.query("select worker_id from execution_checkpoint where intent_id = $1 and stage = '"'"'reserved'"'"'", [process.env.RACE_ID]); const holder = found.rows[0] ? found.rows[0].worker_id : null; const decision = claimWork({ holder, workerId: "worker-b", leaseExpired: false, outcome: "none" }); process.stdout.write(JSON.stringify({ holder, decision }) + "\n"); if (decision.reason !== "other_worker" || decision.releaseReservation) process.exit(1); process.exit(0);'
 docker unpause fomo-ci-executor
@@ -608,7 +608,7 @@ insert into replay_observation (id, observed_at, kind, quoted, simulated, confir
   ('replay-outcome', '2026-06-01T00:00:00Z', 'outcome', null, null, 9);
 SQL
 docker run --rm --network fomo-ci_internal --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
+  -e DATABASE_URL=postgres://fomo_exec_w1:password1@postgres:5432/fomo \
   "$image" --input-type=module -e 'import { createPool, replaySchedule, REPLAY_SCORED_DAYS, runLogicalReplay } from "@fomo/core"; if (REPLAY_SCORED_DAYS !== 60) throw new Error("scored window"); const start = Date.parse("2026-01-01T00:00:00Z"); const schedule = replaySchedule(start); if (schedule.scoredEnds - schedule.warmupEnds !== 60 * 24 * 60 * 60 * 1000) throw new Error("span"); const pool = createPool(process.env.DATABASE_URL); const decision = await runLogicalReplay(pool, Date.parse("2026-04-01T00:00:00Z")); process.stdout.write(JSON.stringify(decision) + "\n"); if (decision.provesEdge !== false) throw new Error("edge"); if (decision.confirmed !== null) throw new Error("future fill visible"); if (!decision.outcomeOutstanding) throw new Error("outcome closed"); if (!decision.visibleIds.includes("replay-quote")) throw new Error("quote hidden"); if (decision.visibleIds.includes("replay-outcome")) throw new Error("future outcome visible"); if (decision.submissionToConfirmationMs !== null) throw new Error("confirmation mixed into the clock"); process.exit(0);'
 compose exec -T postgres psql -U fomo -d fomo -c "update risk_control set mode = 'open', bankroll = 20"
 docker stop fomo-ci-executor fomo-ci-signer fomo-ci-authorizer fomo-ci-reconcile fomo-ci-history fomo-ci-social fomo-ci-creator fomo-ci-wallet fomo-ci-evaluate fomo-ci-dashboard >/dev/null
@@ -1314,9 +1314,20 @@ stack_image="${image:-$(compose images -q screener)}"
 test -n "$stack_image"
 compose exec -T postgres psql -U fomo -d postgres -c "drop database if exists fomo_stack" || true
 compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "create database fomo_stack"
+# The stack runs as the shipped worker logins. Migrate, then apply the same roles file to this
+# database (the cluster roles already exist, so only their CREATE statements are skipped).
+docker run --rm --network "$network" \
+  -e DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo_stack \
+  -e POSTGRES_USER=fomo -e POSTGRES_PASSWORD=password1 -e POSTGRES_DB=fomo_stack \
+  -e HELIUS_API_KEY=ci-fake-helius \
+  --entrypoint node "$stack_image" apps/ingestor/dist/migrate.js
+sed '/^CREATE ROLE/,/;$/d' infra/sql/fomo-product-roles.sql \
+  | compose exec -T postgres psql -v ON_ERROR_STOP=1 -v role_password=password1 -v dbname=fomo_stack \
+      -U fomo -d fomo_stack -f -
 run_stack() {
   docker run --rm --network "$network" \
     -e DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo_stack \
+    -e STACK_WORKER_PASSWORD=password1 \
     -e STACK_CASE="$1" \
     -e STACK_INJECT="${2:-}" \
     --entrypoint node "$stack_image" packages/core/dist/execution/stackRun.js
@@ -1324,13 +1335,17 @@ run_stack() {
 run_stack stack-c
 run_stack stack-e
 set +e
-run_stack stack-c wrong-balance
-stack_c_negative=$?
-run_stack stack-e duplicate-signature
-stack_e_negative=$?
+negatives=0
+for negative in "stack-c wrong-balance" "stack-c duplicate-signature" \
+  "stack-e wrong-balance" "stack-e duplicate-signature"; do
+  # shellcheck disable=SC2086
+  if run_stack $negative; then echo "negative control passed: $negative" >&2; negatives=1; fi
+done
 set -e
-test "$stack_c_negative" -ne 0
-test "$stack_e_negative" -ne 0
+test "$negatives" -eq 0
+# The positive runs are repeatable on the same database.
+run_stack stack-c
+run_stack stack-e
 
 echo "docker daemon restart brings an unless-stopped container back"
 marker_image=$(docker images -q fomo-ci-screener:latest | head -n 1)

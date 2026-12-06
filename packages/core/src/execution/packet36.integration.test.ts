@@ -9,7 +9,8 @@ import type pg from "pg";
 
 import { createPool, migrate } from "../index.js";
 import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
-import { runExecutorOnce, type ExecutorClients } from "../workflow/servicePass.js";
+import { type ExecutorClients } from "../workflow/servicePass.js";
+import { recordTestEntryQuotes, runExecutorOnce } from "./entryQuotes.testSupport.js";
 import {
   authorizeIntent,
   createPostgresAuthorizationStore,
@@ -105,8 +106,11 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
     for (const role of [AUTH_ROLE, EXEC_ROLE]) {
       await admin.query(`
         do $$ begin
+          if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
+            create role fomo_exec nologin;
+          end if;
           if not exists (select 1 from pg_roles where rolname = '${role}') then
-            create role ${role} login password 'password1';
+            create role ${role} login password 'password1'${role.startsWith("fomo_exec") ? " in role fomo_exec" : ""};
           end if;
         end $$
       `);
@@ -273,6 +277,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
       "select count(*)::text as n from risk_authorization",
     );
     await enroll(box.db, "run-b", MINTS[0] ?? "", box.t0);
+    await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
     const second = await authorizeIntent(box.stack.store, {
       intentId: "run-b",
       mint: MINTS[0] ?? "",
@@ -383,11 +388,15 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
       entryDeadline: 1,
       reservationUsd: 5,
     };
+    // Each portfolio's authorization is backed by its own recorded order quote.
+    await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
     const first = await authorizeIntent(alpha, { ...request, intentId: "paper-a" });
+    await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
     const second = await authorizeIntent(beta, { ...request, intentId: "paper-b" });
     expect(first.ok).toBe(true);
     expect(second.ok).toBe(true);
     await enroll(box.db, "paper-a2", MINTS[0] ?? "", t0);
+    await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
     const again = await authorizeIntent(alpha, { ...request, intentId: "paper-a2" });
     expect(again).toEqual({ ok: false, reason: "exposure_open" });
     const domains = await box.db.query<{ execution_domain: string }>(
@@ -415,6 +424,9 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
       reservationUsd: 5,
     };
     const other = createPostgresAuthorizationStore(box.auth);
+    // One order quote per racer, so the loser is refused by the exposure gate, not by quote reuse.
+    await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
+    await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
     const [left, right] = await Promise.all([
       authorizeIntent(s.store, { ...request, intentId: "race-a" }),
       authorizeIntent(other, { ...request, intentId: "race-b" }),
@@ -442,6 +454,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
       "update risk_reservation set purpose = 'simulated_holding' where purpose = 'entry'",
     );
     await enroll(box.db, "race-c", MINTS[0] ?? "", t0);
+    await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
     const heldOpen = await authorizeIntent(s.store, { ...request, intentId: "race-c" });
     expect(heldOpen).toEqual({ ok: false, reason: "exposure_open" });
     expect(

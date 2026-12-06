@@ -8,10 +8,10 @@ import { syncMarketMinutes } from "../history/sync.js";
 import {
   recordFillInventory,
   runEvaluationOnce,
-  runExecutorOnce,
   runReconcileOnce,
   type ExecutorClients,
 } from "../workflow/servicePass.js";
+import { runExecutorOnce } from "./entryQuotes.testSupport.js";
 import { TEST_SIGNER_WALLET } from "./testWallet.js";
 
 const databaseUrl = process.env["PHASEC_TEST_DATABASE_URL"];

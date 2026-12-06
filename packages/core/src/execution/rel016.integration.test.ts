@@ -15,13 +15,13 @@ import {
   recordFillInventory,
   recordSimulatedOutcome,
   reserveExitLeg,
-  runExecutorOnce,
   runFillQuoteOnce,
   runQuoteOnce,
   settleSimulatedFills,
   settleSimulatedOutcome,
   type ExecutorClients,
 } from "../workflow/servicePass.js";
+import { recordTestEntryQuotes, runExecutorOnce } from "./entryQuotes.testSupport.js";
 import { jupiterQuoteProvider } from "../workflow/jupiterQuote.js";
 import { accountFromLabel } from "./message.js";
 import { createPostgresAuthorizationStore, startAuthorizer } from "./authorizer.js";
@@ -113,8 +113,11 @@ describe.skipIf(!databaseUrl)(
       for (const role of [AUTH_ROLE, EXEC_ROLE]) {
         await admin.query(`
         do $$ begin
+          if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
+            create role fomo_exec nologin;
+          end if;
           if not exists (select 1 from pg_roles where rolname = '${role}') then
-            create role ${role} login password 'password1';
+            create role ${role} login password 'password1'${role.startsWith("fomo_exec") ? " in role fomo_exec" : ""};
           end if;
         end $$
       `);
@@ -291,6 +294,7 @@ describe.skipIf(!databaseUrl)(
           [run, mint, at],
         );
       await qualify("run-early", new Date(Date.now() - 20_000));
+      await recordTestEntryQuotes(box.db, { mints: [mint] });
       const early = await post(`${authorizer.url}/authorize`, {
         intentId: "run-early",
         mint,
@@ -301,6 +305,7 @@ describe.skipIf(!databaseUrl)(
       });
       expect(early).toMatchObject({ ok: false, reason: "entry_not_due" });
       await qualify("run-other", new Date(Date.now() - 190_000));
+      await recordTestEntryQuotes(box.db, { mints: [mint] });
       const foreign = await post(`${authorizer.url}/authorize`, {
         intentId: "run-other",
         mint,
@@ -313,6 +318,7 @@ describe.skipIf(!databaseUrl)(
       expect(foreign).toMatchObject({ ok: false, reason: "account_mismatch" });
       expect((await box.db.query("select 1 from risk_reservation")).rowCount).toBe(0);
       expect((await box.db.query("select 1 from risk_authorization")).rowCount).toBe(0);
+      await recordTestEntryQuotes(box.db, { mints: [mint] });
       const due = await post(`${authorizer.url}/authorize`, {
         intentId: "run-other",
         mint,
@@ -630,8 +636,11 @@ describe.skipIf(!databaseUrl)(
       const otherRole = "fomo_exec_r16b";
       await admin.query(`
         do $$ begin
+          if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
+            create role fomo_exec nologin;
+          end if;
           if not exists (select 1 from pg_roles where rolname = '${otherRole}') then
-            create role ${otherRole} login password 'other-password';
+            create role ${otherRole} login password 'other-password' in role fomo_exec;
           end if;
         end $$
       `);

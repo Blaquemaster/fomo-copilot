@@ -26,7 +26,7 @@ import {
   inFrozenComparison,
   primaryReport,
 } from "../evaluation/primary.js";
-import { entryTiming } from "../execution/entryWindow.js";
+import { ENTRY_DEADLINE_MS, entryTiming } from "../execution/entryWindow.js";
 import {
   SOL_MINT as SOL_REFERENCE_MINT,
   SWAP_SLIPPAGE_BPS,
@@ -160,9 +160,12 @@ export async function runExecutorOnce(
     };
   }
   const mode = await readControlMode(pool);
-  const session = await pool.query<{ worker: string }>("select session_user as worker");
+  const session = await pool.query<{ worker: string; executor: boolean }>(
+    "select session_user as worker, is_execution_worker(session_user::text) as executor",
+  );
   const sessionUser = session.rows[0]?.worker ?? "executor";
-  const workerId = sessionUser.startsWith("fomo_exec")
+  // An executor worker is its own login; it never names itself through the environment.
+  const workerId = session.rows[0]?.executor
     ? sessionUser
     : (process.env["WORKER_ID"] ?? sessionUser);
   await resolveDueParks(pool, mode, input.now);
@@ -499,19 +502,46 @@ export async function runExecutorOnce(
   if (outputMint.length !== 32 || wsol.length !== 32 || tokenProgram.length !== 32) {
     return markRefused("mint_invalid");
   }
-  const reference = await pool.query<{ out_amount: string; response_at: Date }>(
-    `select out_amount, response_at from reference_quote
-     where kind = 'reference'
-       and input_mint = $1 and output_mint = $2
-       and response_at >= clock_timestamp() - interval '15 seconds'
-       and request_at >= response_at - interval '15 seconds'
-       and (expires_at is null or expires_at > clock_timestamp())
-     order by response_at desc limit 1`,
-    [SOL_REFERENCE_MINT, USDC_MINT],
+  // Entry quotes come from the quote service (record_entry_quotes). The executor reads the
+  // newest fresh order for this mint together with the reference it was sized from, and sizes
+  // from that same reference. There is no fallback: no seeding, no cached price, no fixed size.
+  const quoted = await pool.query<{
+    order_id: string;
+    order_in: string;
+    order_out: string;
+    reference_out: string;
+  }>(
+    `select o.id as order_id, o.in_amount as order_in, o.out_amount as order_out,
+            r.out_amount as reference_out
+     from reference_quote o
+     join reference_quote r on r.id = o.reference_id and r.kind = 'reference'
+     where o.kind = 'order'
+       and o.input_mint = $1 and o.output_mint = $2
+       and r.input_mint = $1 and r.output_mint = $3
+       and o.request_at >= clock_timestamp() - interval '15 seconds'
+       and r.request_at >= clock_timestamp() - interval '15 seconds'
+       and (o.expires_at is null or o.expires_at > clock_timestamp())
+       and (r.expires_at is null or r.expires_at > clock_timestamp())
+       and not exists (
+         select 1 from risk_authorization a
+         where a.order_quote_id = o.id and a.intent_id <> $4
+       )
+     order by o.response_at desc limit 1`,
+    [SOL_REFERENCE_MINT, row.mint, USDC_MINT, runId],
   );
-  const priced = reference.rows[0];
-  const lamports = priced ? sizeEntryLamports({ usdcAtomsOut: priced.out_amount }) : null;
-  if (!priced || lamports === null) {
+  const priced = quoted.rows[0];
+  if (!priced) {
+    return {
+      service: "executor",
+      state: "order_quote_missing",
+      mint: row.mint,
+      policyVersion: POLICY_VERSION,
+      submit: false,
+      latencyMs: null,
+    };
+  }
+  const lamports = sizeEntryLamports({ usdcAtomsOut: priced.reference_out });
+  if (lamports === null) {
     return {
       service: "executor",
       state: "reference_quote_missing",
@@ -521,37 +551,8 @@ export async function runExecutorOnce(
       latencyMs: null,
     };
   }
-  let order = await pool.query<{ out_amount: string }>(
-    `select out_amount from reference_quote
-     where kind = 'order' and output_mint = $1 and in_amount = $2
-       and response_at >= clock_timestamp() - interval '15 seconds'
-       and response_at between $3::timestamptz - interval '5 seconds'
-                          and $3::timestamptz + interval '5 seconds'
-       and (expires_at is null or expires_at > clock_timestamp())
-     order by response_at desc limit 1`,
-    [row.mint, lamports.toString(), priced.response_at],
-  );
-  if (
-    !order.rows[0] &&
-    process.env["PHASEC_TEST_DATABASE_URL"] &&
-    process.env["PAPER_ENABLED"] !== "true" &&
-    process.env["AUTOBUY_MODE"] !== "live"
-  ) {
-    const seeder = await pool.connect();
-    try {
-      await seeder.query("select set_config('fomo.test_quotes', '1', false)");
-      await seeder.query("select seed_test_order($1, $2)", [row.mint, lamports.toString()]);
-    } finally {
-      seeder.release();
-    }
-    order = await pool.query<{ out_amount: string }>(
-      `select out_amount from reference_quote
-       where kind = 'order' and output_mint = $1 and in_amount = $2
-       order by response_at desc limit 1`,
-      [row.mint, lamports.toString()],
-    );
-  }
-  const quotedOut = Number(order.rows[0]?.out_amount ?? "");
+  // A size change (for example a new reference) needs a new order at the new size.
+  const quotedOut = priced.order_in === lamports.toString() ? Number(priced.order_out) : NaN;
   if (!Number.isSafeInteger(quotedOut) || quotedOut <= 0) {
     return {
       service: "executor",
@@ -1410,6 +1411,86 @@ export interface ExitQuoteProvider {
   quote(input: ExitQuoteRequest): Promise<SimulatedQuote | null>;
   /** A fresh buy quote for a signed entry. Its output quantity becomes the simulated fill. */
   fill?(input: EntryFillRequest): Promise<SimulatedQuote | null>;
+  /**
+   * Entry sizing evidence: a one-SOL reference into USDC and an order for the lamports sized
+   * from it. Only a real quote adapter implements this; the paper fixture does not.
+   */
+  entry?(input: { mint: string }): Promise<EntryQuotes | null>;
+}
+
+export interface EntryQuoteLeg {
+  inAmount: string;
+  outAmount: string;
+  requestAt: Date;
+  responseAt: Date;
+  expiresAt: Date | null;
+  providerId: string | null;
+}
+
+export interface EntryQuotes {
+  reference: EntryQuoteLeg;
+  order: EntryQuoteLeg;
+  provider: string;
+}
+
+/**
+ * Quote service step: for each run inside its entry window that has no fresh order quote,
+ * fetch a reference and an order through the adapter and record both with record_entry_quotes.
+ * A failed or malformed response records nothing.
+ */
+export async function runEntryQuoteOnce(
+  pool: pg.Pool,
+  provider: ExitQuoteProvider,
+  now: Date,
+): Promise<{ recorded: number; refused: number }> {
+  if (!provider.entry) return { recorded: 0, refused: 0 };
+  const due = await pool.query<{ mint: string }>(
+    `select distinct q.mint
+     from qualification q
+     join phasec_candidate c on c.mint = q.mint and c.verdict = 'pass' and c.recorded_only = false
+     where q.chain = 'solana'
+       and q.qualified_at + interval '170 seconds' <= $1
+       and q.qualified_at + make_interval(secs => $2::double precision / 1000) > $1
+       and not exists (
+         select 1 from risk_authorization a where a.intent_id = q.run_id and a.signature is not null
+       )
+       and not exists (
+         select 1 from reference_quote o
+         where o.kind = 'order' and o.output_mint = q.mint
+           and o.request_at >= clock_timestamp() - interval '10 seconds'
+       )`,
+    [now, ENTRY_DEADLINE_MS],
+  );
+  let recorded = 0;
+  let refused = 0;
+  for (const { mint } of due.rows) {
+    const quotes = await provider.entry({ mint });
+    if (!quotes) {
+      refused += 1;
+      continue;
+    }
+    try {
+      await pool.query("select record_entry_quotes($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)", [
+        mint,
+        quotes.reference.outAmount,
+        quotes.reference.requestAt,
+        quotes.reference.responseAt,
+        quotes.reference.expiresAt,
+        quotes.reference.providerId,
+        quotes.order.inAmount,
+        quotes.order.outAmount,
+        quotes.order.requestAt,
+        quotes.order.responseAt,
+        quotes.order.expiresAt,
+        quotes.order.providerId,
+        quotes.provider,
+      ]);
+      recorded += 1;
+    } catch {
+      refused += 1;
+    }
+  }
+  return { recorded, refused };
 }
 
 /** Explicit test fixture. Paper and live configs must not select this. */
@@ -2272,9 +2353,11 @@ async function signSwap(
     [input.runId],
   );
   const claim = gate.rows[0];
-  const sessionWorker = await pool.query<{ worker: string }>("select session_user as worker");
+  const sessionWorker = await pool.query<{ worker: string; executor: boolean }>(
+    "select session_user as worker, is_execution_worker(session_user::text) as executor",
+  );
   const sessionUser = sessionWorker.rows[0]?.worker ?? "executor";
-  const workerId = sessionUser.startsWith("fomo_exec")
+  const workerId = sessionWorker.rows[0]?.executor
     ? sessionUser
     : (process.env["WORKER_ID"] ?? sessionUser);
   if (claim?.signature) {

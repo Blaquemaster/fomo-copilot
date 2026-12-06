@@ -5,9 +5,9 @@ import { createPool, migrate } from "../index.js";
 import {
   recordFillInventory,
   renewHeldExitLease,
-  runExecutorOnce,
   type ExecutorClients,
 } from "../workflow/servicePass.js";
+import { recordTestEntryQuotes, runExecutorOnce } from "./entryQuotes.testSupport.js";
 import { authorizeIntent, createPostgresAuthorizationStore } from "./authorizer.js";
 import { encodeBase58 } from "../ingest/base58.js";
 import { accountFromLabel } from "./message.js";
@@ -227,6 +227,7 @@ describe.skipIf(!databaseUrl)("REL-012 review gaps", () => {
     const store = createPostgresAuthorizationStore(authPool);
     const wallet = encodeBase58(accountFromLabel("wallet"));
     const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
+    await recordTestEntryQuotes(db, { mints: [entryMint] });
     const issued = await authorizeIntent(store, {
       intentId: "auth-role",
       mint: entryMint,

@@ -1,9 +1,11 @@
 import { quoteUrlAllowed } from "../phasec/market.js";
 import { SOL_MINT, USDC_MINT, jupiterQuoteUrl } from "../phasec/quote.js";
+import { sizeEntryLamports } from "../execution/entrySizing.js";
 import {
   fixtureExitQuoteProvider,
   fixtureQuotesAllowed,
   type EntryFillRequest,
+  type EntryQuotes,
   type ExitQuoteProvider,
   type ExitQuoteRequest,
   type SimulatedQuote,
@@ -89,6 +91,48 @@ export function jupiterQuoteProvider(options: JupiterQuoteOptions = {}): ExitQuo
         provider: "jupiter",
       };
     },
+    async entry(input: { mint: string }): Promise<EntryQuotes | null> {
+      // Stamped at dispatch and on arrival. Freshness is counted from the request.
+      const refRequestAt = new Date();
+      const ref = await requestQuote(SOL_MINT, USDC_MINT, "1000000000");
+      const refResponseAt = new Date();
+      if (!ref) return null;
+      const refOut = integerText(ref["outAmount"]);
+      if (refOut === null || integerText(ref["inAmount"]) !== "1000000000") return null;
+      const lamports = sizeEntryLamports({ usdcAtomsOut: refOut });
+      if (lamports === null || lamports <= 0n) return null;
+      const orderRequestAt = new Date();
+      const order = await requestQuote(SOL_MINT, input.mint, lamports.toString());
+      const orderResponseAt = new Date();
+      if (!order) return null;
+      const orderOut = integerText(order["outAmount"]);
+      const threshold = integerText(order["otherAmountThreshold"]);
+      if (orderOut === null || threshold === null || BigInt(threshold) > BigInt(orderOut)) {
+        return null;
+      }
+      if (integerText(order["inAmount"]) !== lamports.toString()) return null;
+      if (order["outputMint"] !== undefined && order["outputMint"] !== input.mint) return null;
+      if (ref["outputMint"] !== undefined && ref["outputMint"] !== USDC_MINT) return null;
+      return {
+        reference: {
+          inAmount: "1000000000",
+          outAmount: refOut,
+          requestAt: refRequestAt,
+          responseAt: refResponseAt,
+          expiresAt: null,
+          providerId: contextId(ref),
+        },
+        order: {
+          inAmount: lamports.toString(),
+          outAmount: orderOut,
+          requestAt: orderRequestAt,
+          responseAt: orderResponseAt,
+          expiresAt: null,
+          providerId: contextId(order),
+        },
+        provider: "jupiter",
+      };
+    },
     async fill(input: EntryFillRequest): Promise<SimulatedQuote | null> {
       const body = await requestQuote(input.inputMint, input.outputMint, String(input.inAmount));
       if (!body) return null;
@@ -120,6 +164,17 @@ export function jupiterQuoteProvider(options: JupiterQuoteOptions = {}): ExitQuo
       };
     },
   };
+}
+
+/** A positive integer amount as decimal text, or null. Amounts stay exact; no float rounding. */
+function integerText(value: unknown): string | null {
+  const text = typeof value === "number" && Number.isSafeInteger(value) ? String(value) : value;
+  return typeof text === "string" && /^[1-9][0-9]*$/.test(text) ? text : null;
+}
+
+function contextId(body: Record<string, unknown>): string | null {
+  const slot = body["contextSlot"];
+  return typeof slot === "number" || typeof slot === "string" ? String(slot) : null;
 }
 
 /** Pool fee from the route plan, in the fee mint's raw units. Evidence only; mixed mints are not summed. */

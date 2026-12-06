@@ -2,11 +2,8 @@ import { afterAll, describe, expect, it } from "vitest";
 import type pg from "pg";
 
 import { createPool, migrate } from "../index.js";
-import {
-  runExecutorOnce,
-  recordFillInventory,
-  type ExecutorClients,
-} from "../workflow/servicePass.js";
+import { recordFillInventory, type ExecutorClients } from "../workflow/servicePass.js";
+import { recordTestEntryQuotes, runExecutorOnce } from "./entryQuotes.testSupport.js";
 import { createPostgresAuthorizationStore, authorizeIntent } from "./authorizer.js";
 import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
 import { accountFromLabel } from "./message.js";
@@ -243,6 +240,7 @@ describe.skipIf(!databaseUrl)("packet 34 durable rules", () => {
     const store = createPostgresAuthorizationStore(db);
     const wallet = encodeBase58(accountFromLabel("wallet"));
     const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
+    await recordTestEntryQuotes(db, { mints: ["mint-a"] });
     const issued = await authorizeIntent(store, {
       intentId: "packet-auth",
       mint: "mint-a",

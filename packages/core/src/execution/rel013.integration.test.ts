@@ -12,10 +12,10 @@ import { encodeBase58 } from "../ingest/base58.js";
 import {
   recordFillInventory,
   renewHeldExitLease,
-  runExecutorOnce,
   settleSimulatedFills,
   type ExecutorClients,
 } from "../workflow/servicePass.js";
+import { recordTestEntryQuotes, runExecutorOnce } from "./entryQuotes.testSupport.js";
 import { createPostgresAuthorizationStore, startAuthorizer } from "./authorizer.js";
 import { startIsolatedSigner } from "./signer.js";
 
@@ -245,6 +245,7 @@ describe.skipIf(!databaseUrl)("REL-013 acceptance corrections (packet 36)", () =
     expect(record.signed).toBe(false);
 
     // An entry grant without a bound deadline is never issued.
+    await recordTestEntryQuotes(db, { mints: [MINTS[0] ?? ""] });
     const missing = (await post(`${s.authorizerUrl}/authorize`, "at", {
       intentId: "no-deadline",
       mint: MINTS[0],
@@ -390,7 +391,14 @@ describe.skipIf(!databaseUrl)("REL-013 acceptance corrections (packet 36)", () =
     const role = "fomo_exec_rel013";
     await db.query(`drop owned by ${role}`).catch(() => undefined);
     await admin.query(`drop role if exists ${role}`).catch(() => undefined);
-    await admin.query(`create role ${role} login password 'password1'`);
+    await admin.query(`
+      do $$ begin
+        if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
+          create role fomo_exec nologin;
+        end if;
+      end $$
+    `);
+    await admin.query(`create role ${role} login password 'password1' in role fomo_exec`);
     await db.query(`grant usage on schema public to ${role}`);
     // Apply exactly the fomo_exec statements from the shipped role file, renamed.
     const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
