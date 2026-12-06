@@ -1,0 +1,3339 @@
+From 524eebdfa56a8afb4dba1325de9aa55defe8a681 Mon Sep 17 00:00:00 2001
+From: "Grok Bot (for Arvin Morgan)" <grok-bot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:08:02 -0500
+Subject: [PATCH 1/5] Give executor workers their own logins, bind entries to
+ recorded quotes, and book fees once
+
+- fomo_exec becomes a NOLOGIN group; fomo_exec_w1/w2 are distinct worker logins that inherit it
+  without SET ROLE. Worker identity is group membership (is_execution_worker), not
+  LIKE 'fomo_exec%', and a supplied worker id that names another login is refused.
+- migrate() no longer re-grants direct INSERT/UPDATE on execution_claim, execution_park or
+  UPDATE(worker_id, recorded_at) on execution_checkpoint; it revokes them on every run.
+- seed_test_order, the executor's PHASEC_TEST_DATABASE_URL quote fallback and the env-seeded
+  reference are removed. Entry quotes enter only through record_entry_quotes (fomo_screen),
+  which refuses executor sessions, unsized orders, stale requests and skew; rows are stamped
+  with recorded_by and linked order -> reference.
+- The screener's quote step fetches a one-SOL reference and the order sized from it through
+  the Jupiter adapter. The authorizer binds the message to one recorded order and its
+  reference (size, min-out floor, freshness from request, expiry, mint, currency, skew,
+  executor-written, reuse) and records both ids on the authorization.
+- A receipt books the network fee once as its own SOL row; the reservation row is unchanged.
+  Sales, including partial ones, get FOMO counterfactual USD rows that never touch cash.
+- stack-c/stack-e run as the shipped worker logins, assert evidence read back, are
+  repeatable, and fail on injected wrong balances and duplicate signatures.
+---
+ docs/completion/matrix.md                     |   2 +-
+ docs/ingestor-role-rollout.md                 |   4 +
+ infra/sql/fomo-product-roles.sql              |  28 +-
+ packages/core/src/db/ingest.ts                | 273 +++++++++++---
+ packages/core/src/db/phasec.ts                |   3 +-
+ packages/core/src/execution/authorizer.ts     | 263 ++++++++++++--
+ .../core/src/execution/entryQuotes.test.ts    |  93 +++++
+ .../src/execution/entryQuotes.testSupport.ts  |  77 ++++
+ .../execution/packet34.integration.test.ts    |   8 +-
+ .../execution/packet36.integration.test.ts    |  17 +-
+ .../execution/packet37.integration.test.ts    |  13 +-
+ .../src/execution/rel008.integration.test.ts  |   2 +-
+ .../src/execution/rel010.integration.test.ts  |   2 +-
+ .../src/execution/rel011.integration.test.ts  |   2 +-
+ .../execution/rel012.gaps.integration.test.ts |   3 +-
+ .../src/execution/rel012.integration.test.ts  |   2 +-
+ .../src/execution/rel013.integration.test.ts  |  12 +-
+ .../src/execution/rel015.integration.test.ts  |   8 +-
+ .../src/execution/rel016.integration.test.ts  |  15 +-
+ .../src/execution/rel017.integration.test.ts  |   5 +-
+ .../src/execution/rel019.integration.test.ts  | 276 ++++++++++++++
+ packages/core/src/execution/stackRun.ts       | 336 ++++++++++++------
+ packages/core/src/index.ts                    |   2 +
+ packages/core/src/workflow/jupiterQuote.ts    |  55 +++
+ packages/core/src/workflow/servicePass.ts     | 179 +++++++---
+ scripts/ci-compose-gates.sh                   |  41 ++-
+ 26 files changed, 1444 insertions(+), 277 deletions(-)
+ create mode 100644 packages/core/src/execution/entryQuotes.test.ts
+ create mode 100644 packages/core/src/execution/entryQuotes.testSupport.ts
+ create mode 100644 packages/core/src/execution/rel019.integration.test.ts
+
+diff --git a/docs/completion/matrix.md b/docs/completion/matrix.md
+index 97f7bfa..8b31da4 100644
+--- a/docs/completion/matrix.md
++++ b/docs/completion/matrix.md
+@@ -64,7 +64,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
+ 
+ - Requirement: store chain time, observation time, and decision time separately. Store provenance, recovery status, parser version, wallet-list version, and run identity. A later backfill must not look as if an earlier decision could see it.
+ - Status: build-complete.
+-- Evidence: Compose service `executor` runs `serviceLoop.js executor` under profile `completion`. CI runs it as `fomo_exec` and checks the stored times.
++- Evidence: Compose service `executor` runs `serviceLoop.js executor` under profile `completion`. CI runs it as the worker login `fomo_exec_w1` (a member of the NOLOGIN `fomo_exec` group) and checks the stored times.
+ - What exists: `decisionTimes` stores chain time, observation time, and decision time separately, plus parser version `solana-2026-11-28`. `eventVisibleToDecision` marks a later backfill as not visible. The workflow stores both.
+ - Remaining work: none for that check. Older ingest rows do not all carry the three times yet.
+ - Dependency: ACC-001.
+diff --git a/docs/ingestor-role-rollout.md b/docs/ingestor-role-rollout.md
+index 2a60475..53c0295 100644
+--- a/docs/ingestor-role-rollout.md
++++ b/docs/ingestor-role-rollout.md
+@@ -39,6 +39,10 @@ The completed compose ingestor sets `INGESTOR_SKIP_MIGRATE=true` and `POSTGRES_U
+ 
+ `infra/sql/fomo-product-roles.sql` names every grant. CI applies that file and does not keep a second grant list. The grants include history (`minute_aggregate`, `raw_market_evidence`), social (`social_observation`), creator (`creator_launch`, `creator_holding`, `creator_sale`, `creator_relationship`, `creator_event`), and pump (`pump_coin`, `pump_trade`, `pump_coin_stats`), plus the ingest bookkeeping tables the loop writes. `raw_events` stays append-only. `fomo_ingest` cannot create tables.
+ 
++Executor workers do not share a login. `fomo_exec` is a NOLOGIN group that holds the executor grants; `fomo_exec_w1` and `fomo_exec_w2` are separate logins that inherit it without `SET ROLE` to the group or to each other. Each executor process connects as its own worker login, and the lease, checkpoint and park functions take the worker id from `session_user` and refuse a supplied id that names another login. Applying the roles file to a database where `fomo_exec` was a login turns it into the group. `migrate()` does not grant direct claim, park or checkpoint writes; it revokes them on every run.
++
++Entry quotes are evidence the executor cannot write. The quote step in the screener (`fomo_screen`) records a one-SOL reference and the order sized from it through `record_entry_quotes`. The authorizer binds an entry message to one recorded order and its reference and records both ids on the authorization.
++
+ `migrate()` runs only in the `migrate` service, as the database owner. The ingestor service sets `INGESTOR_SKIP_MIGRATE=true`, so it does not migrate. `docker compose up` does not start the migrate profile. Postgres keeps `POSTGRES_USER` from `.env`, which stays `fomo`. Do not point that variable at `fomo_ingest`.
+ 
+ ### Rollout
+diff --git a/infra/sql/fomo-product-roles.sql b/infra/sql/fomo-product-roles.sql
+index d2e137e..3c3606e 100644
+--- a/infra/sql/fomo-product-roles.sql
++++ b/infra/sql/fomo-product-roles.sql
+@@ -13,18 +13,31 @@ CREATE ROLE fomo_ingest LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
+   CONNECTION LIMIT 4 PASSWORD :'role_password';
+ CREATE ROLE fomo_screen LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
+   CONNECTION LIMIT 4 PASSWORD :'role_password';
+-CREATE ROLE fomo_exec LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
+-  CONNECTION LIMIT 4 PASSWORD :'role_password';
++-- fomo_exec is the executor privilege group. It cannot log in. Each executor worker is its
++-- own login that inherits the group's grants and cannot SET ROLE to the group or a sibling,
++-- so a lease holder is identified by session_user and one worker cannot act as another.
++CREATE ROLE fomo_exec NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+ CREATE ROLE fomo_auth LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
+   CONNECTION LIMIT 4 PASSWORD :'role_password';
+ CREATE ROLE fomo_report LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
+   CONNECTION LIMIT 4 PASSWORD :'role_password';
+ 
++-- Upgrade from a database where fomo_exec was a login: it becomes the NOLOGIN group.
++ALTER ROLE fomo_exec NOLOGIN PASSWORD NULL;
++SELECT format(
++  'CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT CONNECTION LIMIT 4 PASSWORD %L',
++  r, :'role_password')
++FROM unnest(ARRAY['fomo_exec_w1', 'fomo_exec_w2']) AS r
++WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r)
++\gexec
++GRANT fomo_exec TO fomo_exec_w1, fomo_exec_w2 WITH INHERIT TRUE, SET FALSE;
+ REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+-REVOKE CREATE ON SCHEMA public FROM fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
++REVOKE CREATE ON SCHEMA public FROM fomo_ingest, fomo_screen, fomo_exec, fomo_exec_w1, fomo_exec_w2,
++  fomo_auth, fomo_report;
+ -- No service needs temporary tables. A temporary table can shadow a real one by name.
+ REVOKE TEMPORARY ON DATABASE :"dbname" FROM PUBLIC;
+-GRANT CONNECT ON DATABASE :"dbname" TO fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
++GRANT CONNECT ON DATABASE :"dbname" TO fomo_ingest, fomo_screen, fomo_exec, fomo_exec_w1, fomo_exec_w2,
++  fomo_auth, fomo_report;
+ GRANT USAGE ON SCHEMA public TO fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
+ 
+ -- Reporting reads diagnostic_spend. The table is created here so this grant has a target.
+@@ -115,6 +128,9 @@ GRANT SELECT ON TABLE risk_authorization TO fomo_screen;
+ -- The quote service records simulated entry fills from a fresh quote, through a checked function.
+ GRANT SELECT ON TABLE cash_entry, execution_checkpoint TO fomo_screen;
+ GRANT EXECUTE ON FUNCTION record_simulated_fill(text, double precision, double precision, double precision, timestamptz, text, text, text, double precision, text, text, text) TO fomo_screen;
++-- The quote service records entry quotes. The executor reads them and cannot write them.
++GRANT EXECUTE ON FUNCTION record_entry_quotes(text, text, timestamptz, timestamptz, timestamptz, text, text, text, timestamptz, timestamptz, timestamptz, text, text) TO fomo_screen;
++GRANT SELECT ON TABLE reference_quote TO fomo_screen;
+ GRANT USAGE, SELECT ON SEQUENCE phasec_candidate_id_seq, phasec_alert_id_seq TO fomo_screen;
+ REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE raw_events FROM fomo_screen;
+ 
+@@ -180,7 +196,8 @@ REVOKE UPDATE ON TABLE risk_reservation FROM fomo_exec;
+ GRANT SELECT ON TABLE
+   risk_control, risk_reservation, risk_authorization, replay_observation, execution_receipt
+   TO fomo_exec;
+--- Claim, checkpoint and park writes go through functions. The worker id is session_user.
++-- Claim, checkpoint and park writes go through functions. The worker id is session_user, and a
++-- supplied id that names another login is refused.
+ REVOKE INSERT, UPDATE, DELETE ON TABLE execution_claim FROM fomo_exec;
+ REVOKE INSERT, UPDATE ON TABLE execution_checkpoint FROM fomo_exec;
+ REVOKE UPDATE (worker_id, recorded_at) ON TABLE execution_checkpoint FROM fomo_exec;
+@@ -193,7 +210,6 @@ GRANT EXECUTE ON FUNCTION record_checkpoint(text, bigint, text, text, text, text
+ GRANT EXECUTE ON FUNCTION park_blocked(text, text, text, timestamptz, timestamptz) TO fomo_exec;
+ GRANT EXECUTE ON FUNCTION resolve_park(text, timestamptz) TO fomo_exec;
+ GRANT EXECUTE ON FUNCTION resolve_due_parks(timestamptz, text) TO fomo_exec;
+-GRANT EXECUTE ON FUNCTION seed_test_order(text, text) TO fomo_exec;
+ GRANT SELECT ON TABLE reference_quote TO fomo_exec;
+ 
+ -- fomo_auth issues one authorization and does not delete it. It reads only the enrollment
+diff --git a/packages/core/src/db/ingest.ts b/packages/core/src/db/ingest.ts
+index a16edb1..b9ef132 100644
+--- a/packages/core/src/db/ingest.ts
++++ b/packages/core/src/db/ingest.ts
+@@ -1600,13 +1600,43 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+       before update or delete on qualification
+       for each row execute function qualification_immutable()
+     `);
++    // Executor workers are distinct logins that inherit the NOLOGIN fomo_exec group. Identity is
++    // membership in that group, not a name pattern: LIKE 'fomo_exec%' treats "_" as a wildcard
++    // and would admit any role whose name merely starts that way.
++    await client.query(`
++      create or replace function is_execution_worker(p_role text) returns boolean
++      language sql stable set search_path = pg_catalog, public, pg_temp as $$
++        select p_role = 'fomo_exec' or exists (
++          select 1
++          from pg_catalog.pg_auth_members m
++          join pg_catalog.pg_roles g on g.oid = m.roleid
++          join pg_catalog.pg_roles u on u.oid = m.member
++          where g.rolname = 'fomo_exec' and u.rolname = p_role
++        )
++      $$
++    `);
++    // A worker cannot name another worker. A supplied id that differs from the login is refused,
++    // not silently replaced, so a spoof attempt is visible.
++    await client.query(`
++      create or replace function execution_worker_id(p_worker text) returns text
++      language plpgsql stable set search_path = pg_catalog, public, pg_temp as $$
++      begin
++        if is_execution_worker(session_user::text) then
++          if nullif(p_worker, '') is not null and p_worker <> session_user::text then
++            raise exception 'worker id is not the session login' using errcode = '42501';
++          end if;
++          return session_user::text;
++        end if;
++        return coalesce(nullif(p_worker, ''), session_user::text);
++      end $$
++    `);
+     await client.query(`
+       create or replace function freeze_enrollment_t0() returns trigger
+       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+       declare
+         qualified timestamptz;
+       begin
+-        if session_user not like 'fomo_exec%' then
++        if not is_execution_worker(session_user::text) then
+           return new;
+         end if;
+         select qualified_at into qualified
+@@ -2122,6 +2152,11 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+         set quantity = quantity - outcome.quantity, observed_at = now()
+         where mint = rec.mint and holding = 'simulated';
+         update exit_leg set state = 'settled' where id = outcome.exit_leg_id;
++        if to_regprocedure('record_sale_counterfactual_fees(text, text, numeric)') is not null then
++          perform record_sale_counterfactual_fees(
++            outcome.exit_leg_id, p_outcome, outcome.proceeds::numeric
++          );
++        end if;
+         insert into risk_reservation_audit
+           (reservation_id, mint, purpose, amount, execution_domain, cluster, account, transition, detail,
+            proceeds, fee)
+@@ -2160,7 +2195,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+       create or replace function cash_entry_executor_guard() returns trigger
+       language plpgsql set search_path = pg_catalog, public, pg_temp as $$
+       begin
+-        if session_user like 'fomo_exec%' and current_user like 'fomo_exec%' then
++        if is_execution_worker(session_user::text) and is_execution_worker(current_user::text) then
+           if tg_op = 'UPDATE' then
+             raise exception 'cash rows are not edited by the executor' using errcode = '42501';
+           end if;
+@@ -2225,7 +2260,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+       create or replace function execution_checkpoint_executor_guard() returns trigger
+       language plpgsql set search_path = pg_catalog, public, pg_temp as $$
+       begin
+-        if session_user like 'fomo_exec%' and current_user like 'fomo_exec%' then
++        if is_execution_worker(session_user::text) and is_execution_worker(current_user::text) then
+           if tg_op = 'INSERT' then
+             if new.stage not in ('reserved', 'authorized', 'signed', 'failed')
+                or coalesce(new.outcome, 'none') not in ('none', 'rejected') then
+@@ -2489,6 +2524,9 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+                   'quantity=confirmed', 'confirmed', now())
+           on conflict (chain_event_id, kind) where chain_event_id is not null do nothing;
+         end if;
++        if to_regprocedure('book_receipt_network_fee(text)') is not null then
++          perform book_receipt_network_fee(p_event);
++        end if;
+         return true;
+       end
+       $$
+@@ -2592,12 +2630,16 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+       do $$
+       begin
+         if exists (select 1 from pg_roles where rolname = 'fomo_exec') then
+-          execute 'grant select, insert, update on table execution_park to fomo_exec';
++          -- Park, claim and checkpoint rows are written only through the lease functions,
++          -- which take the worker id from session_user. Every migrate removes direct writes.
++          execute 'grant select on table execution_park to fomo_exec';
++          execute 'revoke insert, update, delete, truncate on table execution_park from fomo_exec';
+           execute 'grant select on table frozen_enrollment to fomo_exec';
+           execute 'revoke insert, update, delete, truncate on table frozen_enrollment from fomo_exec';
+           execute 'grant execute on function enroll_admitted_run(text) to fomo_exec';
+           execute 'revoke update (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled) on table frozen_enrollment from fomo_exec';
+-          execute 'grant select, insert, update on table execution_claim to fomo_exec';
++          execute 'grant select on table execution_claim to fomo_exec';
++          execute 'revoke insert, update, delete, truncate on table execution_claim from fomo_exec';
+           execute 'revoke delete, truncate on table risk_reservation from fomo_exec';
+           execute 'grant execute on function reservation_expire_unfilled(text) to fomo_exec';
+           execute 'grant execute on function settle_simulated_outcome(text) to fomo_exec';
+@@ -2612,8 +2654,8 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+           execute 'revoke update on table cash_entry from fomo_exec';
+           execute 'revoke insert, update on table owner_position from fomo_exec';
+           execute 'grant insert (mint, reserved, observed_at), update (reserved, observed_at) on table owner_position to fomo_exec';
+-          execute 'revoke update on table execution_checkpoint from fomo_exec';
+-          execute 'grant update (worker_id, recorded_at) on table execution_checkpoint to fomo_exec';
++          execute 'revoke insert, update, delete, truncate on table execution_checkpoint from fomo_exec';
++          execute 'revoke update (worker_id, recorded_at) on table execution_checkpoint from fomo_exec';
+           execute 'revoke update on table risk_reservation from fomo_exec';
+           execute 'grant execute on function apply_execution_receipt(text) to fomo_exec';
+           execute 'grant execute on function record_partial_marker(text, text) to fomo_exec';
+@@ -2629,6 +2671,9 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+           execute 'grant select on table exit_leg, simulated_outcome, risk_authorization, risk_reservation to fomo_screen';
+           execute 'grant select on table cash_entry, execution_checkpoint to fomo_screen';
+           execute 'grant execute on function record_simulated_fill(text, double precision, double precision, double precision, timestamptz, text, text, text, double precision, text, text, text) to fomo_screen';
++          if to_regprocedure('record_entry_quotes(text, text, timestamptz, timestamptz, timestamptz, text, text, text, timestamptz, timestamptz, timestamptz, text, text)') is not null then
++            execute 'grant execute on function record_entry_quotes(text, text, timestamptz, timestamptz, timestamptz, text, text, text, timestamptz, timestamptz, timestamptz, text, text) to fomo_screen';
++          end if;
+         end if;
+         if exists (select 1 from pg_roles where rolname = 'fomo_export') then
+           execute 'grant select on table execution_park to fomo_export';
+@@ -2720,10 +2765,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+       returns table(ok boolean, generation bigint, reason text)
+       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+       declare
+-        w text := case
+-          when session_user like 'fomo_exec%' then session_user
+-          else coalesce(nullif(p_worker, ''), session_user)
+-        end;
++        w text := execution_worker_id(p_worker);
+         rec execution_claim%rowtype;
+         next_gen bigint;
+       begin
+@@ -2758,10 +2800,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+       returns boolean
+       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+       declare
+-        w text := case
+-          when session_user like 'fomo_exec%' then session_user
+-          else coalesce(nullif(p_worker, ''), session_user)
+-        end;
++        w text := execution_worker_id(p_worker);
+       begin
+         update execution_claim
+            set leased_until = now() + interval '120 seconds'
+@@ -2779,10 +2818,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+       returns boolean
+       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+       declare
+-        w text := case
+-          when session_user like 'fomo_exec%' then session_user
+-          else coalesce(nullif(p_worker, ''), session_user)
+-        end;
++        w text := execution_worker_id(p_worker);
+       begin
+         update execution_claim
+            set leased_until = now()
+@@ -2800,10 +2836,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+       ) returns boolean
+       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+       declare
+-        w text := case
+-          when session_user like 'fomo_exec%' then session_user
+-          else coalesce(nullif(p_worker, ''), session_user)
+-        end;
++        w text := execution_worker_id(p_worker);
+       begin
+         if p_signature is null or p_signature = '' then
+           return false;
+@@ -2826,10 +2859,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+       declare
+         wrote text;
+-        w text := case
+-          when session_user like 'fomo_exec%' then session_user
+-          else coalesce(nullif(p_worker, ''), session_user)
+-        end;
++        w text := execution_worker_id(p_worker);
+       begin
+         if p_stage not in ('reserved', 'authorized', 'signed', 'failed')
+            or coalesce(p_outcome, 'none') not in ('none', 'rejected') then
+@@ -2844,7 +2874,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+         ) then
+           return false;
+         end if;
+-        if p_stage = 'signed' and session_user like 'fomo_exec%' and not exists (
++        if p_stage = 'signed' and is_execution_worker(session_user::text) and not exists (
+           select 1 from risk_authorization a
+           where a.intent_id = p_intent and a.signature is not null and a.signature = p_event
+         ) then
+@@ -2937,45 +2967,172 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+         on conflict (id) do nothing;
+       end $$
+     `);
++    // Entry quotes are evidence. The executor cannot write them: there is no test seeding path,
++    // no session switch and no environment-dependent insert. Quotes enter only through
++    // record_entry_quotes, which the quote service role executes.
++    await client.query("drop function if exists seed_test_order(text, text)");
++    await client.query(
++      "alter table reference_quote add column if not exists recorded_by text not null default session_user",
++    );
++    await client.query("alter table reference_quote add column if not exists reference_id text");
++    await client.query(`
++      create or replace function reference_quote_stamp() returns trigger
++      language plpgsql set search_path = pg_catalog, public, pg_temp as $$
++      begin
++        new.recorded_by := session_user::text;
++        new.persisted_at := now();
++        return new;
++      end $$
++    `);
++    await client.query("drop trigger if exists reference_quote_stamp on reference_quote");
++    await client.query(`
++      create trigger reference_quote_stamp
++      before insert on reference_quote
++      for each row execute function reference_quote_stamp()
++    `);
+     await client.query(`
+-      create or replace function seed_test_order(p_mint text, p_lamports text) returns void
++      create or replace function entry_lamports_for(p_usdc_atoms numeric) returns numeric
++      language sql immutable set search_path = pg_catalog, public, pg_temp as $$
++        select case when p_usdc_atoms is null or p_usdc_atoms <= 0 then null
++                    else div((20000000 - 20000)::numeric * 1000000000, p_usdc_atoms) end
++      $$
++    `);
++    await client.query(`
++      create or replace function record_entry_quotes(
++        p_mint text,
++        p_ref_out text,
++        p_ref_request_at timestamptz,
++        p_ref_response_at timestamptz,
++        p_ref_expires_at timestamptz,
++        p_ref_provider_id text,
++        p_order_in text,
++        p_order_out text,
++        p_order_request_at timestamptz,
++        p_order_response_at timestamptz,
++        p_order_expires_at timestamptz,
++        p_order_provider_id text,
++        p_provider text
++      ) returns text
+       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+       declare
+-        ref_at timestamptz;
++        ref_id text := 'ref:' || gen_random_uuid()::text;
++        order_id text := 'order:' || gen_random_uuid()::text;
++        sized numeric;
+       begin
+-        if coalesce(current_setting('fomo.test_quotes', true), '') <> '1' then
+-          return;
++        if is_execution_worker(session_user::text) then
++          raise exception 'the executor does not supply quote evidence' using errcode = '42501';
++        end if;
++        if p_mint is null or p_mint = ''
++           or p_ref_out !~ '^[1-9][0-9]*$' or p_order_in !~ '^[1-9][0-9]*$'
++           or p_order_out !~ '^[1-9][0-9]*$' then
++          raise exception 'entry quote is not valid' using errcode = '22023';
++        end if;
++        if p_ref_request_at is null or p_ref_response_at is null or p_order_request_at is null
++           or p_order_response_at is null
++           or p_ref_response_at < p_ref_request_at or p_order_response_at < p_order_request_at
++           or p_ref_request_at < clock_timestamp() - interval '15 seconds'
++           or p_order_request_at < clock_timestamp() - interval '15 seconds'
++           or p_ref_response_at > clock_timestamp() + interval '5 seconds'
++           or p_order_response_at > clock_timestamp() + interval '5 seconds'
++           or abs(extract(epoch from (p_order_response_at - p_ref_response_at))) > 5 then
++          raise exception 'entry quote is stale or skewed' using errcode = '22023';
++        end if;
++        sized := entry_lamports_for(p_ref_out::numeric);
++        if sized is null or sized <= 0 or p_order_in::numeric <> sized then
++          raise exception 'order is not sized from its reference' using errcode = '22023';
+         end if;
+-        select response_at into ref_at from reference_quote
+-         where kind = 'reference'
+-           and output_mint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+-         order by response_at desc limit 1;
+         insert into reference_quote
+           (id, kind, input_mint, output_mint, in_amount, out_amount, request_at, response_at,
+-           provider, slippage_bps)
+-        values (
+-          'order:' || p_mint || ':' || p_lamports || ':' || extract(epoch from clock_timestamp())::text,
+-          'order', 'So11111111111111111111111111111111111111112', p_mint,
+-          p_lamports, p_lamports, coalesce(ref_at, clock_timestamp()),
+-          coalesce(ref_at, clock_timestamp()), 'test', 100
+-        );
+-      end $$
+-    `);
+-    await client.query("revoke all on function seed_test_order(text, text) from public");
+-    if (process.env["PHASEC_TEST_DATABASE_URL"]) {
+-      await client.query(`
++           provider, provider_id, expires_at, slippage_bps)
++        values
++          (ref_id, 'reference', 'So11111111111111111111111111111111111111112',
++           'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', '1000000000', p_ref_out,
++           p_ref_request_at, p_ref_response_at, p_provider, p_ref_provider_id, p_ref_expires_at, 50);
+         insert into reference_quote
+           (id, kind, input_mint, output_mint, in_amount, out_amount, request_at, response_at,
+-           provider, slippage_bps)
+-        values (
+-          'ref:test:' || extract(epoch from clock_timestamp())::text,
+-          'reference',
+-          'So11111111111111111111111111111111111111112',
+-          'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+-          '1000000000', '19980000000', clock_timestamp(), clock_timestamp(), 'test', 50
+-        )
+-      `);
+-    }
++           provider, provider_id, expires_at, slippage_bps, reference_id)
++        values
++          (order_id, 'order', 'So11111111111111111111111111111111111111112', p_mint, p_order_in,
++           p_order_out, p_order_request_at, p_order_response_at, p_provider, p_order_provider_id,
++           p_order_expires_at, 100, ref_id);
++        return order_id;
++      end $$
++    `);
++    await client.query(`
++      do $$
++      begin
++        execute 'revoke all on function record_entry_quotes(text, text, timestamptz, timestamptz, timestamptz, text, text, text, timestamptz, timestamptz, timestamptz, text, text) from public';
++        if exists (select 1 from pg_roles where rolname = 'fomo_screen') then
++          execute 'grant execute on function record_entry_quotes(text, text, timestamptz, timestamptz, timestamptz, text, text, text, timestamptz, timestamptz, timestamptz, text, text) to fomo_screen';
++        end if;
++      end $$
++    `);
++    await client.query(
++      "alter table risk_authorization add column if not exists reference_quote_id text",
++    );
++    await client.query(
++      "alter table risk_authorization add column if not exists order_quote_id text",
++    );
++    // One order quote backs at most one authorization.
++    await client.query(
++      `create unique index if not exists risk_authorization_order_quote_idx
++       on risk_authorization (order_quote_id) where order_quote_id is not null`,
++    );
++    // FOMO counterfactual schedules, mirrored from fomoFeeUsd. They are paper rows only.
++    await client.query(`
++      create or replace function fomo_fee_usd(p_notional numeric, p_schedule text) returns numeric
++      language sql immutable set search_path = pg_catalog, public, pg_temp as $$
++        select case
++          when p_notional is null or p_notional <= 0 then 0
++          when p_schedule = 'solana_other' then greatest(0.95, p_notional * 0.005)
++          when p_notional < 5 then 0.10
++          when p_notional <= 47.5 then p_notional * 0.02
++          when p_notional <= 190 then 0.95
++          else p_notional * 0.005
++        end
++      $$
++    `);
++    // A sale, including a partial one, gets its own counterfactual rows. They never touch cash.
++    await client.query(`
++      create or replace function record_sale_counterfactual_fees(
++        p_leg text, p_outcome text, p_proceeds_usd numeric
++      ) returns void
++      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
++      begin
++        insert into fee_component
++          (id, intent_id, profile, asset, raw_amount, payer, source, embedded, authoritative, booked)
++        values
++          ('fee:' || p_outcome || ':fomo-higher', p_leg, 'fomo_higher', 'USD',
++           fomo_fee_usd(p_proceeds_usd, 'solana_other'), 'counterfactual',
++           'fomo-schedule-2026-12-05.1', false, false, false),
++          ('fee:' || p_outcome || ':fomo-lowest', p_leg, 'fomo_lowest', 'USD',
++           fomo_fee_usd(p_proceeds_usd, 'solana_lowest_fee'), 'counterfactual',
++           'fomo-schedule-2026-12-05.1', false, false, false)
++        on conflict (id) do nothing;
++      end $$
++    `);
++    // The network fee is reserved at authorization and booked once, from a receipt, as its own
++    // row. The reservation row is not edited, so reserved and booked amounts stay separate.
++    await client.query(`
++      create or replace function book_receipt_network_fee(p_event text) returns boolean
++      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
++      declare
++        rec execution_receipt%rowtype;
++      begin
++        select * into rec from execution_receipt where chain_event_id = p_event;
++        if not found or rec.outcome = 'ambiguous' or rec.fee is null or rec.fee < 0
++           or rec.fee <> trunc(rec.fee) then
++          return false;
++        end if;
++        insert into fee_component
++          (id, intent_id, profile, asset, raw_amount, payer, source, embedded, authoritative, booked)
++        values
++          ('fee:' || rec.intent_id || ':network:booked', rec.intent_id, 'jupiter_direct', 'SOL',
++           rec.fee::numeric, 'signer', 'execution_receipt:' || rec.chain_event_id, false, true, true)
++        on conflict (id) do nothing;
++        return true;
++      end $$
++    `);
+     // Every function this migration owns resolves names in pg_catalog, then public, and only
+     // then pg_temp. Without pg_temp last, a caller's temporary table named like a real one is
+     // searched first, and a security-definer or trigger function would read it. Nobody needs
+diff --git a/packages/core/src/db/phasec.ts b/packages/core/src/db/phasec.ts
+index 41476ce..c702142 100644
+--- a/packages/core/src/db/phasec.ts
++++ b/packages/core/src/db/phasec.ts
+@@ -3,7 +3,7 @@ import pg from "pg";
+ import { scheduleObservations, type CandidateLogRow } from "../phasec/outcomes.js";
+ import { POLICY_VERSION } from "../phasec/policy.js";
+ import { quoteProviderFromEnv } from "../workflow/jupiterQuote.js";
+-import { runFillQuoteOnce, runQuoteOnce } from "../workflow/servicePass.js";
++import { runEntryQuoteOnce, runFillQuoteOnce, runQuoteOnce } from "../workflow/servicePass.js";
+ import { enrollmentId } from "../phasec/review3.js";
+ import type {
+   PassCoin,
+@@ -511,6 +511,7 @@ export class PhaseCRepository implements PhaseCStore {
+ 
+   async recordQuotedExits(at: Date): Promise<void> {
+     const provider = quoteProviderFromEnv(process.env);
++    await runEntryQuoteOnce(this.pool, provider, at);
+     await runFillQuoteOnce(this.pool, provider, at);
+     await runQuoteOnce(this.pool, provider, at, {
+       domain: "simulated:primary",
+diff --git a/packages/core/src/execution/authorizer.ts b/packages/core/src/execution/authorizer.ts
+index 68f6b36..0fd2b03 100644
+--- a/packages/core/src/execution/authorizer.ts
++++ b/packages/core/src/execution/authorizer.ts
+@@ -4,7 +4,14 @@ import { timingSafeEqual } from "node:crypto";
+ import type pg from "pg";
+ 
+ import { ENTRY_DEADLINE_MS, ENTRY_DUE_MS } from "./entryWindow.js";
+-import { sizeEntryLamports } from "./entrySizing.js";
++import {
++  REFERENCE_FRESHNESS_MS,
++  REFERENCE_ORDER_SKEW_MS,
++  SOL_MINT,
++  SWAP_SLIPPAGE_BPS,
++  USDC_MINT,
++  sizeEntryLamports,
++} from "./entrySizing.js";
+ import { exposureKey, PRIMARY_CLUSTER, PRIMARY_EXECUTION_DOMAIN } from "./exposure.js";
+ import { fomoFeeUsd } from "../phasec/quote.js";
+ import { LIVE_FEE_RESERVE_LAMPORTS, type FeeFundingRpc } from "./feeFunding.js";
+@@ -44,6 +51,105 @@ export interface RiskControl {
+   maxFee: number;
+ }
+ 
++/** The entry quotes an authorization is bound to, or why there is no binding. */
++export type EntryQuoteBinding =
++  | { ok: true; lamports: number; minOutFloor: number; referenceId: string; orderId: string }
++  | { ok: false; reason: string };
++
++/** Row shape the binding check reads: an order quote and the reference it was sized from. */
++export interface EntryQuoteRows {
++  order: {
++    id: string;
++    inputMint: string;
++    outputMint: string;
++    inAmount: string;
++    outAmount: string;
++    requestAt: number;
++    responseAt: number;
++    expiresAt: number | null;
++    recordedByExecutor: boolean;
++    usedByOtherIntent: boolean;
++  };
++  reference: {
++    id: string;
++    kind: string;
++    inputMint: string;
++    outputMint: string;
++    inAmount: string;
++    outAmount: string;
++    requestAt: number;
++    responseAt: number;
++    expiresAt: number | null;
++    recordedByExecutor: boolean;
++  } | null;
++  now: number;
++}
++
++/**
++ * Checks an order quote against the reference it names. The reference is taken from the order
++ * row, never from the executor. Freshness counts from request dispatch.
++ */
++export function bindEntryQuotes(rows: EntryQuoteRows | null, mint: string): EntryQuoteBinding {
++  if (!rows) return { ok: false, reason: "order_quote_missing" };
++  const { order, reference, now } = rows;
++  if (!reference || reference.kind !== "reference") {
++    return { ok: false, reason: "reference_quote_missing" };
++  }
++  if (order.recordedByExecutor || reference.recordedByExecutor) {
++    return { ok: false, reason: "executor_supplied_quote" };
++  }
++  if (
++    reference.inputMint !== SOL_MINT ||
++    reference.outputMint !== USDC_MINT ||
++    reference.inAmount !== "1000000000"
++  ) {
++    return { ok: false, reason: "reference_wrong_currency" };
++  }
++  if (order.inputMint !== SOL_MINT || order.outputMint !== mint) {
++    return { ok: false, reason: "order_wrong_mint" };
++  }
++  if (reference.requestAt < now - REFERENCE_FRESHNESS_MS || reference.responseAt > now + 5_000) {
++    return { ok: false, reason: "reference_stale" };
++  }
++  if (order.requestAt < now - REFERENCE_FRESHNESS_MS || order.responseAt > now + 5_000) {
++    return { ok: false, reason: "order_stale" };
++  }
++  if (
++    (reference.expiresAt !== null && reference.expiresAt <= now) ||
++    (order.expiresAt !== null && order.expiresAt <= now)
++  ) {
++    return { ok: false, reason: "quote_expired" };
++  }
++  if (Math.abs(order.responseAt - reference.responseAt) > REFERENCE_ORDER_SKEW_MS) {
++    return { ok: false, reason: "quote_skew" };
++  }
++  if (order.usedByOtherIntent) return { ok: false, reason: "quote_reused" };
++  const lamports = sizeEntryLamports({ usdcAtomsOut: reference.outAmount });
++  if (lamports === null || lamports > BigInt(Number.MAX_SAFE_INTEGER)) {
++    return { ok: false, reason: "reference_quote_missing" };
++  }
++  if (order.inAmount !== lamports.toString()) {
++    return { ok: false, reason: "order_size_mismatch" };
++  }
++  let quotedOut: bigint;
++  try {
++    quotedOut = BigInt(order.outAmount);
++  } catch {
++    return { ok: false, reason: "order_quote_missing" };
++  }
++  if (quotedOut <= 0n || quotedOut > BigInt(Number.MAX_SAFE_INTEGER)) {
++    return { ok: false, reason: "order_quote_missing" };
++  }
++  const floor = (quotedOut * BigInt(10_000 - SWAP_SLIPPAGE_BPS)) / 10_000n;
++  return {
++    ok: true,
++    lamports: Number(lamports),
++    minOutFloor: Number(floor),
++    referenceId: reference.id,
++    orderId: order.id,
++  };
++}
++
+ export interface AuthorizationStore {
+   control(): Promise<RiskControl | null>;
+   /** Frozen eligible-decision time for this intent. The authorizer derives the deadline from it. */
+@@ -58,6 +164,8 @@ export interface AuthorizationStore {
+       amount: number;
+     };
+     authorization: DurableAuthorization;
++    /** Entry quotes this authorization is bound to. Recorded with it. */
++    quotes?: { referenceId: string; orderId: string } | null;
+   }): Promise<"created" | "exists" | "exposure">;
+   consume(
+     intentId: string,
+@@ -107,11 +215,16 @@ export interface AuthorizationStore {
+   /** Qualification for this run, when the admission path recorded one. */
+   qualificationFor?(runId: string): Promise<{ mint: string; policy: string } | null>;
+   /**
+-   * Lamports authorized for a new entry, taken from the latest fresh SOL→USDC reference
+-   * quote. Null when that quote is missing, stale, or not USDC. The executor does not
+-   * supply this number.
++   * The entry quotes this message was built from, chosen by the authorizer from recorded quote
++   * evidence and checked by bindEntryQuotes. The executor supplies no quote, id or price; the
++   * reference comes from the order row, and neither row can be executor-written.
+    */
+-  boundEntryLamports?(): Promise<number | null>;
++  boundEntry?(input: {
++    mint: string;
++    intentId: string;
++    inAmount: number;
++    minOut: number;
++  }): Promise<EntryQuoteBinding>;
+ }
+ 
+ export function issueAuthorization(
+@@ -236,6 +349,7 @@ export async function authorizeIntent(
+   if (!reviewed.ok) return reviewed;
+   let entryDeadline: number | null = null;
+   let entryDue: number | null = null;
++  let entryQuotes: { referenceId: string; orderId: string } | null = null;
+   if (input.purpose === "entry") {
+     let t0: number | null;
+     try {
+@@ -248,10 +362,24 @@ export async function authorizeIntent(
+     // The frozen schedule enters at T0+180s. Before that the run is scheduled, not signable,
+     // whatever the executor's clock says. Nothing is reserved.
+     if (entryDue !== null && input.at < entryDue) return { ok: false, reason: "entry_not_due" };
+-    if (store.boundEntryLamports) {
+-      const lamports = await store.boundEntryLamports();
+-      if (lamports === null) return { ok: false, reason: "reference_quote_missing" };
+-      if (reviewed.terms.inAmount !== lamports) return { ok: false, reason: "size_mismatch" };
++    if (store.boundEntry) {
++      let bound: EntryQuoteBinding;
++      try {
++        bound = await store.boundEntry({
++          mint: input.mint,
++          intentId: input.intentId,
++          inAmount: reviewed.terms.inAmount,
++          minOut: reviewed.terms.minOut,
++        });
++      } catch {
++        return { ok: false, reason: "control_unreadable" };
++      }
++      if (!bound.ok) return bound;
++      if (reviewed.terms.inAmount !== bound.lamports) return { ok: false, reason: "size_mismatch" };
++      if (reviewed.terms.minOut < bound.minOutFloor) {
++        return { ok: false, reason: "min_out_below_order" };
++      }
++      entryQuotes = { referenceId: bound.referenceId, orderId: bound.orderId };
+     }
+   }
+   const issued = issueAuthorization(control, await store.reservedTotal(input.intentId), {
+@@ -269,6 +397,7 @@ export async function authorizeIntent(
+       amount: issued.reservationAmount,
+     },
+     authorization: issued.authorization,
++    quotes: entryQuotes,
+   });
+   if (saved === "exists") return { ok: false, reason: "single_intent" };
+   if (saved === "exposure") return { ok: false, reason: "exposure_open" };
+@@ -371,6 +500,8 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
+       amount: number;
+     };
+     authorization: DurableAuthorization;
++    /** Entry quotes this authorization is bound to. Recorded with it. */
++    quotes?: { referenceId: string; orderId: string } | null;
+   }): Promise<"created" | "exists" | "exposure"> {
+     if (input.reservation.purpose === "entry") {
+       const key = exposureKey({
+@@ -659,22 +790,92 @@ export function createPostgresAuthorizationStore(
+       );
+       return Number(result.rows[0]?.total ?? "0");
+     },
+-    async boundEntryLamports() {
+-      const quote = await pool.query<{ out_amount: string }>(
+-        `select out_amount from reference_quote
+-         where kind = 'reference'
+-           and input_mint = 'So11111111111111111111111111111111111111112'
+-           and output_mint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+-           and response_at >= clock_timestamp() - interval '15 seconds'
+-           and (expires_at is null or expires_at > clock_timestamp())
+-         order by response_at desc
+-         limit 1`,
++    async boundEntry(input) {
++      const found = await pool.query<{
++        o_id: string;
++        o_input: string;
++        o_output: string;
++        o_in: string;
++        o_out: string;
++        o_request: Date;
++        o_response: Date;
++        o_expires: Date | null;
++        o_exec: boolean;
++        o_used: boolean;
++        r_id: string | null;
++        r_kind: string | null;
++        r_input: string | null;
++        r_output: string | null;
++        r_in: string | null;
++        r_out: string | null;
++        r_request: Date | null;
++        r_response: Date | null;
++        r_expires: Date | null;
++        r_exec: boolean | null;
++        now: Date;
++      }>(
++        `select o.id as o_id, o.input_mint as o_input, o.output_mint as o_output,
++                o.in_amount as o_in, o.out_amount as o_out, o.request_at as o_request,
++                o.response_at as o_response, o.expires_at as o_expires,
++                is_execution_worker(o.recorded_by) as o_exec,
++                exists (
++                  select 1 from risk_authorization a
++                  where a.order_quote_id = o.id and a.intent_id <> $2
++                ) as o_used,
++                r.id as r_id, r.kind as r_kind, r.input_mint as r_input, r.output_mint as r_output,
++                r.in_amount as r_in, r.out_amount as r_out, r.request_at as r_request,
++                r.response_at as r_response, r.expires_at as r_expires,
++                is_execution_worker(r.recorded_by) as r_exec,
++                clock_timestamp() as now
++         from reference_quote o
++         left join reference_quote r on r.id = o.reference_id
++         where o.kind = 'order' and o.output_mint = $1
++         order by o.response_at desc
++         limit 5`,
++        [input.mint, input.intentId],
+       );
+-      const atoms = quote.rows[0]?.out_amount;
+-      if (!atoms) return null;
+-      const lamports = sizeEntryLamports({ usdcAtomsOut: atoms });
+-      if (lamports === null || lamports > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+-      return Number(lamports);
++      let first: EntryQuoteBinding | null = null;
++      for (const row of found.rows) {
++        const bound = bindEntryQuotes(
++          {
++            order: {
++              id: row.o_id,
++              inputMint: row.o_input,
++              outputMint: row.o_output,
++              inAmount: row.o_in,
++              outAmount: row.o_out,
++              requestAt: row.o_request.getTime(),
++              responseAt: row.o_response.getTime(),
++              expiresAt: row.o_expires?.getTime() ?? null,
++              recordedByExecutor: row.o_exec,
++              usedByOtherIntent: row.o_used,
++            },
++            reference:
++              row.r_id && row.r_request && row.r_response
++                ? {
++                    id: row.r_id,
++                    kind: row.r_kind ?? "",
++                    inputMint: row.r_input ?? "",
++                    outputMint: row.r_output ?? "",
++                    inAmount: row.r_in ?? "",
++                    outAmount: row.r_out ?? "",
++                    requestAt: row.r_request.getTime(),
++                    responseAt: row.r_response.getTime(),
++                    expiresAt: row.r_expires?.getTime() ?? null,
++                    recordedByExecutor: row.r_exec ?? true,
++                  }
++                : null,
++            now: row.now.getTime(),
++          },
++          input.mint,
++        );
++        first ??= bound;
++        // The message must match one valid recorded order exactly: its size and its floor.
++        if (bound.ok && bound.lamports === input.inAmount && input.minOut >= bound.minOutFloor) {
++          return bound;
++        }
++      }
++      return first ?? { ok: false, reason: "order_quote_missing" };
+     },
+     async save(input) {
+       const client = await pool.connect();
+@@ -761,6 +962,13 @@ export function createPostgresAuthorizationStore(
+               fomoFeeUsd(20, "solana_lowest_fee"),
+             ]);
+           }
++          if (input.quotes) {
++            await client.query(
++              `update risk_authorization set reference_quote_id = $2, order_quote_id = $3
++               where intent_id = $1`,
++              [input.authorization.intentId, input.quotes.referenceId, input.quotes.orderId],
++            );
++          }
+           await client.query("commit");
+           return "created";
+         }
+@@ -815,6 +1023,13 @@ export function createPostgresAuthorizationStore(
+             fomoFeeUsd(20, "solana_lowest_fee"),
+           ]);
+         }
++        if (input.quotes) {
++          await client.query(
++            `update risk_authorization set reference_quote_id = $2, order_quote_id = $3
++             where intent_id = $1`,
++            [input.authorization.intentId, input.quotes.referenceId, input.quotes.orderId],
++          );
++        }
+         await client.query("commit");
+         return "created";
+       } catch (error) {
+diff --git a/packages/core/src/execution/entryQuotes.test.ts b/packages/core/src/execution/entryQuotes.test.ts
+new file mode 100644
+index 0000000..cf5949f
+--- /dev/null
++++ b/packages/core/src/execution/entryQuotes.test.ts
+@@ -0,0 +1,93 @@
++import { describe, expect, it } from "vitest";
++
++import { bindEntryQuotes, type EntryQuoteRows } from "./authorizer.js";
++import { sizeEntryLamports } from "./entrySizing.js";
++
++const SOL = "So11111111111111111111111111111111111111112";
++const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
++const NOW = 1_800_000_000_000;
++
++function rows(
++  solUsdcAtoms: string,
++  overrides: Partial<{
++    order: Partial<EntryQuoteRows["order"]>;
++    reference: Partial<NonNullable<EntryQuoteRows["reference"]>> | null;
++  }> = {},
++): EntryQuoteRows {
++  const lamports = sizeEntryLamports({ usdcAtomsOut: solUsdcAtoms }) ?? 0n;
++  return {
++    now: NOW,
++    order: {
++      id: "order-1",
++      inputMint: SOL,
++      outputMint: "Mint",
++      inAmount: lamports.toString(),
++      outAmount: "123456789",
++      requestAt: NOW - 1_000,
++      responseAt: NOW - 900,
++      expiresAt: null,
++      recordedByExecutor: false,
++      usedByOtherIntent: false,
++      ...overrides.order,
++    },
++    reference:
++      overrides.reference === null
++        ? null
++        : {
++            id: "ref-1",
++            kind: "reference",
++            inputMint: SOL,
++            outputMint: USDC,
++            inAmount: "1000000000",
++            outAmount: solUsdcAtoms,
++            requestAt: NOW - 1_200,
++            responseAt: NOW - 1_100,
++            expiresAt: null,
++            recordedByExecutor: false,
++            ...overrides.reference,
++          },
++  };
++}
++
++describe("entry quote binding", () => {
++  it("sizes signed lamports from the bound reference across SOL prices, with integer rounding", () => {
++    for (const [atoms, lamports] of [
++      ["150000000", 133_200_000],
++      ["200000000", 99_900_000],
++      ["237123456", 84_259_905],
++      ["19980000000", 1_000_000],
++    ] as const) {
++      const bound = bindEntryQuotes(rows(atoms), "Mint");
++      expect(bound).toEqual({
++        ok: true,
++        lamports,
++        minOutFloor: Math.floor((123_456_789 * 9_900) / 10_000),
++        referenceId: "ref-1",
++        orderId: "order-1",
++      });
++    }
++  });
++
++  it("refuses stale, expired, wrong-mint, wrong-currency, executor-written, skewed, reused and resized quotes", () => {
++    const cases: Array<[EntryQuoteRows | null, string]> = [
++      [null, "order_quote_missing"],
++      [rows("200000000", { reference: null }), "reference_quote_missing"],
++      [rows("200000000", { reference: { requestAt: NOW - 15_001 } }), "reference_stale"],
++      [rows("200000000", { order: { requestAt: NOW - 15_001 } }), "order_stale"],
++      [rows("200000000", { order: { expiresAt: NOW } }), "quote_expired"],
++      [rows("200000000", { order: { outputMint: "Other" } }), "order_wrong_mint"],
++      [rows("200000000", { reference: { outputMint: "NotUsdc" } }), "reference_wrong_currency"],
++      [rows("200000000", { reference: { inAmount: "500000000" } }), "reference_wrong_currency"],
++      [rows("200000000", { order: { recordedByExecutor: true } }), "executor_supplied_quote"],
++      [rows("200000000", { reference: { recordedByExecutor: true } }), "executor_supplied_quote"],
++      [rows("200000000", { order: { responseAt: NOW - 1_100 + 5_001 } }), "quote_skew"],
++      [rows("200000000", { order: { responseAt: NOW + 5_001 } }), "order_stale"],
++      [rows("200000000", { order: { responseAt: NOW - 6_200 } }), "quote_skew"],
++      [rows("200000000", { order: { usedByOtherIntent: true } }), "quote_reused"],
++      [rows("200000000", { order: { inAmount: "100000000" } }), "order_size_mismatch"],
++    ];
++    for (const [input, reason] of cases) {
++      expect(bindEntryQuotes(input, "Mint")).toEqual({ ok: false, reason });
++    }
++  });
++});
+diff --git a/packages/core/src/execution/entryQuotes.testSupport.ts b/packages/core/src/execution/entryQuotes.testSupport.ts
+new file mode 100644
+index 0000000..698d153
+--- /dev/null
++++ b/packages/core/src/execution/entryQuotes.testSupport.ts
+@@ -0,0 +1,77 @@
++/**
++ * Test support only. Integration tests stand in for the quote service: before each executor
++ * pass they record a reference and an order through record_entry_quotes, connected as the
++ * database owner (never as the executor). Production has no such path; the executor reads
++ * quotes and cannot write them.
++ */
++import pg from "pg";
++
++import { runExecutorOnce as runExecutorPass } from "../workflow/servicePass.js";
++import { sizeEntryLamports } from "./entrySizing.js";
++
++/**
++ * One SOL in USDC atoms used by the stand-in quote service. It sizes an entry to 1,000,000
++ * lamports, the size the integration fixtures sign.
++ */
++export const TEST_SOL_USDC_ATOMS = "19980000000";
++
++const owners = new Map<string, pg.Pool>();
++
++function ownerPoolFor(pool: pg.Pool): pg.Pool {
++  const base = process.env["PHASEC_TEST_DATABASE_URL"];
++  const target = (pool as unknown as { options: { connectionString?: string } }).options
++    .connectionString;
++  if (!base || !target) throw new Error("test quotes need PHASEC_TEST_DATABASE_URL");
++  const url = new URL(base);
++  url.pathname = new URL(target).pathname;
++  const key = url.toString();
++  let owner = owners.get(key);
++  if (!owner) {
++    owner = new pg.Pool({ connectionString: key, max: 2, allowExitOnIdle: true });
++    owners.set(key, owner);
++  }
++  return owner;
++}
++
++/** Records fresh entry quotes for every qualified mint, as the owner. */
++export async function recordTestEntryQuotes(
++  pool: pg.Pool,
++  options: { solUsdcAtoms?: string; tokensPerLamport?: bigint; mints?: readonly string[] } = {},
++): Promise<void> {
++  const owner = ownerPoolFor(pool);
++  const solUsdc = options.solUsdcAtoms ?? TEST_SOL_USDC_ATOMS;
++  const lamports = sizeEntryLamports({ usdcAtomsOut: solUsdc });
++  if (lamports === null) throw new Error("test reference does not size");
++  const out = (lamports * (options.tokensPerLamport ?? 1n)).toString();
++  const mints = options.mints
++    ? { rows: options.mints.map((mint) => ({ mint })) }
++    : await owner.query<{ mint: string }>(
++        `select distinct q.mint from qualification q
++         where not exists (
++           select 1 from reference_quote o
++           where o.kind = 'order' and o.output_mint = q.mint
++             and o.request_at >= clock_timestamp() - interval '5 seconds'
++             and not exists (select 1 from risk_authorization a where a.order_quote_id = o.id)
++         )`,
++      );
++  for (const { mint } of mints.rows) {
++    // A mint the quote service would refuse (for example WSOL itself) gets no quote.
++    await owner
++      .query(
++        `select record_entry_quotes($1, $2, clock_timestamp(), clock_timestamp(), null, 'test-ref',
++                                  $3, $4, clock_timestamp(), clock_timestamp(), null, 'test-order',
++                                  'test')`,
++        [mint, solUsdc, lamports.toString(), out],
++      )
++      .catch(() => undefined);
++  }
++}
++
++/** runExecutorOnce with the stand-in quote service run first. */
++export async function runExecutorOnce(
++  pool: pg.Pool,
++  input: Parameters<typeof runExecutorPass>[1],
++): ReturnType<typeof runExecutorPass> {
++  await recordTestEntryQuotes(pool);
++  return runExecutorPass(pool, input);
++}
+diff --git a/packages/core/src/execution/packet34.integration.test.ts b/packages/core/src/execution/packet34.integration.test.ts
+index 1a7d643..45c6342 100644
+--- a/packages/core/src/execution/packet34.integration.test.ts
++++ b/packages/core/src/execution/packet34.integration.test.ts
+@@ -2,11 +2,8 @@ import { afterAll, describe, expect, it } from "vitest";
+ import type pg from "pg";
+ 
+ import { createPool, migrate } from "../index.js";
+-import {
+-  runExecutorOnce,
+-  recordFillInventory,
+-  type ExecutorClients,
+-} from "../workflow/servicePass.js";
++import { recordFillInventory, type ExecutorClients } from "../workflow/servicePass.js";
++import { recordTestEntryQuotes, runExecutorOnce } from "./entryQuotes.testSupport.js";
+ import { createPostgresAuthorizationStore, authorizeIntent } from "./authorizer.js";
+ import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
+ import { accountFromLabel } from "./message.js";
+@@ -243,6 +240,7 @@ describe.skipIf(!databaseUrl)("packet 34 durable rules", () => {
+     const store = createPostgresAuthorizationStore(db);
+     const wallet = encodeBase58(accountFromLabel("wallet"));
+     const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
++    await recordTestEntryQuotes(db, { mints: ["mint-a"] });
+     const issued = await authorizeIntent(store, {
+       intentId: "packet-auth",
+       mint: "mint-a",
+diff --git a/packages/core/src/execution/packet36.integration.test.ts b/packages/core/src/execution/packet36.integration.test.ts
+index dd595cd..94870be 100644
+--- a/packages/core/src/execution/packet36.integration.test.ts
++++ b/packages/core/src/execution/packet36.integration.test.ts
+@@ -9,7 +9,8 @@ import type pg from "pg";
+ 
+ import { createPool, migrate } from "../index.js";
+ import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
+-import { runExecutorOnce, type ExecutorClients } from "../workflow/servicePass.js";
++import { type ExecutorClients } from "../workflow/servicePass.js";
++import { recordTestEntryQuotes, runExecutorOnce } from "./entryQuotes.testSupport.js";
+ import {
+   authorizeIntent,
+   createPostgresAuthorizationStore,
+@@ -105,8 +106,11 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () =>
+     for (const role of [AUTH_ROLE, EXEC_ROLE]) {
+       await admin.query(`
+         do $$ begin
++          if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
++            create role fomo_exec nologin;
++          end if;
+           if not exists (select 1 from pg_roles where rolname = '${role}') then
+-            create role ${role} login password 'password1';
++            create role ${role} login password 'password1'${role.startsWith("fomo_exec") ? " in role fomo_exec" : ""};
+           end if;
+         end $$
+       `);
+@@ -273,6 +277,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () =>
+       "select count(*)::text as n from risk_authorization",
+     );
+     await enroll(box.db, "run-b", MINTS[0] ?? "", box.t0);
++    await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
+     const second = await authorizeIntent(box.stack.store, {
+       intentId: "run-b",
+       mint: MINTS[0] ?? "",
+@@ -383,11 +388,15 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () =>
+       entryDeadline: 1,
+       reservationUsd: 5,
+     };
++    // Each portfolio's authorization is backed by its own recorded order quote.
++    await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
+     const first = await authorizeIntent(alpha, { ...request, intentId: "paper-a" });
++    await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
+     const second = await authorizeIntent(beta, { ...request, intentId: "paper-b" });
+     expect(first.ok).toBe(true);
+     expect(second.ok).toBe(true);
+     await enroll(box.db, "paper-a2", MINTS[0] ?? "", t0);
++    await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
+     const again = await authorizeIntent(alpha, { ...request, intentId: "paper-a2" });
+     expect(again).toEqual({ ok: false, reason: "exposure_open" });
+     const domains = await box.db.query<{ execution_domain: string }>(
+@@ -415,6 +424,9 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () =>
+       reservationUsd: 5,
+     };
+     const other = createPostgresAuthorizationStore(box.auth);
++    // One order quote per racer, so the loser is refused by the exposure gate, not by quote reuse.
++    await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
++    await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
+     const [left, right] = await Promise.all([
+       authorizeIntent(s.store, { ...request, intentId: "race-a" }),
+       authorizeIntent(other, { ...request, intentId: "race-b" }),
+@@ -442,6 +454,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () =>
+       "update risk_reservation set purpose = 'simulated_holding' where purpose = 'entry'",
+     );
+     await enroll(box.db, "race-c", MINTS[0] ?? "", t0);
++    await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
+     const heldOpen = await authorizeIntent(s.store, { ...request, intentId: "race-c" });
+     expect(heldOpen).toEqual({ ok: false, reason: "exposure_open" });
+     expect(
+diff --git a/packages/core/src/execution/packet37.integration.test.ts b/packages/core/src/execution/packet37.integration.test.ts
+index 4e0fc2d..f014b3a 100644
+--- a/packages/core/src/execution/packet37.integration.test.ts
++++ b/packages/core/src/execution/packet37.integration.test.ts
+@@ -14,13 +14,13 @@ import {
+   openEntryRun,
+   recordFillInventory,
+   reserveExitLeg,
+-  runExecutorOnce,
+   recordSimulatedOutcome,
+   settleSimulatedExit,
+   settleSimulatedOutcome,
+   settleSimulatedFills,
+   type ExecutorClients,
+ } from "../workflow/servicePass.js";
++import { recordTestEntryQuotes, runExecutorOnce } from "./entryQuotes.testSupport.js";
+ import { accountFromLabel } from "./message.js";
+ import {
+   authorizeIntent,
+@@ -237,8 +237,11 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+     for (const role of [AUTH_ROLE, EXEC_ROLE]) {
+       await admin.query(`
+         do $$ begin
++          if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
++            create role fomo_exec nologin;
++          end if;
+           if not exists (select 1 from pg_roles where rolname = '${role}') then
+-            create role ${role} login password 'password1';
++            create role ${role} login password 'password1'${role.startsWith("fomo_exec") ? " in role fomo_exec" : ""};
+           end if;
+         end $$
+       `);
+@@ -371,6 +374,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+     if (previous !== undefined) process.env["EXECUTION_DOMAIN"] = previous;
+     expect(configured.executionDomain).toBe("simulated:alpha");
+ 
++    await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
+     const denied = await post(`${authorizer.url}/authorize`, {
+       intentId: "no-funds",
+       mint: MINTS[0],
+@@ -388,6 +392,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+       at: new Date(Date.now() - 185_000),
+     });
+     const opened = await openEntryRun(box.exec, MINTS[0] ?? "");
++    await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
+     const issued = await post(`${authorizer.url}/authorize`, {
+       intentId: opened.runId,
+       mint: MINTS[0],
+@@ -452,6 +457,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+       const at = new Date(Date.now() - 185_000);
+       await admitQualifiedCandidate(box.db, { mint, at });
+       const run = await openEntryRun(box.exec, mint);
++      await recordTestEntryQuotes(box.db, { mints: [mint] });
+       const result = await post(`${authorizer.url}/authorize`, {
+         intentId: run.runId,
+         mint,
+@@ -594,6 +600,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+     await admitQualifiedCandidate(box.db, { mint: freshMint, at: staleAt });
+     const staleRun = await openEntryRun(box.exec, freshMint);
+     expect(staleRun.t0.getTime()).toBe(staleAt.getTime());
++    await recordTestEntryQuotes(box.db, { mints: [freshMint] });
+     const revived = await authorizeIntent(createPostgresAuthorizationStore(box.auth), {
+       intentId: staleRun.runId,
+       mint: freshMint,
+@@ -612,6 +619,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+       feeFunding: unknown,
+     });
+     closers.push(() => blind.close());
++    await recordTestEntryQuotes(box.db, { mints: [freshMint] });
+     const blocked = await post(`${blind.url}/authorize`, {
+       intentId: "blind-entry",
+       mint: freshMint,
+@@ -944,6 +952,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+         .rowCount,
+     ).toBe(0);
+     // Before its due time the authorizer itself refuses run B, whatever the executor says.
++    await recordTestEntryQuotes(box.db, { mints: [mint] });
+     const direct = await post(`${authorizer.url}/authorize`, {
+       intentId: runB,
+       mint,
+diff --git a/packages/core/src/execution/rel008.integration.test.ts b/packages/core/src/execution/rel008.integration.test.ts
+index d2702a7..5e5fbaf 100644
+--- a/packages/core/src/execution/rel008.integration.test.ts
++++ b/packages/core/src/execution/rel008.integration.test.ts
+@@ -14,11 +14,11 @@ import {
+   recordFillInventory,
+   recoverDurable,
+   resolvePark,
+-  runExecutorOnce,
+   runReconcileOnce,
+   startupControlMode,
+   type ExecutorClients,
+ } from "../workflow/servicePass.js";
++import { runExecutorOnce } from "./entryQuotes.testSupport.js";
+ import { TEST_SIGNER_WALLET } from "./testWallet.js";
+ import { ASSOCIATED_TOKEN_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT } from "./pda.js";
+ 
+diff --git a/packages/core/src/execution/rel010.integration.test.ts b/packages/core/src/execution/rel010.integration.test.ts
+index fac8b7b..fd6755a 100644
+--- a/packages/core/src/execution/rel010.integration.test.ts
++++ b/packages/core/src/execution/rel010.integration.test.ts
+@@ -8,10 +8,10 @@ import { syncMarketMinutes } from "../history/sync.js";
+ import {
+   recordFillInventory,
+   runEvaluationOnce,
+-  runExecutorOnce,
+   runReconcileOnce,
+   type ExecutorClients,
+ } from "../workflow/servicePass.js";
++import { runExecutorOnce } from "./entryQuotes.testSupport.js";
+ import { TEST_SIGNER_WALLET } from "./testWallet.js";
+ 
+ const databaseUrl = process.env["PHASEC_TEST_DATABASE_URL"];
+diff --git a/packages/core/src/execution/rel011.integration.test.ts b/packages/core/src/execution/rel011.integration.test.ts
+index 7917765..dcb6d08 100644
+--- a/packages/core/src/execution/rel011.integration.test.ts
++++ b/packages/core/src/execution/rel011.integration.test.ts
+@@ -6,9 +6,9 @@ import { syncMarketMinutes } from "../history/sync.js";
+ import {
+   recordFillInventory,
+   runEvaluationOnce,
+-  runExecutorOnce,
+   type ExecutorClients,
+ } from "../workflow/servicePass.js";
++import { runExecutorOnce } from "./entryQuotes.testSupport.js";
+ import { runSimulatedWorkflow } from "../workflow/run.js";
+ import { TEST_SIGNER_WALLET } from "./testWallet.js";
+ 
+diff --git a/packages/core/src/execution/rel012.gaps.integration.test.ts b/packages/core/src/execution/rel012.gaps.integration.test.ts
+index f640a4e..844de16 100644
+--- a/packages/core/src/execution/rel012.gaps.integration.test.ts
++++ b/packages/core/src/execution/rel012.gaps.integration.test.ts
+@@ -5,9 +5,9 @@ import { createPool, migrate } from "../index.js";
+ import {
+   recordFillInventory,
+   renewHeldExitLease,
+-  runExecutorOnce,
+   type ExecutorClients,
+ } from "../workflow/servicePass.js";
++import { recordTestEntryQuotes, runExecutorOnce } from "./entryQuotes.testSupport.js";
+ import { authorizeIntent, createPostgresAuthorizationStore } from "./authorizer.js";
+ import { encodeBase58 } from "../ingest/base58.js";
+ import { accountFromLabel } from "./message.js";
+@@ -227,6 +227,7 @@ describe.skipIf(!databaseUrl)("REL-012 review gaps", () => {
+     const store = createPostgresAuthorizationStore(authPool);
+     const wallet = encodeBase58(accountFromLabel("wallet"));
+     const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
++    await recordTestEntryQuotes(db, { mints: [entryMint] });
+     const issued = await authorizeIntent(store, {
+       intentId: "auth-role",
+       mint: entryMint,
+diff --git a/packages/core/src/execution/rel012.integration.test.ts b/packages/core/src/execution/rel012.integration.test.ts
+index 8d3dc80..84b9a35 100644
+--- a/packages/core/src/execution/rel012.integration.test.ts
++++ b/packages/core/src/execution/rel012.integration.test.ts
+@@ -8,9 +8,9 @@ import { encodeBase58 } from "../ingest/base58.js";
+ import {
+   recordFillInventory,
+   runEvaluationOnce,
+-  runExecutorOnce,
+   type ExecutorClients,
+ } from "../workflow/servicePass.js";
++import { runExecutorOnce } from "./entryQuotes.testSupport.js";
+ import { createPostgresAuthorizationStore, startAuthorizer } from "./authorizer.js";
+ import { startIsolatedSigner } from "./signer.js";
+ 
+diff --git a/packages/core/src/execution/rel013.integration.test.ts b/packages/core/src/execution/rel013.integration.test.ts
+index 5168751..255bffc 100644
+--- a/packages/core/src/execution/rel013.integration.test.ts
++++ b/packages/core/src/execution/rel013.integration.test.ts
+@@ -12,10 +12,10 @@ import { encodeBase58 } from "../ingest/base58.js";
+ import {
+   recordFillInventory,
+   renewHeldExitLease,
+-  runExecutorOnce,
+   settleSimulatedFills,
+   type ExecutorClients,
+ } from "../workflow/servicePass.js";
++import { recordTestEntryQuotes, runExecutorOnce } from "./entryQuotes.testSupport.js";
+ import { createPostgresAuthorizationStore, startAuthorizer } from "./authorizer.js";
+ import { startIsolatedSigner } from "./signer.js";
+ 
+@@ -245,6 +245,7 @@ describe.skipIf(!databaseUrl)("REL-013 acceptance corrections (packet 36)", () =
+     expect(record.signed).toBe(false);
+ 
+     // An entry grant without a bound deadline is never issued.
++    await recordTestEntryQuotes(db, { mints: [MINTS[0] ?? ""] });
+     const missing = (await post(`${s.authorizerUrl}/authorize`, "at", {
+       intentId: "no-deadline",
+       mint: MINTS[0],
+@@ -390,7 +391,14 @@ describe.skipIf(!databaseUrl)("REL-013 acceptance corrections (packet 36)", () =
+     const role = "fomo_exec_rel013";
+     await db.query(`drop owned by ${role}`).catch(() => undefined);
+     await admin.query(`drop role if exists ${role}`).catch(() => undefined);
+-    await admin.query(`create role ${role} login password 'password1'`);
++    await admin.query(`
++      do $$ begin
++        if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
++          create role fomo_exec nologin;
++        end if;
++      end $$
++    `);
++    await admin.query(`create role ${role} login password 'password1' in role fomo_exec`);
+     await db.query(`grant usage on schema public to ${role}`);
+     // Apply exactly the fomo_exec statements from the shipped role file, renamed.
+     const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+diff --git a/packages/core/src/execution/rel015.integration.test.ts b/packages/core/src/execution/rel015.integration.test.ts
+index 0393f23..64f577a 100644
+--- a/packages/core/src/execution/rel015.integration.test.ts
++++ b/packages/core/src/execution/rel015.integration.test.ts
+@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
+ import path from "node:path";
+ import { fileURLToPath } from "node:url";
+ 
++import { recordTestEntryQuotes } from "./entryQuotes.testSupport.js";
+ import { afterAll, describe, expect, it } from "vitest";
+ import type pg from "pg";
+ 
+@@ -105,8 +106,11 @@ describe.skipIf(!databaseUrl)("rel015 settlement evidence and fee commitments",
+     for (const role of [AUTH_ROLE, EXEC_ROLE]) {
+       await admin.query(`
+         do $$ begin
++          if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
++            create role fomo_exec nologin;
++          end if;
+           if not exists (select 1 from pg_roles where rolname = '${role}') then
+-            create role ${role} login password 'password1';
++            create role ${role} login password 'password1'${role.startsWith("fomo_exec") ? " in role fomo_exec" : ""};
+           end if;
+         end $$
+       `);
+@@ -162,6 +166,7 @@ describe.skipIf(!databaseUrl)("rel015 settlement evidence and fee commitments",
+     const mint = MINTS[0] ?? "";
+     await admitQualifiedCandidate(box.db, { mint, at: new Date(Date.now() - 185_000) });
+     const run = await openEntryRun(box.exec, mint);
++    await recordTestEntryQuotes(box.db, { mints: [mint] });
+     const issued = (await post(`${authorizer.url}/authorize`, {
+       intentId: run.runId,
+       mint,
+@@ -251,6 +256,7 @@ describe.skipIf(!databaseUrl)("rel015 settlement evidence and fee commitments",
+       await admitQualifiedCandidate(box.db, { mint, at: new Date(Date.now() - 185_000) });
+       const run = await openEntryRun(box.exec, mint);
+       const message = Buffer.from(buyMessage(wallet, mint)).toString("base64");
++      await recordTestEntryQuotes(box.db, { mints: [mint] });
+       const issued = await post(`${authorizer.url}/authorize`, {
+         intentId: run.runId,
+         mint,
+diff --git a/packages/core/src/execution/rel016.integration.test.ts b/packages/core/src/execution/rel016.integration.test.ts
+index 2d51cf0..c1865f2 100644
+--- a/packages/core/src/execution/rel016.integration.test.ts
++++ b/packages/core/src/execution/rel016.integration.test.ts
+@@ -15,13 +15,13 @@ import {
+   recordFillInventory,
+   recordSimulatedOutcome,
+   reserveExitLeg,
+-  runExecutorOnce,
+   runFillQuoteOnce,
+   runQuoteOnce,
+   settleSimulatedFills,
+   settleSimulatedOutcome,
+   type ExecutorClients,
+ } from "../workflow/servicePass.js";
++import { recordTestEntryQuotes, runExecutorOnce } from "./entryQuotes.testSupport.js";
+ import { jupiterQuoteProvider } from "../workflow/jupiterQuote.js";
+ import { accountFromLabel } from "./message.js";
+ import { createPostgresAuthorizationStore, startAuthorizer } from "./authorizer.js";
+@@ -113,8 +113,11 @@ describe.skipIf(!databaseUrl)(
+       for (const role of [AUTH_ROLE, EXEC_ROLE]) {
+         await admin.query(`
+         do $$ begin
++          if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
++            create role fomo_exec nologin;
++          end if;
+           if not exists (select 1 from pg_roles where rolname = '${role}') then
+-            create role ${role} login password 'password1';
++            create role ${role} login password 'password1'${role.startsWith("fomo_exec") ? " in role fomo_exec" : ""};
+           end if;
+         end $$
+       `);
+@@ -291,6 +294,7 @@ describe.skipIf(!databaseUrl)(
+           [run, mint, at],
+         );
+       await qualify("run-early", new Date(Date.now() - 20_000));
++      await recordTestEntryQuotes(box.db, { mints: [mint] });
+       const early = await post(`${authorizer.url}/authorize`, {
+         intentId: "run-early",
+         mint,
+@@ -301,6 +305,7 @@ describe.skipIf(!databaseUrl)(
+       });
+       expect(early).toMatchObject({ ok: false, reason: "entry_not_due" });
+       await qualify("run-other", new Date(Date.now() - 190_000));
++      await recordTestEntryQuotes(box.db, { mints: [mint] });
+       const foreign = await post(`${authorizer.url}/authorize`, {
+         intentId: "run-other",
+         mint,
+@@ -313,6 +318,7 @@ describe.skipIf(!databaseUrl)(
+       expect(foreign).toMatchObject({ ok: false, reason: "account_mismatch" });
+       expect((await box.db.query("select 1 from risk_reservation")).rowCount).toBe(0);
+       expect((await box.db.query("select 1 from risk_authorization")).rowCount).toBe(0);
++      await recordTestEntryQuotes(box.db, { mints: [mint] });
+       const due = await post(`${authorizer.url}/authorize`, {
+         intentId: "run-other",
+         mint,
+@@ -630,8 +636,11 @@ describe.skipIf(!databaseUrl)(
+       const otherRole = "fomo_exec_r16b";
+       await admin.query(`
+         do $$ begin
++          if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
++            create role fomo_exec nologin;
++          end if;
+           if not exists (select 1 from pg_roles where rolname = '${otherRole}') then
+-            create role ${otherRole} login password 'other-password';
++            create role ${otherRole} login password 'other-password' in role fomo_exec;
+           end if;
+         end $$
+       `);
+diff --git a/packages/core/src/execution/rel017.integration.test.ts b/packages/core/src/execution/rel017.integration.test.ts
+index 95f971d..691292a 100644
+--- a/packages/core/src/execution/rel017.integration.test.ts
++++ b/packages/core/src/execution/rel017.integration.test.ts
+@@ -46,8 +46,11 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
+     for (const role of [EXEC_ROLE, SCREEN_ROLE]) {
+       await admin.query(`
+         do $$ begin
++          if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
++            create role fomo_exec nologin;
++          end if;
+           if not exists (select 1 from pg_roles where rolname = '${role}') then
+-            create role ${role} login password 'password1';
++            create role ${role} login password 'password1'${role.startsWith("fomo_exec") ? " in role fomo_exec" : ""};
+           end if;
+         end $$
+       `);
+diff --git a/packages/core/src/execution/rel019.integration.test.ts b/packages/core/src/execution/rel019.integration.test.ts
+new file mode 100644
+index 0000000..9dc9e87
+--- /dev/null
++++ b/packages/core/src/execution/rel019.integration.test.ts
+@@ -0,0 +1,276 @@
++import { readFileSync } from "node:fs";
++import path from "node:path";
++import { fileURLToPath } from "node:url";
++
++import { afterAll, describe, expect, it } from "vitest";
++import type pg from "pg";
++
++import { createPool, migrate } from "../index.js";
++import { fomoFeeUsd } from "../phasec/quote.js";
++import { createPostgresAuthorizationStore } from "./authorizer.js";
++
++const databaseUrl = process.env["PHASEC_TEST_DATABASE_URL"];
++const W1 = "fomo_exec_r19a";
++const W2 = "fomo_exec_r19b";
++// "_" is a LIKE wildcard: this name matched 'fomo_exec%' without being a worker.
++const LOOKALIKE = "fomo_execxr19";
++const SOL = "So11111111111111111111111111111111111111112";
++const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
++
++function execStatements(): string[] {
++  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
++  const file = readFileSync(path.join(root, "infra/sql/fomo-product-roles.sql"), "utf8");
++  return file
++    .replace(/^--.*$/gm, "")
++    .split(";")
++    .map((statement) => statement.trim())
++    .filter((statement) => /\b(TO|FROM) fomo_exec$/.test(statement));
++}
++
++describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee booking", () => {
++  const admin = createPool(databaseUrl ?? "");
++  const pools: pg.Pool[] = [];
++  const names: string[] = [];
++
++  afterAll(async () => {
++    for (const p of pools) await p.end();
++    for (const name of names) {
++      const url = new URL(databaseUrl ?? "");
++      url.pathname = `/${name}`;
++      const db = createPool(url.toString());
++      await db.query(`drop owned by ${W1}, ${W2}, ${LOOKALIKE}`).catch(() => undefined);
++      await db.end();
++    }
++    for (const role of [W1, W2, LOOKALIKE]) {
++      await admin.query(`drop role if exists ${role}`).catch(() => undefined);
++    }
++    await admin.end();
++  });
++
++  async function setup(
++    name: string,
++  ): Promise<{ db: pg.Pool; w1: pg.Pool; w2: pg.Pool; look: pg.Pool }> {
++    await admin.query(`
++      do $$ begin
++        if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
++          create role fomo_exec nologin;
++        end if;
++        if not exists (select 1 from pg_roles where rolname = '${W1}') then
++          create role ${W1} login password 'password1' in role fomo_exec;
++        end if;
++        if not exists (select 1 from pg_roles where rolname = '${W2}') then
++          create role ${W2} login password 'password1' in role fomo_exec;
++        end if;
++        if not exists (select 1 from pg_roles where rolname = '${LOOKALIKE}') then
++          create role ${LOOKALIKE} login password 'password1';
++        end if;
++      end $$
++    `);
++    names.push(name);
++    await admin.query(`drop database if exists ${name}`);
++    await admin.query(`create database ${name}`);
++    const url = new URL(databaseUrl ?? "");
++    url.pathname = `/${name}`;
++    const db = createPool(url.toString());
++    pools.push(db);
++    await migrate(db);
++    await db.query(`grant connect on database ${name} to fomo_exec, ${LOOKALIKE}`);
++    await db.query(`grant usage on schema public to fomo_exec, ${LOOKALIKE}`);
++    for (const statement of execStatements()) await db.query(statement);
++    const login = (role: string): pg.Pool => {
++      const u = new URL(url.toString());
++      u.username = role;
++      u.password = "password1";
++      const pool = createPool(u.toString());
++      pools.push(pool);
++      return pool;
++    };
++    return { db, w1: login(W1), w2: login(W2), look: login(LOOKALIKE) };
++  }
++
++  it("keeps workers distinct, refuses spoofed ids and direct writes, and migrate does not re-grant them", async () => {
++    const { db, w1, w2, look } = await setup("fomo_rel019_identity");
++    // A second migrate (every deploy) must not hand direct lease writes back.
++    await migrate(db);
++    const privileges = await db.query<{ claim: boolean; park: boolean; checkpoint: boolean }>(
++      `select has_table_privilege($1, 'execution_claim', 'INSERT') as claim,
++              has_table_privilege($1, 'execution_park', 'INSERT') as park,
++              has_column_privilege($1, 'execution_checkpoint', 'worker_id', 'UPDATE') as checkpoint`,
++      [W1],
++    );
++    expect(privileges.rows[0]).toEqual({ claim: false, park: false, checkpoint: false });
++    await expect(
++      w1.query(
++        "insert into execution_claim (intent_id, worker_id, generation, leased_until) values ('r19-d', 'x', 9, now())",
++      ),
++    ).rejects.toThrow(/permission denied/);
++    await expect(
++      w1.query(
++        "insert into execution_checkpoint (intent_id, stage, worker_id, recorded_at) values ('r19-d', 'signed', 'x', now())",
++      ),
++    ).rejects.toThrow(/permission denied/);
++    await expect(w1.query(`set role ${W2}`)).rejects.toThrow();
++    const first = await w1.query<{ ok: boolean }>("select ok from claim_execution('r19-l', null)");
++    expect(first.rows[0]?.ok).toBe(true);
++    const second = await w2.query<{ ok: boolean; reason: string | null }>(
++      "select ok, reason from claim_execution('r19-l', null)",
++    );
++    expect(second.rows[0]).toEqual({ ok: false, reason: "other_worker" });
++    await expect(w2.query(`select * from claim_execution('r19-l', '${W1}')`)).rejects.toThrow(
++      /not the session login/,
++    );
++    const holder = await db.query<{ worker_id: string }>(
++      "select worker_id from execution_claim where intent_id = 'r19-l'",
++    );
++    expect(holder.rows[0]?.worker_id).toBe(W1);
++    // The name pattern no longer grants executor identity or executor functions.
++    const lookalike = await db.query<{ w: boolean }>("select is_execution_worker($1) as w", [
++      LOOKALIKE,
++    ]);
++    expect(lookalike.rows[0]?.w).toBe(false);
++    await expect(look.query("select * from claim_execution('r19-x', null)")).rejects.toThrow(
++      /permission denied/,
++    );
++  }, 120_000);
++
++  it("has no executor path to quote evidence and records quotes only through the quote function", async () => {
++    const { db, w1 } = await setup("fomo_rel019_quotes");
++    const seeded = await db.query<{ n: string }>("select count(*)::text as n from reference_quote");
++    expect(seeded.rows[0]?.n).toBe("0");
++    const seeder = await db.query("select 1 from pg_proc where proname = 'seed_test_order'");
++    expect(seeder.rowCount).toBe(0);
++    await expect(
++      w1.query(
++        `insert into reference_quote (id, kind, input_mint, output_mint, in_amount, out_amount, request_at, response_at, provider, slippage_bps)
++         values ('x', 'order', '${SOL}', 'M', '1', '1', now(), now(), 'exec', 1)`,
++      ),
++    ).rejects.toThrow(/permission denied/);
++    await expect(
++      w1.query(
++        "select record_entry_quotes('M', '200000000', now(), now(), null, null, '99900000', '5', now(), now(), null, null, 'exec')",
++      ),
++    ).rejects.toThrow(/permission denied/);
++    // Even with the function granted, an executor session is refused.
++    await db.query(
++      "grant execute on function record_entry_quotes(text, text, timestamptz, timestamptz, timestamptz, text, text, text, timestamptz, timestamptz, timestamptz, text, text) to fomo_exec",
++    );
++    await expect(
++      w1.query(
++        "select record_entry_quotes('M', '200000000', now(), now(), null, null, '99900000', '5', now(), now(), null, null, 'exec')",
++      ),
++    ).rejects.toThrow(/does not supply quote evidence/);
++    await db.query(
++      "revoke execute on function record_entry_quotes(text, text, timestamptz, timestamptz, timestamptz, text, text, text, timestamptz, timestamptz, timestamptz, text, text) from fomo_exec",
++    );
++    // The writer refuses an order not sized from its reference, a stale request and skew.
++    await expect(
++      db.query(
++        "select record_entry_quotes('M', '200000000', now(), now(), null, null, '99900001', '5', now(), now(), null, null, 't')",
++      ),
++    ).rejects.toThrow(/not sized/);
++    await expect(
++      db.query(
++        "select record_entry_quotes('M', '200000000', now() - interval '16 seconds', now(), null, null, '99900000', '5', now(), now(), null, null, 't')",
++      ),
++    ).rejects.toThrow(/stale or skewed/);
++    await expect(
++      db.query(
++        "select record_entry_quotes('M', '200000000', now(), now(), null, null, '99900000', '5', now(), now() + interval '6 seconds', null, null, 't')",
++      ),
++    ).rejects.toThrow(/stale or skewed/);
++    const recorded = await db.query<{ id: string }>(
++      "select record_entry_quotes('M', '200000000', now(), now(), null, null, '99900000', '5', now(), now(), null, null, 't') as id",
++    );
++    const rows = await db.query<{ kind: string; recorded_by: string; reference_id: string | null }>(
++      "select kind, recorded_by, reference_id from reference_quote order by kind",
++    );
++    expect(rows.rows.map((row) => row.kind)).toEqual(["order", "reference"]);
++    expect(rows.rows[0]?.reference_id).not.toBeNull();
++    expect(rows.rows.every((row) => row.recorded_by !== W1)).toBe(true);
++    // The authorizer binds a matching message and refuses one sized differently.
++    const store = createPostgresAuthorizationStore(db);
++    const bound = await store.boundEntry?.({
++      mint: "M",
++      intentId: "r19-e",
++      inAmount: 99_900_000,
++      minOut: 4,
++    });
++    expect(bound).toMatchObject({ ok: true, lamports: 99_900_000, orderId: recorded.rows[0]?.id });
++    const resized = await store.boundEntry?.({
++      mint: "M",
++      intentId: "r19-e",
++      inAmount: 100_000_000,
++      minOut: 4,
++    });
++    expect(resized).toMatchObject({ ok: true, lamports: 99_900_000 });
++    const other = await store.boundEntry?.({
++      mint: "other-mint",
++      intentId: "r19-e",
++      inAmount: 99_900_000,
++      minOut: 4,
++    });
++    expect(other).toEqual({ ok: false, reason: "order_quote_missing" });
++    // Freshness is counted from request dispatch, not from the response time.
++    await db.query(
++      `insert into reference_quote (id, kind, input_mint, output_mint, in_amount, out_amount, request_at, response_at, provider, slippage_bps)
++       values ('ref-old', 'reference', '${SOL}', '${USDC}', '1000000000', '200000000', now() - interval '20 seconds', now(), 'owner', 50)`,
++    );
++    await db.query(
++      `insert into reference_quote (id, kind, input_mint, output_mint, in_amount, out_amount, request_at, response_at, provider, slippage_bps, reference_id)
++       values ('ord-old', 'order', '${SOL}', 'M2', '99900000', '5', now(), now(), 'owner', 100, 'ref-old')`,
++    );
++    const stale = await store.boundEntry?.({
++      mint: "M2",
++      intentId: "r19-s",
++      inAmount: 99_900_000,
++      minOut: 4,
++    });
++    expect(stale).toEqual({ ok: false, reason: "reference_stale" });
++    await expect(
++      db.query("update reference_quote set out_amount = '1' where id = 'ord-old'"),
++    ).rejects.toThrow(/immutable/);
++  }, 120_000);
++
++  it("books a receipt fee once, keeps the reservation, and adds sale counterfactuals without cash", async () => {
++    const { db, w1 } = await setup("fomo_rel019_fees");
++    await db.query("select reserve_entry_fees('r19-f', 5000, 0.95, 0.4)");
++    await db.query(
++      `insert into execution_receipt (chain_event_id, intent_id, outcome, confirmed_out, fee, recorded_at)
++       values ('r19-rcpt', 'r19-f', 'confirmed', 10, 5125, now())`,
++    );
++    for (let i = 0; i < 2; i += 1) {
++      await w1.query("select apply_execution_receipt('r19-rcpt')");
++    }
++    const fees = await db.query<{ id: string; raw: string; booked: boolean; asset: string }>(
++      "select id, raw_amount::text as raw, booked, asset from fee_component where intent_id = 'r19-f' order by id",
++    );
++    expect(fees.rows).toEqual([
++      { id: "fee:r19-f:fomo-higher", raw: "0.95", booked: false, asset: "USD" },
++      { id: "fee:r19-f:fomo-lowest", raw: "0.4", booked: false, asset: "USD" },
++      { id: "fee:r19-f:network", raw: "5000", booked: false, asset: "SOL" },
++      { id: "fee:r19-f:network:booked", raw: "5125", booked: true, asset: "SOL" },
++    ]);
++    await db.query("select record_sale_counterfactual_fees('leg-1', 'outcome-1', 12.5)");
++    await db.query("select record_sale_counterfactual_fees('leg-1', 'outcome-1', 12.5)");
++    const sale = await db.query<{ profile: string; raw: string }>(
++      "select profile, raw_amount::text as raw from fee_component where intent_id = 'leg-1' order by profile",
++    );
++    expect(sale.rows.map((row) => [row.profile, Number(row.raw)])).toEqual([
++      ["fomo_higher", fomoFeeUsd(12.5, "solana_other")],
++      ["fomo_lowest", fomoFeeUsd(12.5, "solana_lowest_fee")],
++    ]);
++    const cash = await db.query<{ n: string }>(
++      "select count(*)::text as n from cash_entry where intent_id = 'leg-1'",
++    );
++    expect(cash.rows[0]?.n).toBe("0");
++    for (const notional of [0.5, 4.99, 5, 20, 47.5, 47.51, 100, 190, 190.01, 1000]) {
++      for (const schedule of ["solana_other", "solana_lowest_fee"] as const) {
++        const sql = await db.query<{ fee: string }>("select fomo_fee_usd($1, $2)::text as fee", [
++          notional,
++          schedule,
++        ]);
++        expect(Number(sql.rows[0]?.fee)).toBeCloseTo(fomoFeeUsd(notional, schedule), 9);
++      }
++    }
++  }, 120_000);
++});
+diff --git a/packages/core/src/execution/stackRun.ts b/packages/core/src/execution/stackRun.ts
+index eb9192c..981b648 100644
+--- a/packages/core/src/execution/stackRun.ts
++++ b/packages/core/src/execution/stackRun.ts
+@@ -1,159 +1,285 @@
++import { randomUUID } from "node:crypto";
+ import process from "node:process";
+ 
+ import { createPool, migrate } from "../index.js";
+ import { LIVE_FEE_RESERVE_LAMPORTS, readFeeFunding } from "./feeFunding.js";
+ import { sizeEntryLamports } from "./entrySizing.js";
+ 
++type Pool = ReturnType<typeof createPool>;
++
+ /**
+- * Assertion runner for stack-c and stack-e. It fails closed: missing evidence or a
+- * violated invariant exits non-zero. STACK_INJECT=wrong-balance or duplicate-signature
+- * is the negative control and must also exit non-zero.
++ * Assertion runner for stack-c and stack-e. It runs as the shipped executor worker logins
++ * (fomo_exec_w1, fomo_exec_w2 from infra/sql/fomo-product-roles.sql) and creates no roles.
++ * Every check reads evidence back; nothing is asserted from a value the runner just chose.
++ * STACK_INJECT=wrong-balance or duplicate-signature tampers with the evidence, and the same
++ * checks must then fail. Each run uses fresh intent ids, so it can be repeated.
+  */
+ async function main(): Promise<void> {
+   const url = process.env["DATABASE_URL"];
++  const workerPassword = process.env["STACK_WORKER_PASSWORD"];
+   const stackCase = process.env["STACK_CASE"];
+   const inject = process.env["STACK_INJECT"] ?? "";
+-  if (!url || (stackCase !== "stack-c" && stackCase !== "stack-e")) {
+-    throw new Error("stack runner needs DATABASE_URL and STACK_CASE");
++  if (!url || !workerPassword || (stackCase !== "stack-c" && stackCase !== "stack-e")) {
++    throw new Error("stack runner needs DATABASE_URL, STACK_WORKER_PASSWORD and STACK_CASE");
++  }
++  if (inject !== "" && inject !== "wrong-balance" && inject !== "duplicate-signature") {
++    throw new Error(`unknown STACK_INJECT ${inject}`);
+   }
+   const admin = createPool(url);
+   await migrate(admin);
+-  await admin.query(`
+-    do $$ begin
+-      if not exists (select 1 from pg_roles where rolname = 'fomo_exec_a') then
+-        create role fomo_exec_a login password 'stack-a-password';
+-      end if;
+-      if not exists (select 1 from pg_roles where rolname = 'fomo_exec_b') then
+-        create role fomo_exec_b login password 'stack-b-password';
+-      end if;
+-    end $$
+-  `);
+-  const database = new URL(url).pathname.replace(/^\//, "");
+-  await admin.query(`grant connect on database ${database} to fomo_exec_a, fomo_exec_b`);
+-  await admin.query("grant usage on schema public to fomo_exec_a, fomo_exec_b");
+-  await admin.query(`
+-    grant execute on function
+-      claim_execution(text, text), renew_execution(text, bigint, text),
+-      release_execution(text, bigint, text), finalize_execution(text, bigint, text, text),
+-      record_checkpoint(text, bigint, text, text, text, text)
+-    to fomo_exec_a, fomo_exec_b
+-  `);
+-  await admin.query(
+-    "grant select on table reference_quote, execution_claim, cash_entry to fomo_exec_a, fomo_exec_b",
++  const logins = await admin.query<{ rolname: string }>(
++    `select u.rolname from pg_roles u
++     join pg_auth_members m on m.member = u.oid
++     join pg_roles g on g.oid = m.roleid and g.rolname = 'fomo_exec'
++     where u.rolname in ('fomo_exec_w1', 'fomo_exec_w2') and u.rolcanlogin`,
+   );
+-  const login = (role: string, password: string) => {
++  if ((logins.rowCount ?? 0) !== 2) throw new Error("shipped worker logins are missing");
++  const login = (role: string) => {
+     const next = new URL(url);
+     next.username = role;
+-    next.password = password;
++    next.password = workerPassword;
+     return createPool(next.toString());
+   };
+-  const workerA = login("fomo_exec_a", "stack-a-password");
+-  const workerB = login("fomo_exec_b", "stack-b-password");
++  const w1 = login("fomo_exec_w1");
++  const w2 = login("fomo_exec_w2");
++  const run = randomUUID().slice(0, 8);
+   try {
+-    if (stackCase === "stack-c") await stackC(admin, workerA, workerB, inject);
+-    else await stackE(admin, workerA, inject);
++    if (stackCase === "stack-c") await stackC(admin, w1, w2, inject, run);
++    else await stackE(admin, w1, inject, run);
+   } finally {
+-    await workerA.end();
+-    await workerB.end();
++    await w1.end();
++    await w2.end();
+     await admin.end();
+   }
++  process.stdout.write(`${stackCase} passed (run ${run})\n`);
++}
++
++async function refused(pool: Pool, sql: string, params: unknown[] = []): Promise<boolean> {
++  try {
++    await pool.query(sql, params);
++    return false;
++  } catch (error) {
++    return typeof error === "object" && error !== null && "code" in error
++      ? ["42501", "42704", "22023"].includes(String(error.code))
++      : false;
++  }
+ }
+ 
+-async function stackC(
+-  admin: ReturnType<typeof createPool>,
+-  workerA: ReturnType<typeof createPool>,
+-  workerB: ReturnType<typeof createPool>,
+-  inject: string,
+-): Promise<void> {
+-  const balance = inject === "wrong-balance" ? 1 : LIVE_FEE_RESERVE_LAMPORTS;
++async function oneSignature(admin: Pool, intent: string): Promise<void> {
++  const signatures = await admin.query<{ n: string }>(
++    `select count(distinct s)::text as n from (
++       select signature as s from execution_claim where intent_id = $1 and signature is not null
++       union all
++       select chain_event_id from execution_checkpoint
++       where intent_id = $1 and stage in ('signed', 'submitted') and chain_event_id is not null
++     ) x`,
++    [intent],
++  );
++  if (signatures.rows[0]?.n !== "1") {
++    throw new Error(`intent has ${signatures.rows[0]?.n ?? "?"} signatures`);
++  }
++}
++
++async function stackC(admin: Pool, w1: Pool, w2: Pool, inject: string, run: string): Promise<void> {
++  const intent = `stack-c-${run}`;
++  // Fee funding: the funded balance is read through the same boundary the executor uses.
++  const balance =
++    inject === "wrong-balance" ? LIVE_FEE_RESERVE_LAMPORTS - 1 : LIVE_FEE_RESERVE_LAMPORTS;
+   const funding = await readFeeFunding(
+     { getBalanceLamports: () => Promise.resolve(balance) },
+     "stack-wallet",
+     LIVE_FEE_RESERVE_LAMPORTS,
+   );
+-  if (inject === "wrong-balance") {
+-    if (funding.ready) throw new Error("wrong balance was treated as funded");
+-    throw new Error("fee shortfall");
+-  }
+-  if (!funding.ready) throw new Error("funded balance was refused");
+-  await admin.query("update risk_control set mode = 'signing_halt' where id = 1");
+-  const halted = await admin.query<{ mode: string }>("select mode from risk_control where id = 1");
+-  if (halted.rows[0]?.mode !== "signing_halt") throw new Error("halt was not recorded");
+-  await admin.query("update risk_control set mode = 'open' where id = 1");
+-  const first = await workerA.query<{ ok: boolean; generation: string; reason: string | null }>(
+-    "select ok, generation::text as generation, reason from claim_execution('stack-c-intent', null)",
++  if (!funding.ready) throw new Error("fee funding is short of the live reserve");
++  // Identity: each worker is its own login and cannot become a sibling, the group or another role.
++  const who = await w1.query<{ s: string; c: string }>(
++    "select session_user as s, current_user as c",
+   );
+-  if (first.rows[0]?.ok !== true) throw new Error("worker A did not take the lease");
+-  const second = await workerB.query<{ ok: boolean; reason: string | null }>(
+-    "select ok, reason from claim_execution('stack-c-intent', null)",
++  if (who.rows[0]?.s !== "fomo_exec_w1" || who.rows[0]?.c !== "fomo_exec_w1") {
++    throw new Error("worker 1 is not its own login");
++  }
++  for (const role of ["fomo_exec_w2", "fomo_exec", "fomo_auth", "fomo_screen"]) {
++    if (!(await refused(w1, `set role ${role}`))) throw new Error(`worker 1 assumed ${role}`);
++  }
++  // No direct lease or checkpoint writes.
++  if (
++    !(await refused(
++      w1,
++      "insert into execution_claim (intent_id, worker_id, generation, leased_until) values ($1, 'x', 9, now())",
++      [intent],
++    ))
++  ) {
++    throw new Error("worker wrote a claim directly");
++  }
++  if (
++    !(await refused(
++      w1,
++      "insert into execution_checkpoint (intent_id, stage, worker_id, recorded_at) values ($1, 'signed', 'x', now())",
++      [intent],
++    ))
++  ) {
++    throw new Error("worker wrote a checkpoint directly");
++  }
++  if (
++    !(await refused(w1, "update execution_checkpoint set worker_id = 'x' where intent_id = $1", [
++      intent,
++    ]))
++  ) {
++    throw new Error("worker rewrote a checkpoint owner");
++  }
++  // T0 is frozen before any worker touches the run.
++  await admin.query(
++    `insert into frozen_enrollment (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
++     values ($1, 'MintC', 'primary', 'post_graduation', now() - interval '200 seconds',
++             now() - interval '20 seconds', now() + interval '40 seconds', 'v', 'v', true)`,
++    [intent],
++  );
++  const t0 = await admin.query<{ t0: Date }>("select t0 from frozen_enrollment where id = $1", [
++    intent,
++  ]);
++  const first = await w1.query<{ ok: boolean; generation: string }>(
++    "select ok, generation::text as generation from claim_execution($1, null)",
++    [intent],
++  );
++  if (first.rows[0]?.ok !== true) throw new Error("worker 1 did not take the lease");
++  const second = await w2.query<{ ok: boolean; reason: string | null }>(
++    "select ok, reason from claim_execution($1, null)",
++    [intent],
+   );
+   if (second.rows[0]?.ok !== false || second.rows[0]?.reason !== "other_worker") {
+-    throw new Error("worker B took a live lease");
++    throw new Error("worker 2 took a live lease");
++  }
++  if (!(await refused(w2, "select * from claim_execution($1, 'fomo_exec_w1')", [intent]))) {
++    throw new Error("a spoofed worker id was accepted");
+   }
+-  const generation = Number(first.rows[0]?.generation ?? "0");
+-  const signed = await workerA.query<{ ok: boolean }>(
+-    "select finalize_execution('stack-c-intent', $1, 'sig-stack-c', null) as ok",
+-    [generation],
++  // The lease lapses (worker 1 stalled). Worker 2 replaces it; worker 1's generation is dead.
++  await admin.query(
++    "update execution_claim set leased_until = now() - interval '1 second' where intent_id = $1",
++    [intent],
+   );
+-  if (signed.rows[0]?.ok !== true) throw new Error("holder could not record the signature");
+-  const duplicate = await workerA.query<{ ok: boolean }>(
+-    "select finalize_execution('stack-c-intent', $1, 'sig-stack-c-other', null) as ok",
+-    [generation],
++  const replaced = await w2.query<{ ok: boolean; generation: string }>(
++    "select ok, generation::text as generation from claim_execution($1, null)",
++    [intent],
+   );
+-  if (duplicate.rows[0]?.ok !== false) throw new Error("a second signature was stored");
+-  const signatures = await admin.query<{ n: string }>(
+-    "select count(signature)::text as n from execution_claim where intent_id = 'stack-c-intent' and signature is not null",
++  if (replaced.rows[0]?.ok !== true || replaced.rows[0]?.generation !== "2") {
++    throw new Error("replacement worker did not take the lapsed lease");
++  }
++  const stale = await w1.query<{ ok: boolean }>(
++    "select finalize_execution($1, $2, 'sig-stale', null) as ok",
++    [intent, Number(first.rows[0]?.generation ?? "0")],
+   );
+-  if (signatures.rows[0]?.n !== "1") throw new Error("intent does not have one signature");
+-  const assumed = await workerA.query("select 1 from pg_roles where rolname = 'fomo_auth'");
+-  if ((assumed.rowCount ?? 0) !== 1) throw new Error("role catalog unreadable");
+-  const sibling = await workerA.query("select current_user as who");
+-  if (sibling.rows[0]?.who !== "fomo_exec_a") throw new Error("worker A is not its own login");
++  if (stale.rows[0]?.ok !== false) throw new Error("an expired generation recorded a signature");
++  const kept = await admin.query<{ t0: Date }>("select t0 from frozen_enrollment where id = $1", [
++    intent,
++  ]);
++  if (kept.rows[0]?.t0.getTime() !== t0.rows[0]?.t0.getTime()) {
++    throw new Error("replacement changed T0");
++  }
++  if (!(await refused(w2, "update frozen_enrollment set t0 = now() where id = $1", [intent]))) {
++    throw new Error("worker could move T0");
++  }
++  const signed = await w2.query<{ ok: boolean }>(
++    `select finalize_execution($1, 2, 'sig-${run}', null) as ok`,
++    [intent],
++  );
++  if (signed.rows[0]?.ok !== true) throw new Error("holder could not record the signature");
++  const again = await w2.query<{ ok: boolean }>(
++    `select finalize_execution($1, 2, 'sig-${run}-other', null) as ok`,
++    [intent],
++  );
++  if (again.rows[0]?.ok !== false) throw new Error("a second signature was stored");
++  if (inject === "duplicate-signature") {
++    await admin.query(
++      `insert into execution_checkpoint (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
++       values ($1, 'submitted', 'fomo_exec_w2', 'sig-tampered', 'none', now())`,
++      [intent],
++    );
++  }
++  await oneSignature(admin, intent);
+ }
+ 
+-async function stackE(
+-  admin: ReturnType<typeof createPool>,
+-  workerA: ReturnType<typeof createPool>,
+-  inject: string,
+-): Promise<void> {
++async function stackE(admin: Pool, w1: Pool, inject: string, run: string): Promise<void> {
++  const intent = `stack-e-${run}`;
+   const sized = sizeEntryLamports({ usdcAtomsOut: 200_000_000n });
+   if (sized !== 99_900_000n) throw new Error("allocation did not size to the worked example");
+   await admin.query(
+     `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
+-     values ('stack-e-entry', 'MintE', 'entry', 20, now(), 'acct')`,
+-  );
+-  const reserved = await admin.query<{ amount: number }>(
+-    "select amount::float as amount from risk_reservation where id = 'stack-e-entry' and purpose = 'entry'",
++     values ($1, $2, 'entry', 20, now(), 'acct')`,
++    [intent, `MintE${run}`],
+   );
+-  if (reserved.rows[0]?.amount !== 20) throw new Error("reserved cash was not kept");
++  await admin.query("select reserve_entry_fees($1, 5000, 0.95, 0.4)", [intent]);
++  // The receipt is the only source of a booked network fee. Applying it twice books once.
+   await admin.query(
+-    `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
+-     values ('stack-e-uncertain', 'submitted', 'fomo_exec_a', 'ambiguous', now())`,
+-  );
+-  const uncertain = await admin.query(
+-    "select 1 from execution_checkpoint where intent_id = 'stack-e-uncertain' and outcome = 'ambiguous'",
++    `insert into execution_receipt (chain_event_id, intent_id, outcome, confirmed_out, fee, recorded_at)
++     values ($1, $2, 'confirmed', 1234, 5000, now())`,
++    [`receipt-${run}`, intent],
+   );
+-  if ((uncertain.rowCount ?? 0) !== 1) throw new Error("uncertain exposure was dropped");
+-  const restarted = createPool(process.env["DATABASE_URL"] ?? "");
+-  const still = await restarted.query("select 1 from risk_reservation where id = 'stack-e-entry'");
+-  await restarted.end();
+-  if ((still.rowCount ?? 0) !== 1) throw new Error("restart lost the reservation");
++  for (let i = 0; i < 2; i += 1) {
++    const applied = await w1.query<{ ok: boolean }>("select apply_execution_receipt($1) as ok", [
++      `receipt-${run}`,
++    ]);
++    if (applied.rows[0]?.ok !== true) throw new Error("receipt was not applied");
++  }
++  if (inject === "wrong-balance") {
++    await admin.query(
++      `insert into cash_entry (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
++       values ($1, $1, $2, 'fee', 7000, 'quantity=confirmed', 'confirmed', now())`,
++      [intent, `tamper-${run}`],
++    );
++  }
+   if (inject === "duplicate-signature") {
+-    const claim = await workerA.query<{ ok: boolean; generation: string }>(
+-      "select ok, generation::text as generation from claim_execution('stack-e-dup', null)",
++    await admin.query(
++      `insert into execution_claim (intent_id, worker_id, generation, leased_until, signature)
++       values ($1, 'fomo_exec_w1', 1, now(), 'sig-e-one')`,
++      [intent],
+     );
+-    if (claim.rows[0]?.ok !== true) throw new Error("duplicate probe could not claim");
+-    const generation = Number(claim.rows[0]?.generation ?? "0");
+-    await workerA.query("select finalize_execution('stack-e-dup', $1, 'sig-one', null)", [
+-      generation,
+-    ]);
+-    const again = await workerA.query<{ ok: boolean }>(
+-      "select finalize_execution('stack-e-dup', $1, 'sig-two', null) as ok",
+-      [generation],
++    await admin.query(
++      `insert into execution_checkpoint (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
++       values ($1, 'signed', 'fomo_exec_w1', 'sig-e-two', 'none', now())`,
++      [intent],
++    );
++  }
++  const restarted = createPool(process.env["DATABASE_URL"] ?? "");
++  try {
++    const reserved = await restarted.query<{ amount: number }>(
++      "select amount::float as amount from risk_reservation where id = $1 and purpose = 'entry'",
++      [intent],
++    );
++    if (reserved.rows[0]?.amount !== 20) throw new Error("restart lost the reserved cash");
++    const fees = await restarted.query<{
++      reserved: string | null;
++      booked: string | null;
++      booked_rows: string;
++      fomo_cash: string;
++      ledger_fee: string | null;
++      ledger_rows: string;
++    }>(
++      `select
++         (select raw_amount::text from fee_component where id = 'fee:' || $1 || ':network' and not booked) as reserved,
++         (select raw_amount::text from fee_component where id = 'fee:' || $1 || ':network:booked' and booked and asset = 'SOL') as booked,
++         (select count(*)::text from fee_component where intent_id = $1 and booked) as booked_rows,
++         (select count(*)::text from cash_entry where intent_id = $1 and note like '%fomo%') as fomo_cash,
++         (select sum(amount)::text from cash_entry where intent_id = $1 and kind = 'fee') as ledger_fee,
++         (select count(*)::text from cash_entry where intent_id = $1 and kind = 'fee') as ledger_rows`,
++      [intent],
+     );
+-    if (again.rows[0]?.ok !== false) throw new Error("duplicate signature was accepted");
+-    throw new Error("duplicate signature");
++    const f = fees.rows[0];
++    if (f?.reserved !== "5000") throw new Error("fee reservation was changed by booking");
++    if (f.booked !== "5000" || f.booked_rows !== "1")
++      throw new Error("receipt fee not booked once");
++    if (f.fomo_cash !== "0") throw new Error("a FOMO counterfactual touched cash");
++    if (f.ledger_rows !== "1" || f.ledger_fee !== "5000") {
++      throw new Error(`ledger fee ${f.ledger_fee ?? "none"} does not match the receipt`);
++    }
++  } finally {
++    await restarted.end();
+   }
++  await admin.query(
++    `insert into execution_claim (intent_id, worker_id, generation, leased_until, signature)
++     values ($1, 'fomo_exec_w1', 1, now(), 'sig-e-one') on conflict (intent_id) do nothing`,
++    [intent],
++  );
++  await oneSignature(admin, intent);
+ }
+ 
+ main().catch((error: unknown) => {
+diff --git a/packages/core/src/index.ts b/packages/core/src/index.ts
+index 14388ab..db0e810 100644
+--- a/packages/core/src/index.ts
++++ b/packages/core/src/index.ts
+@@ -269,6 +269,7 @@ export {
+ export { signAuthorizedMessage, startIsolatedSigner, type SignResult } from "./execution/signer.js";
+ export {
+   authorizeIntent,
++  bindEntryQuotes,
+   consumeAuthorization,
+   createPostgresAuthorizationStore,
+   issueAuthorization,
+@@ -306,6 +307,7 @@ export {
+   recoverDurable,
+   startupControlMode,
+   runCreatorOnce,
++  runEntryQuoteOnce,
+   runEvaluationOnce,
+   runExecutorOnce,
+   runHistoryOnce,
+diff --git a/packages/core/src/workflow/jupiterQuote.ts b/packages/core/src/workflow/jupiterQuote.ts
+index dbc89fb..72802da 100644
+--- a/packages/core/src/workflow/jupiterQuote.ts
++++ b/packages/core/src/workflow/jupiterQuote.ts
+@@ -1,9 +1,11 @@
+ import { quoteUrlAllowed } from "../phasec/market.js";
+ import { SOL_MINT, USDC_MINT, jupiterQuoteUrl } from "../phasec/quote.js";
++import { sizeEntryLamports } from "../execution/entrySizing.js";
+ import {
+   fixtureExitQuoteProvider,
+   fixtureQuotesAllowed,
+   type EntryFillRequest,
++  type EntryQuotes,
+   type ExitQuoteProvider,
+   type ExitQuoteRequest,
+   type SimulatedQuote,
+@@ -89,6 +91,48 @@ export function jupiterQuoteProvider(options: JupiterQuoteOptions = {}): ExitQuo
+         provider: "jupiter",
+       };
+     },
++    async entry(input: { mint: string }): Promise<EntryQuotes | null> {
++      // Stamped at dispatch and on arrival. Freshness is counted from the request.
++      const refRequestAt = new Date();
++      const ref = await requestQuote(SOL_MINT, USDC_MINT, "1000000000");
++      const refResponseAt = new Date();
++      if (!ref) return null;
++      const refOut = integerText(ref["outAmount"]);
++      if (refOut === null || integerText(ref["inAmount"]) !== "1000000000") return null;
++      const lamports = sizeEntryLamports({ usdcAtomsOut: refOut });
++      if (lamports === null || lamports <= 0n) return null;
++      const orderRequestAt = new Date();
++      const order = await requestQuote(SOL_MINT, input.mint, lamports.toString());
++      const orderResponseAt = new Date();
++      if (!order) return null;
++      const orderOut = integerText(order["outAmount"]);
++      const threshold = integerText(order["otherAmountThreshold"]);
++      if (orderOut === null || threshold === null || BigInt(threshold) > BigInt(orderOut)) {
++        return null;
++      }
++      if (integerText(order["inAmount"]) !== lamports.toString()) return null;
++      if (order["outputMint"] !== undefined && order["outputMint"] !== input.mint) return null;
++      if (ref["outputMint"] !== undefined && ref["outputMint"] !== USDC_MINT) return null;
++      return {
++        reference: {
++          inAmount: "1000000000",
++          outAmount: refOut,
++          requestAt: refRequestAt,
++          responseAt: refResponseAt,
++          expiresAt: null,
++          providerId: contextId(ref),
++        },
++        order: {
++          inAmount: lamports.toString(),
++          outAmount: orderOut,
++          requestAt: orderRequestAt,
++          responseAt: orderResponseAt,
++          expiresAt: null,
++          providerId: contextId(order),
++        },
++        provider: "jupiter",
++      };
++    },
+     async fill(input: EntryFillRequest): Promise<SimulatedQuote | null> {
+       const body = await requestQuote(input.inputMint, input.outputMint, String(input.inAmount));
+       if (!body) return null;
+@@ -122,6 +166,17 @@ export function jupiterQuoteProvider(options: JupiterQuoteOptions = {}): ExitQuo
+   };
+ }
+ 
++/** A positive integer amount as decimal text, or null. Amounts stay exact; no float rounding. */
++function integerText(value: unknown): string | null {
++  const text = typeof value === "number" && Number.isSafeInteger(value) ? String(value) : value;
++  return typeof text === "string" && /^[1-9][0-9]*$/.test(text) ? text : null;
++}
++
++function contextId(body: Record<string, unknown>): string | null {
++  const slot = body["contextSlot"];
++  return typeof slot === "number" || typeof slot === "string" ? String(slot) : null;
++}
++
+ /** Pool fee from the route plan, in the fee mint's raw units. Evidence only; mixed mints are not summed. */
+ function poolFee(body: Record<string, unknown>): { amount: number; mint: string | null } {
+   const routes = body["routePlan"];
+diff --git a/packages/core/src/workflow/servicePass.ts b/packages/core/src/workflow/servicePass.ts
+index 2b3ab8e..e7b418d 100644
+--- a/packages/core/src/workflow/servicePass.ts
++++ b/packages/core/src/workflow/servicePass.ts
+@@ -26,7 +26,7 @@ import {
+   inFrozenComparison,
+   primaryReport,
+ } from "../evaluation/primary.js";
+-import { entryTiming } from "../execution/entryWindow.js";
++import { ENTRY_DEADLINE_MS, entryTiming } from "../execution/entryWindow.js";
+ import {
+   SOL_MINT as SOL_REFERENCE_MINT,
+   SWAP_SLIPPAGE_BPS,
+@@ -160,9 +160,12 @@ export async function runExecutorOnce(
+     };
+   }
+   const mode = await readControlMode(pool);
+-  const session = await pool.query<{ worker: string }>("select session_user as worker");
++  const session = await pool.query<{ worker: string; executor: boolean }>(
++    "select session_user as worker, is_execution_worker(session_user::text) as executor",
++  );
+   const sessionUser = session.rows[0]?.worker ?? "executor";
+-  const workerId = sessionUser.startsWith("fomo_exec")
++  // An executor worker is its own login; it never names itself through the environment.
++  const workerId = session.rows[0]?.executor
+     ? sessionUser
+     : (process.env["WORKER_ID"] ?? sessionUser);
+   await resolveDueParks(pool, mode, input.now);
+@@ -499,59 +502,57 @@ export async function runExecutorOnce(
+   if (outputMint.length !== 32 || wsol.length !== 32 || tokenProgram.length !== 32) {
+     return markRefused("mint_invalid");
+   }
+-  const reference = await pool.query<{ out_amount: string; response_at: Date }>(
+-    `select out_amount, response_at from reference_quote
+-     where kind = 'reference'
+-       and input_mint = $1 and output_mint = $2
+-       and response_at >= clock_timestamp() - interval '15 seconds'
+-       and request_at >= response_at - interval '15 seconds'
+-       and (expires_at is null or expires_at > clock_timestamp())
+-     order by response_at desc limit 1`,
+-    [SOL_REFERENCE_MINT, USDC_MINT],
++  // Entry quotes come from the quote service (record_entry_quotes). The executor reads the
++  // newest fresh order for this mint together with the reference it was sized from, and sizes
++  // from that same reference. There is no fallback: no seeding, no cached price, no fixed size.
++  const quoted = await pool.query<{
++    order_id: string;
++    order_in: string;
++    order_out: string;
++    reference_out: string;
++  }>(
++    `select o.id as order_id, o.in_amount as order_in, o.out_amount as order_out,
++            r.out_amount as reference_out
++     from reference_quote o
++     join reference_quote r on r.id = o.reference_id and r.kind = 'reference'
++     where o.kind = 'order'
++       and o.input_mint = $1 and o.output_mint = $2
++       and r.input_mint = $1 and r.output_mint = $3
++       and o.request_at >= clock_timestamp() - interval '15 seconds'
++       and r.request_at >= clock_timestamp() - interval '15 seconds'
++       and (o.expires_at is null or o.expires_at > clock_timestamp())
++       and (r.expires_at is null or r.expires_at > clock_timestamp())
++       and not exists (
++         select 1 from risk_authorization a
++         where a.order_quote_id = o.id and a.intent_id <> $4
++       )
++     order by o.response_at desc limit 1`,
++    [SOL_REFERENCE_MINT, row.mint, USDC_MINT, runId],
+   );
+-  const priced = reference.rows[0];
+-  const lamports = priced ? sizeEntryLamports({ usdcAtomsOut: priced.out_amount }) : null;
+-  if (!priced || lamports === null) {
++  const priced = quoted.rows[0];
++  if (!priced) {
+     return {
+       service: "executor",
+-      state: "reference_quote_missing",
++      state: "order_quote_missing",
+       mint: row.mint,
+       policyVersion: POLICY_VERSION,
+       submit: false,
+       latencyMs: null,
+     };
+   }
+-  let order = await pool.query<{ out_amount: string }>(
+-    `select out_amount from reference_quote
+-     where kind = 'order' and output_mint = $1 and in_amount = $2
+-       and response_at >= clock_timestamp() - interval '15 seconds'
+-       and response_at between $3::timestamptz - interval '5 seconds'
+-                          and $3::timestamptz + interval '5 seconds'
+-       and (expires_at is null or expires_at > clock_timestamp())
+-     order by response_at desc limit 1`,
+-    [row.mint, lamports.toString(), priced.response_at],
+-  );
+-  if (
+-    !order.rows[0] &&
+-    process.env["PHASEC_TEST_DATABASE_URL"] &&
+-    process.env["PAPER_ENABLED"] !== "true" &&
+-    process.env["AUTOBUY_MODE"] !== "live"
+-  ) {
+-    const seeder = await pool.connect();
+-    try {
+-      await seeder.query("select set_config('fomo.test_quotes', '1', false)");
+-      await seeder.query("select seed_test_order($1, $2)", [row.mint, lamports.toString()]);
+-    } finally {
+-      seeder.release();
+-    }
+-    order = await pool.query<{ out_amount: string }>(
+-      `select out_amount from reference_quote
+-       where kind = 'order' and output_mint = $1 and in_amount = $2
+-       order by response_at desc limit 1`,
+-      [row.mint, lamports.toString()],
+-    );
++  const lamports = sizeEntryLamports({ usdcAtomsOut: priced.reference_out });
++  if (lamports === null) {
++    return {
++      service: "executor",
++      state: "reference_quote_missing",
++      mint: row.mint,
++      policyVersion: POLICY_VERSION,
++      submit: false,
++      latencyMs: null,
++    };
+   }
+-  const quotedOut = Number(order.rows[0]?.out_amount ?? "");
++  // A size change (for example a new reference) needs a new order at the new size.
++  const quotedOut = priced.order_in === lamports.toString() ? Number(priced.order_out) : NaN;
+   if (!Number.isSafeInteger(quotedOut) || quotedOut <= 0) {
+     return {
+       service: "executor",
+@@ -1410,6 +1411,86 @@ export interface ExitQuoteProvider {
+   quote(input: ExitQuoteRequest): Promise<SimulatedQuote | null>;
+   /** A fresh buy quote for a signed entry. Its output quantity becomes the simulated fill. */
+   fill?(input: EntryFillRequest): Promise<SimulatedQuote | null>;
++  /**
++   * Entry sizing evidence: a one-SOL reference into USDC and an order for the lamports sized
++   * from it. Only a real quote adapter implements this; the paper fixture does not.
++   */
++  entry?(input: { mint: string }): Promise<EntryQuotes | null>;
++}
++
++export interface EntryQuoteLeg {
++  inAmount: string;
++  outAmount: string;
++  requestAt: Date;
++  responseAt: Date;
++  expiresAt: Date | null;
++  providerId: string | null;
++}
++
++export interface EntryQuotes {
++  reference: EntryQuoteLeg;
++  order: EntryQuoteLeg;
++  provider: string;
++}
++
++/**
++ * Quote service step: for each run inside its entry window that has no fresh order quote,
++ * fetch a reference and an order through the adapter and record both with record_entry_quotes.
++ * A failed or malformed response records nothing.
++ */
++export async function runEntryQuoteOnce(
++  pool: pg.Pool,
++  provider: ExitQuoteProvider,
++  now: Date,
++): Promise<{ recorded: number; refused: number }> {
++  if (!provider.entry) return { recorded: 0, refused: 0 };
++  const due = await pool.query<{ mint: string }>(
++    `select distinct q.mint
++     from qualification q
++     join phasec_candidate c on c.mint = q.mint and c.verdict = 'pass' and c.recorded_only = false
++     where q.chain = 'solana'
++       and q.qualified_at + interval '170 seconds' <= $1
++       and q.qualified_at + make_interval(secs => $2::double precision / 1000) > $1
++       and not exists (
++         select 1 from risk_authorization a where a.intent_id = q.run_id and a.signature is not null
++       )
++       and not exists (
++         select 1 from reference_quote o
++         where o.kind = 'order' and o.output_mint = q.mint
++           and o.request_at >= clock_timestamp() - interval '10 seconds'
++       )`,
++    [now, ENTRY_DEADLINE_MS],
++  );
++  let recorded = 0;
++  let refused = 0;
++  for (const { mint } of due.rows) {
++    const quotes = await provider.entry({ mint });
++    if (!quotes) {
++      refused += 1;
++      continue;
++    }
++    try {
++      await pool.query("select record_entry_quotes($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)", [
++        mint,
++        quotes.reference.outAmount,
++        quotes.reference.requestAt,
++        quotes.reference.responseAt,
++        quotes.reference.expiresAt,
++        quotes.reference.providerId,
++        quotes.order.inAmount,
++        quotes.order.outAmount,
++        quotes.order.requestAt,
++        quotes.order.responseAt,
++        quotes.order.expiresAt,
++        quotes.order.providerId,
++        quotes.provider,
++      ]);
++      recorded += 1;
++    } catch {
++      refused += 1;
++    }
++  }
++  return { recorded, refused };
+ }
+ 
+ /** Explicit test fixture. Paper and live configs must not select this. */
+@@ -2272,9 +2353,11 @@ async function signSwap(
+     [input.runId],
+   );
+   const claim = gate.rows[0];
+-  const sessionWorker = await pool.query<{ worker: string }>("select session_user as worker");
++  const sessionWorker = await pool.query<{ worker: string; executor: boolean }>(
++    "select session_user as worker, is_execution_worker(session_user::text) as executor",
++  );
+   const sessionUser = sessionWorker.rows[0]?.worker ?? "executor";
+-  const workerId = sessionUser.startsWith("fomo_exec")
++  const workerId = sessionWorker.rows[0]?.executor
+     ? sessionUser
+     : (process.env["WORKER_ID"] ?? sessionUser);
+   if (claim?.signature) {
+diff --git a/scripts/ci-compose-gates.sh b/scripts/ci-compose-gates.sh
+index 9fc274b..0e18831 100755
+--- a/scripts/ci-compose-gates.sh
++++ b/scripts/ci-compose-gates.sh
+@@ -295,7 +295,7 @@ compose exec -T postgres psql -U fomo -d fomo -c "insert into phasec_candidate (
+ docker rm -f fomo-ci-fee >/dev/null 2>&1 || true
+ docker run -d --name fomo-ci-fee --network "$network" --entrypoint node "$image" -e 'const http=require("node:http");http.createServer((req,res)=>{req.on("data",()=>{});req.on("end",()=>{res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify({jsonrpc:"2.0",id:1,result:{context:{slot:1},value:5000000}}));});}).listen(8792,"0.0.0.0");'
+ compose --profile paper run -d --name fomo-ci-executor --no-deps --entrypoint node \
+-  -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
++  -e DATABASE_URL=postgres://fomo_exec_w1:password1@postgres:5432/fomo \
+   -e SIGNER_URL=http://127.0.0.1:8790 \
+   -e AUTHORIZER_URL=http://127.0.0.1:8791 \
+   -e SIGNER_TOKEN=ci-signer-token \
+@@ -352,7 +352,7 @@ test "$sells" = "0"
+ used=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from risk_authorization where consumed_at is not null")
+ test "$used" = "1"
+ compose --profile paper run -d --name fomo-ci-reconcile --no-deps --entrypoint node \
+-  -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
++  -e DATABASE_URL=postgres://fomo_exec_w1:password1@postgres:5432/fomo \
+   -e AUTOBUY_MODE=dry_run \
+   screener apps/ingestor/dist/serviceLoop.js reconcile
+ compose exec -T postgres psql -U fomo -d fomo <<'SQL'
+@@ -396,7 +396,7 @@ test "$movement" = "swap"
+ missing=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select missing from wallet_evidence_report where wallet = 'wallet-ci'")
+ test "$missing" = "1"
+ compose --profile paper run --rm --no-deps --entrypoint node \
+-  -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
++  -e DATABASE_URL=postgres://fomo_exec_w1:password1@postgres:5432/fomo \
+   screener --input-type=module -e "$(cat <<'JS'
+ import { createPool, recordParkedStrategies } from "@fomo/core";
+ const pool = createPool(process.env.DATABASE_URL);
+@@ -482,7 +482,7 @@ if grep -q '^DATABASE_URL=' /tmp/fomo-signer-env.txt; then
+   exit 1
+ fi
+ docker exec fomo-ci-executor node --input-type=module -e 'const response = await fetch("http://127.0.0.1:8790/sign"); if (response.status !== 401) throw new Error(String(response.status));'
+-denied_policy=$(compose exec -T postgres psql -U fomo_exec -d fomo -At -c "update risk_control set mode = 'signing_halt'" 2>&1 || true)
++denied_policy=$(compose exec -T postgres psql -U fomo_exec_w1 -d fomo -At -c "update risk_control set mode = 'signing_halt'" 2>&1 || true)
+ echo "$denied_policy" | grep -q 'permission denied'
+ buys_before=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
+ compose exec -T postgres psql -U fomo -d fomo -c "notify fomo_admission, 'not-a-real-mint'"
+@@ -540,7 +540,7 @@ docker exec fomo-ci-executor node --input-type=module -e 'const response = await
+ expired_kept=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from risk_authorization where intent_id = 'expired-intent' and consumed_at is null")
+ test "$expired_kept" = "1"
+ docker update --restart unless-stopped fomo-ci-executor
+-compose exec -T postgres psql -U fomo -d fomo -c "select pg_terminate_backend(pid) from pg_stat_activity where usename = 'fomo_exec' and query ilike 'listen%'"
++compose exec -T postgres psql -U fomo -d fomo -c "select pg_terminate_backend(pid) from pg_stat_activity where usename in ('fomo_exec_w1', 'fomo_exec_w2') and query ilike 'listen%'"
+ compose exec -T postgres psql -U fomo -d fomo -c "notify fomo_admission, 'not-a-real-mint'"
+ compose exec -T postgres psql -U fomo -d fomo -c "notify fomo_admission, 'not-a-real-mint'"
+ catchup=$(compose exec -T postgres psql -U fomo -d fomo -At -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), 'metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s', 'post_graduation', 'wallet', 'pass', 'catch-up', false, false, now()) returning id")
+@@ -588,7 +588,7 @@ compose exec -T postgres psql -U fomo -d fomo -c "update phasec_candidate set re
+ race_id=$(compose exec -T postgres psql -U fomo -d fomo -At -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), 'race-mint', 'post_graduation', 'wallet', 'pass', 'two-workers', false, false, now()) returning id")
+ compose exec -T postgres psql -U fomo -d fomo -c "insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at) values ('exec:candidate:${race_id}', 'reserved', 'executor', 'none', now()) on conflict do nothing"
+ docker run --rm --network fomo-ci_internal --entrypoint node \
+-  -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
++  -e DATABASE_URL=postgres://fomo_exec_w1:password1@postgres:5432/fomo \
+   -e RACE_ID="exec:candidate:${race_id}" \
+   "$image" --input-type=module -e 'import { createPool, claimWork } from "@fomo/core"; const pool = createPool(process.env.DATABASE_URL); const found = await pool.query("select worker_id from execution_checkpoint where intent_id = $1 and stage = '"'"'reserved'"'"'", [process.env.RACE_ID]); const holder = found.rows[0] ? found.rows[0].worker_id : null; const decision = claimWork({ holder, workerId: "worker-b", leaseExpired: false, outcome: "none" }); process.stdout.write(JSON.stringify({ holder, decision }) + "\n"); if (decision.reason !== "other_worker" || decision.releaseReservation) process.exit(1); process.exit(0);'
+ docker unpause fomo-ci-executor
+@@ -608,7 +608,7 @@ insert into replay_observation (id, observed_at, kind, quoted, simulated, confir
+   ('replay-outcome', '2026-06-01T00:00:00Z', 'outcome', null, null, 9);
+ SQL
+ docker run --rm --network fomo-ci_internal --entrypoint node \
+-  -e DATABASE_URL=postgres://fomo_exec:password1@postgres:5432/fomo \
++  -e DATABASE_URL=postgres://fomo_exec_w1:password1@postgres:5432/fomo \
+   "$image" --input-type=module -e 'import { createPool, replaySchedule, REPLAY_SCORED_DAYS, runLogicalReplay } from "@fomo/core"; if (REPLAY_SCORED_DAYS !== 60) throw new Error("scored window"); const start = Date.parse("2026-01-01T00:00:00Z"); const schedule = replaySchedule(start); if (schedule.scoredEnds - schedule.warmupEnds !== 60 * 24 * 60 * 60 * 1000) throw new Error("span"); const pool = createPool(process.env.DATABASE_URL); const decision = await runLogicalReplay(pool, Date.parse("2026-04-01T00:00:00Z")); process.stdout.write(JSON.stringify(decision) + "\n"); if (decision.provesEdge !== false) throw new Error("edge"); if (decision.confirmed !== null) throw new Error("future fill visible"); if (!decision.outcomeOutstanding) throw new Error("outcome closed"); if (!decision.visibleIds.includes("replay-quote")) throw new Error("quote hidden"); if (decision.visibleIds.includes("replay-outcome")) throw new Error("future outcome visible"); if (decision.submissionToConfirmationMs !== null) throw new Error("confirmation mixed into the clock"); process.exit(0);'
+ compose exec -T postgres psql -U fomo -d fomo -c "update risk_control set mode = 'open', bankroll = 20"
+ docker stop fomo-ci-executor fomo-ci-signer fomo-ci-authorizer fomo-ci-reconcile fomo-ci-history fomo-ci-social fomo-ci-creator fomo-ci-wallet fomo-ci-evaluate fomo-ci-dashboard >/dev/null
+@@ -1314,9 +1314,20 @@ stack_image="${image:-$(compose images -q screener)}"
+ test -n "$stack_image"
+ compose exec -T postgres psql -U fomo -d postgres -c "drop database if exists fomo_stack" || true
+ compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "create database fomo_stack"
++# The stack runs as the shipped worker logins. Migrate, then apply the same roles file to this
++# database (the cluster roles already exist, so only their CREATE statements are skipped).
++docker run --rm --network "$network" \
++  -e DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo_stack \
++  -e POSTGRES_USER=fomo -e POSTGRES_PASSWORD=password1 -e POSTGRES_DB=fomo_stack \
++  -e HELIUS_API_KEY=ci-fake-helius \
++  --entrypoint node "$stack_image" apps/ingestor/dist/migrate.js
++sed '/^CREATE ROLE/,/;$/d' infra/sql/fomo-product-roles.sql \
++  | compose exec -T postgres psql -v ON_ERROR_STOP=1 -v role_password=password1 -v dbname=fomo_stack \
++      -U fomo -d fomo_stack -f -
+ run_stack() {
+   docker run --rm --network "$network" \
+     -e DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo_stack \
++    -e STACK_WORKER_PASSWORD=password1 \
+     -e STACK_CASE="$1" \
+     -e STACK_INJECT="${2:-}" \
+     --entrypoint node "$stack_image" packages/core/dist/execution/stackRun.js
+@@ -1324,13 +1335,17 @@ run_stack() {
+ run_stack stack-c
+ run_stack stack-e
+ set +e
+-run_stack stack-c wrong-balance
+-stack_c_negative=$?
+-run_stack stack-e duplicate-signature
+-stack_e_negative=$?
++negatives=0
++for negative in "stack-c wrong-balance" "stack-c duplicate-signature" \
++  "stack-e wrong-balance" "stack-e duplicate-signature"; do
++  # shellcheck disable=SC2086
++  if run_stack $negative; then echo "negative control passed: $negative" >&2; negatives=1; fi
++done
+ set -e
+-test "$stack_c_negative" -ne 0
+-test "$stack_e_negative" -ne 0
++test "$negatives" -eq 0
++# The positive runs are repeatable on the same database.
++run_stack stack-c
++run_stack stack-e
+ 
+ echo "docker daemon restart brings an unless-stopped container back"
+ marker_image=$(docker images -q fomo-ci-screener:latest | head -n 1)
+-- 
+2.47.3
+
+
+From b27a4bc04313942159fdc7421bea3923448aa10b Mon Sep 17 00:00:00 2001
+From: Arvin Morgan <arvin@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:16:45 -0500
+Subject: [PATCH 2/5] fix(rel019): let fomo_screen read qualification for the
+ entry quote step
+
+The entry quote step (runEntryQuoteOnce) runs as fomo_screen and reads which runs are
+inside their window from qualification. The role had no SELECT on it, so the step failed
+with permission denied under the shipped roles. Grant read-only access in the roles file
+and the migrate grant block, and test the step as a fomo_screen member login.
+---
+ infra/sql/fomo-product-roles.sql              |  2 +
+ packages/core/src/db/ingest.ts                |  1 +
+ .../src/execution/rel019.integration.test.ts  | 67 +++++++++++++++++--
+ 3 files changed, 63 insertions(+), 7 deletions(-)
+
+diff --git a/infra/sql/fomo-product-roles.sql b/infra/sql/fomo-product-roles.sql
+index 3c3606e..d1823a7 100644
+--- a/infra/sql/fomo-product-roles.sql
++++ b/infra/sql/fomo-product-roles.sql
+@@ -131,6 +131,8 @@ GRANT EXECUTE ON FUNCTION record_simulated_fill(text, double precision, double p
+ -- The quote service records entry quotes. The executor reads them and cannot write them.
+ GRANT EXECUTE ON FUNCTION record_entry_quotes(text, text, timestamptz, timestamptz, timestamptz, text, text, text, timestamptz, timestamptz, timestamptz, text, text) TO fomo_screen;
+ GRANT SELECT ON TABLE reference_quote TO fomo_screen;
++-- The entry quote step reads which runs are inside their window. It cannot write qualification.
++GRANT SELECT ON TABLE qualification TO fomo_screen;
+ GRANT USAGE, SELECT ON SEQUENCE phasec_candidate_id_seq, phasec_alert_id_seq TO fomo_screen;
+ REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE raw_events FROM fomo_screen;
+ 
+diff --git a/packages/core/src/db/ingest.ts b/packages/core/src/db/ingest.ts
+index b9ef132..9ec33ea 100644
+--- a/packages/core/src/db/ingest.ts
++++ b/packages/core/src/db/ingest.ts
+@@ -2670,6 +2670,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+           execute 'grant execute on function create_simulated_outcome(text, text, text, double precision, text, text, text, double precision, double precision, timestamptz, timestamptz, text, text, timestamptz) to fomo_screen';
+           execute 'grant select on table exit_leg, simulated_outcome, risk_authorization, risk_reservation to fomo_screen';
+           execute 'grant select on table cash_entry, execution_checkpoint to fomo_screen';
++          execute 'grant select on table qualification to fomo_screen';
+           execute 'grant execute on function record_simulated_fill(text, double precision, double precision, double precision, timestamptz, text, text, text, double precision, text, text, text) to fomo_screen';
+           if to_regprocedure('record_entry_quotes(text, text, timestamptz, timestamptz, timestamptz, text, text, text, timestamptz, timestamptz, timestamptz, text, text)') is not null then
+             execute 'grant execute on function record_entry_quotes(text, text, timestamptz, timestamptz, timestamptz, text, text, text, timestamptz, timestamptz, timestamptz, text, text) to fomo_screen';
+diff --git a/packages/core/src/execution/rel019.integration.test.ts b/packages/core/src/execution/rel019.integration.test.ts
+index 9dc9e87..2ffb575 100644
+--- a/packages/core/src/execution/rel019.integration.test.ts
++++ b/packages/core/src/execution/rel019.integration.test.ts
+@@ -7,6 +7,7 @@ import type pg from "pg";
+ 
+ import { createPool, migrate } from "../index.js";
+ import { fomoFeeUsd } from "../phasec/quote.js";
++import { runEntryQuoteOnce } from "../workflow/servicePass.js";
+ import { createPostgresAuthorizationStore } from "./authorizer.js";
+ 
+ const databaseUrl = process.env["PHASEC_TEST_DATABASE_URL"];
+@@ -14,17 +15,18 @@ const W1 = "fomo_exec_r19a";
+ const W2 = "fomo_exec_r19b";
+ // "_" is a LIKE wildcard: this name matched 'fomo_exec%' without being a worker.
+ const LOOKALIKE = "fomo_execxr19";
++const SCREEN = "fomo_screen_r19";
+ const SOL = "So11111111111111111111111111111111111111112";
+ const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+ 
+-function execStatements(): string[] {
++function roleStatements(role: string): string[] {
+   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+   const file = readFileSync(path.join(root, "infra/sql/fomo-product-roles.sql"), "utf8");
+   return file
+     .replace(/^--.*$/gm, "")
+     .split(";")
+     .map((statement) => statement.trim())
+-    .filter((statement) => /\b(TO|FROM) fomo_exec$/.test(statement));
++    .filter((statement) => new RegExp(`\\b(TO|FROM) ${role}$`).test(statement));
+ }
+ 
+ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee booking", () => {
+@@ -38,10 +40,10 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
+       const url = new URL(databaseUrl ?? "");
+       url.pathname = `/${name}`;
+       const db = createPool(url.toString());
+-      await db.query(`drop owned by ${W1}, ${W2}, ${LOOKALIKE}`).catch(() => undefined);
++      await db.query(`drop owned by ${W1}, ${W2}, ${LOOKALIKE}, ${SCREEN}`).catch(() => undefined);
+       await db.end();
+     }
+-    for (const role of [W1, W2, LOOKALIKE]) {
++    for (const role of [W1, W2, LOOKALIKE, SCREEN]) {
+       await admin.query(`drop role if exists ${role}`).catch(() => undefined);
+     }
+     await admin.end();
+@@ -49,7 +51,13 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
+ 
+   async function setup(
+     name: string,
+-  ): Promise<{ db: pg.Pool; w1: pg.Pool; w2: pg.Pool; look: pg.Pool }> {
++  ): Promise<{
++    db: pg.Pool;
++    w1: pg.Pool;
++    w2: pg.Pool;
++    look: pg.Pool;
++    login: (role: string) => pg.Pool;
++  }> {
+     await admin.query(`
+       do $$ begin
+         if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
+@@ -61,6 +69,12 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
+         if not exists (select 1 from pg_roles where rolname = '${W2}') then
+           create role ${W2} login password 'password1' in role fomo_exec;
+         end if;
++        if not exists (select 1 from pg_roles where rolname = 'fomo_screen') then
++          create role fomo_screen nologin;
++        end if;
++        if not exists (select 1 from pg_roles where rolname = '${SCREEN}') then
++          create role ${SCREEN} login password 'password1' in role fomo_screen;
++        end if;
+         if not exists (select 1 from pg_roles where rolname = '${LOOKALIKE}') then
+           create role ${LOOKALIKE} login password 'password1';
+         end if;
+@@ -76,7 +90,7 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
+     await migrate(db);
+     await db.query(`grant connect on database ${name} to fomo_exec, ${LOOKALIKE}`);
+     await db.query(`grant usage on schema public to fomo_exec, ${LOOKALIKE}`);
+-    for (const statement of execStatements()) await db.query(statement);
++    for (const statement of roleStatements("fomo_exec")) await db.query(statement);
+     const login = (role: string): pg.Pool => {
+       const u = new URL(url.toString());
+       u.username = role;
+@@ -85,7 +99,7 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
+       pools.push(pool);
+       return pool;
+     };
+-    return { db, w1: login(W1), w2: login(W2), look: login(LOOKALIKE) };
++    return { db, w1: login(W1), w2: login(W2), look: login(LOOKALIKE), login };
+   }
+ 
+   it("keeps workers distinct, refuses spoofed ids and direct writes, and migrate does not re-grant them", async () => {
+@@ -273,4 +287,43 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
+       }
+     }
+   }, 120_000);
++
++  it("lets the screener role run the entry quote step with only its shipped grants", async () => {
++    const { db, login } = await setup("fomo_rel019_screen");
++    await db.query("grant connect on database fomo_rel019_screen to fomo_screen");
++    await db.query("grant usage on schema public to fomo_screen");
++    for (const statement of roleStatements("fomo_screen")) await db.query(statement);
++    await migrate(db);
++    const screen = login(SCREEN);
++    const mint = "R19ScreenMint1111111111111111111111111111111";
++    const at = new Date(Date.now() - 175_000);
++    await db.query(
++      `insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
++       values ($1, $2, 'post_graduation', 'wallet', 'pass', 'r19', false, false, $1)`,
++      [at, mint],
++    );
++    await db.query("select qualify_run('r19-screen-run', 'solana', $1, $2, '2026-11-28.3', 'post_graduation')", [mint, at]);
++    const now = new Date();
++    const leg = (inAmount: string, outAmount: string) => ({
++      inAmount,
++      outAmount,
++      requestAt: now,
++      responseAt: now,
++      expiresAt: null,
++      providerId: null,
++    });
++    const provider = {
++      quote: () => Promise.resolve(null),
++      entry: () =>
++        Promise.resolve({ reference: leg("1000000000", "150000000"), order: leg("133200000", "7000000"), provider: "stub" }),
++    };
++    await expect(runEntryQuoteOnce(screen, provider, new Date())).resolves.toEqual({ recorded: 1, refused: 0 });
++    const recorded = await db.query<{ kind: string; recorded_by: string; in_amount: string }>(
++      "select kind, recorded_by, in_amount from reference_quote order by kind",
++    );
++    expect(recorded.rows).toEqual([
++      { kind: "order", recorded_by: SCREEN, in_amount: "133200000" },
++      { kind: "reference", recorded_by: SCREEN, in_amount: "1000000000" },
++    ]);
++  }, 120_000);
+ });
+-- 
+2.47.3
+
+
+From a6fc35ccca9555fa33b1607f229c33ad03449cdc Mon Sep 17 00:00:00 2001
+From: Arvin Morgan <arvin@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:24:47 -0500
+Subject: [PATCH 3/5] fix(rel019): a run waiting for entry quotes no longer
+ wedges the entry queue
+
+The executor returned order_quote_missing before its deadline handling, and the queue always
+picked the oldest due run. So one run with no usable quote held the head of the queue forever
+and was never finalized. Read quotes without returning early, so deadline handling (expiry,
+replay and reconcile) still runs. Order the queue so that due runs with a fresh order, an
+authorization or a passed deadline go before runs that are still waiting. An authorized intent
+keeps its bound order, so a retry or replay presents the same message.
+---
+ .../src/execution/rel016.integration.test.ts  |  68 ++++++++
+ packages/core/src/workflow/servicePass.ts     | 162 ++++++++++--------
+ 2 files changed, 161 insertions(+), 69 deletions(-)
+
+diff --git a/packages/core/src/execution/rel016.integration.test.ts b/packages/core/src/execution/rel016.integration.test.ts
+index c1865f2..1e71b78 100644
+--- a/packages/core/src/execution/rel016.integration.test.ts
++++ b/packages/core/src/execution/rel016.integration.test.ts
+@@ -16,6 +16,7 @@ import {
+   recordSimulatedOutcome,
+   reserveExitLeg,
+   runFillQuoteOnce,
++  runExecutorOnce as runExecutorPass,
+   runQuoteOnce,
+   settleSimulatedFills,
+   settleSimulatedOutcome,
+@@ -422,6 +423,73 @@ describe.skipIf(!databaseUrl)(
+       await expect(insert("fee", 1)).rejects.toThrow(/cash amounts are not chosen by the executor/);
+     });
+ 
++    it("does not let a run waiting for quotes hold up entries, and still expires it", async () => {
++      const box = await fresh("fomo_r16_quote_wait");
++      const { wallet, privateKey } = walletKey();
++      const authorizer = await startAuthorizer({
++        token: "at",
++        store: createPostgresAuthorizationStore(box.auth),
++        feeFunding: {
++          getBalanceLamports: () => Promise.resolve(5_000_000),
++          getBalance: () => Promise.resolve({ lamports: 5_000_000, slot: 8 }),
++        },
++      });
++      const signer = await startIsolatedSigner({
++        token: "st",
++        authorizerUrl: authorizer.url,
++        authorizerToken: "at",
++        privateKey,
++        signerWallet: wallet,
++        resolver: { load: () => Promise.resolve(null) },
++      });
++      closers.push(async () => {
++        await signer.close();
++        await authorizer.close();
++      });
++      const clients: ExecutorClients = {
++        signerWallet: wallet,
++        authorize: async (input) =>
++          (await post(`${authorizer.url}/authorize`, input)) as
++            { ok: true; txHash: string } | { ok: false; reason: string },
++        sign: async (input) => {
++          const response = await fetch(`${signer.url}/sign`, {
++            method: "POST",
++            headers: { authorization: "Bearer st", "content-type": "application/json" },
++            body: JSON.stringify(input),
++          });
++          return response.json() as Promise<{
++            ok: boolean;
++            signature: string | null;
++            reason: string;
++            submit: false;
++          }>;
++        },
++        cancel: async (intentId) =>
++          (await post(`${authorizer.url}/cancel`, { intentId })) as { ok: boolean },
++      };
++      const waiting = encodeBase58(accountFromLabel("rel019-waiting-mint"));
++      const quotedMint = encodeBase58(accountFromLabel("rel019-quoted-mint"));
++      // The older run has no quotes (for example the quote service got no route for it).
++      await admitQualifiedCandidate(box.db, { mint: waiting, at: new Date(Date.now() - 186_000) });
++      await admitQualifiedCandidate(box.db, { mint: quotedMint, at: new Date(Date.now() - 183_000) });
++      await recordTestEntryQuotes(box.exec, { mints: [quotedMint] });
++      const first = await runExecutorPass(box.exec, { now: new Date(), clients });
++      expect(first.mint).toBe(quotedMint);
++      expect(first.state).toBe("submission_boundary_held");
++      const second = await runExecutorPass(box.exec, { now: new Date(), clients });
++      expect(second).toMatchObject({ mint: waiting, state: "order_quote_missing" });
++      // Past its deadline the waiting run is finalized instead of reported as missing forever.
++      const late = await runExecutorPass(box.exec, { now: new Date(Date.now() + 60_000), clients });
++      expect(late).toMatchObject({ mint: waiting, state: "expired_unfilled" });
++      const decision = await box.db.query<{ execution_state: string }>(
++        "select d.execution_state from completion_decision d join qualification q on q.run_id = d.id where q.mint = $1",
++        [waiting],
++      );
++      expect(decision.rows[0]?.execution_state).toBe("expired_unfilled");
++      const idle = await runExecutorPass(box.exec, { now: new Date(Date.now() + 61_000), clients });
++      expect(idle.mint).not.toBe(waiting);
++    });
++
+     it("exits a simulated holding at the fixed horizon and does not let a signed leg hold up entries", async () => {
+       const box = await fresh("fomo_r16_horizon");
+       const { wallet, privateKey } = walletKey();
+diff --git a/packages/core/src/workflow/servicePass.ts b/packages/core/src/workflow/servicePass.ts
+index e7b418d..27c2f35 100644
+--- a/packages/core/src/workflow/servicePass.ts
++++ b/packages/core/src/workflow/servicePass.ts
+@@ -307,8 +307,25 @@ export async function runExecutorOnce(
+          where d.id = q.run_id
+            and d.execution_state = 'unfilled_paused'
+        )
++     -- A due run that is still waiting for its quotes must not hold the head of the queue:
++     -- due runs with a fresh order (or an authorization, or a passed deadline to finalize)
++     -- go first, then due runs still waiting, then runs not yet due.
+      order by
+-       case when q.qualified_at + interval '180 seconds' <= $6 then 0 else 1 end,
++       case
++         when q.qualified_at + interval '180 seconds' <= $6
++          and (
++            q.qualified_at + make_interval(secs => $7::double precision / 1000) <= $6
++            or exists (select 1 from risk_authorization a where a.intent_id = q.run_id)
++            or exists (
++              select 1 from reference_quote o
++              where o.kind = 'order' and o.output_mint = q.mint
++                and o.request_at >= clock_timestamp() - interval '15 seconds'
++                and (o.expires_at is null or o.expires_at > clock_timestamp())
++            )
++          ) then 0
++         when q.qualified_at + interval '180 seconds' <= $6 then 1
++         else 2
++       end,
+        q.qualified_at asc
+      limit 1`,
+     [
+@@ -318,6 +335,7 @@ export async function runExecutorOnce(
+       input.cluster ?? PRIMARY_CLUSTER,
+       input.clients.signerWallet,
+       input.now,
++      ENTRY_DEADLINE_MS,
+     ],
+   );
+   const row = found.rows[0];
+@@ -502,79 +520,72 @@ export async function runExecutorOnce(
+   if (outputMint.length !== 32 || wsol.length !== 32 || tokenProgram.length !== 32) {
+     return markRefused("mint_invalid");
+   }
+-  // Entry quotes come from the quote service (record_entry_quotes). The executor reads the
+-  // newest fresh order for this mint together with the reference it was sized from, and sizes
+-  // from that same reference. There is no fallback: no seeding, no cached price, no fixed size.
+-  const quoted = await pool.query<{
+-    order_id: string;
+-    order_in: string;
+-    order_out: string;
+-    reference_out: string;
+-  }>(
++  // Entry quotes come from the quote service (record_entry_quotes). An intent that already has an
++  // authorization keeps the order it was bound to, so a retry or replay presents the same
++  // message. Otherwise the executor reads the newest fresh order for this mint together with the
++  // reference it was sized from, and sizes from that same reference. There is no fallback: no
++  // seeding, no cached price, no fixed size. A missing quote does not return early: the run
++  // must still reach its deadline handling, so it cannot wedge the entry queue.
++  type PricedOrder = { order_id: string; order_in: string; order_out: string; reference_out: string };
++  const boundOrder = await pool.query<PricedOrder>(
+     `select o.id as order_id, o.in_amount as order_in, o.out_amount as order_out,
+             r.out_amount as reference_out
+-     from reference_quote o
++     from risk_authorization a
++     join reference_quote o on o.id = a.order_quote_id and o.kind = 'order'
+      join reference_quote r on r.id = o.reference_id and r.kind = 'reference'
+-     where o.kind = 'order'
+-       and o.input_mint = $1 and o.output_mint = $2
+-       and r.input_mint = $1 and r.output_mint = $3
+-       and o.request_at >= clock_timestamp() - interval '15 seconds'
+-       and r.request_at >= clock_timestamp() - interval '15 seconds'
+-       and (o.expires_at is null or o.expires_at > clock_timestamp())
+-       and (r.expires_at is null or r.expires_at > clock_timestamp())
+-       and not exists (
+-         select 1 from risk_authorization a
+-         where a.order_quote_id = o.id and a.intent_id <> $4
+-       )
+-     order by o.response_at desc limit 1`,
+-    [SOL_REFERENCE_MINT, row.mint, USDC_MINT, runId],
++     where a.intent_id = $1`,
++    [runId],
+   );
++  const quoted =
++    boundOrder.rows[0] !== undefined
++      ? boundOrder
++      : await pool.query<PricedOrder>(
++          `select o.id as order_id, o.in_amount as order_in, o.out_amount as order_out,
++                  r.out_amount as reference_out
++           from reference_quote o
++           join reference_quote r on r.id = o.reference_id and r.kind = 'reference'
++           where o.kind = 'order'
++             and o.input_mint = $1 and o.output_mint = $2
++             and r.input_mint = $1 and r.output_mint = $3
++             and o.request_at >= clock_timestamp() - interval '15 seconds'
++             and r.request_at >= clock_timestamp() - interval '15 seconds'
++             and (o.expires_at is null or o.expires_at > clock_timestamp())
++             and (r.expires_at is null or r.expires_at > clock_timestamp())
++             and not exists (
++               select 1 from risk_authorization a
++               where a.order_quote_id = o.id and a.intent_id <> $4
++             )
++           order by o.response_at desc limit 1`,
++          [SOL_REFERENCE_MINT, row.mint, USDC_MINT, runId],
++        );
+   const priced = quoted.rows[0];
+-  if (!priced) {
+-    return {
+-      service: "executor",
+-      state: "order_quote_missing",
+-      mint: row.mint,
+-      policyVersion: POLICY_VERSION,
+-      submit: false,
+-      latencyMs: null,
+-    };
+-  }
+-  const lamports = sizeEntryLamports({ usdcAtomsOut: priced.reference_out });
+-  if (lamports === null) {
+-    return {
+-      service: "executor",
+-      state: "reference_quote_missing",
+-      mint: row.mint,
+-      policyVersion: POLICY_VERSION,
+-      submit: false,
+-      latencyMs: null,
+-    };
+-  }
++  const lamports =
++    priced === undefined ? null : sizeEntryLamports({ usdcAtomsOut: priced.reference_out });
+   // A size change (for example a new reference) needs a new order at the new size.
+-  const quotedOut = priced.order_in === lamports.toString() ? Number(priced.order_out) : NaN;
+-  if (!Number.isSafeInteger(quotedOut) || quotedOut <= 0) {
+-    return {
+-      service: "executor",
+-      state: "order_quote_missing",
+-      mint: row.mint,
+-      policyVersion: POLICY_VERSION,
+-      submit: false,
+-      latencyMs: null,
+-    };
+-  }
+-  const txMessage = buildDryRunSwap({
+-    wallet: feePayer,
+-    inputMint: wsol,
+-    outputMint,
+-    inputTokenProgram: tokenProgram,
+-    outputTokenProgram: tokenProgram,
+-    inAmount: Number(lamports),
+-    quotedOut,
+-    slippageBps: SWAP_SLIPPAGE_BPS,
+-    side: "buy",
+-  });
+-  const txMessageBase64 = Buffer.from(txMessage).toString("base64");
++  const quotedOut =
++    priced !== undefined && lamports !== null && priced.order_in === lamports.toString()
++      ? Number(priced.order_out)
++      : NaN;
++  let quoteState: "order_quote_missing" | "reference_quote_missing" | null = null;
++  if (priced === undefined) quoteState = "order_quote_missing";
++  else if (lamports === null) quoteState = "reference_quote_missing";
++  else if (!Number.isSafeInteger(quotedOut) || quotedOut <= 0) quoteState = "order_quote_missing";
++  const txMessageBase64: string | null =
++    quoteState === null && lamports !== null
++      ? Buffer.from(
++          buildDryRunSwap({
++            wallet: feePayer,
++            inputMint: wsol,
++            outputMint,
++            inputTokenProgram: tokenProgram,
++            outputTokenProgram: tokenProgram,
++            inAmount: Number(lamports),
++            quotedOut,
++            slippageBps: SWAP_SLIPPAGE_BPS,
++            side: "buy",
++          }),
++        ).toString("base64")
++      : null;
+   if (!row.received_at) return markRefused("window_missing");
+   await pool.query("select enroll_admitted_run($1)", [row.mint]);
+   const frozen = await pool.query<{ t0: Date }>("select t0 from frozen_enrollment where id = $1", [
+@@ -650,11 +661,14 @@ export async function runExecutorOnce(
+         return reconcile();
+       };
+       const signer = input.clients;
++      // Without the bound order the signed message cannot be rebuilt; reconciliation owns it.
++      if (txMessageBase64 === null) return reconcile();
++      const message: string = txMessageBase64;
+       const replay = async (): Promise<SignResult | null> => {
+         try {
+           return await signer.sign({
+             intentId: runId,
+-            txMessageBase64,
++            txMessageBase64: message,
+             replayOnly: true,
+             now: (input.clock ?? (() => input.now))().getTime(),
+           });
+@@ -743,6 +757,16 @@ export async function runExecutorOnce(
+       latencyMs: null,
+     };
+   }
++  if (txMessageBase64 === null) {
++    return {
++      service: "executor",
++      state: quoteState ?? "order_quote_missing",
++      mint: row.mint,
++      policyVersion: POLICY_VERSION,
++      submit: false,
++      latencyMs: null,
++    };
++  }
+   const decisionAt = Date.now();
+   const beforeFunding = await boundaryFunding(input.feeFunding, input.clients.signerWallet);
+   if (!beforeFunding.boundary.ready) {
+-- 
+2.47.3
+
+
+From 1d1e8174e9d3297fa220e605da6e7ed8e6f1587d Mon Sep 17 00:00:00 2001
+From: Arvin Morgan <arvin@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:46:25 -0500
+Subject: [PATCH 4/5] fix(rel019): quote step requests a new order when the
+ fresh one is already bound
+
+The entry quote step skipped a mint whenever any order from the last 10 seconds existed,
+including one already bound to another authorization (for example another execution domain
+on the same mint). That entry then saw order_quote_missing until the order aged out. Count only
+unbound orders.
+---
+ .../core/src/execution/rel019.integration.test.ts | 15 +++++++++++++++
+ packages/core/src/workflow/servicePass.ts         |  3 +++
+ 2 files changed, 18 insertions(+)
+
+diff --git a/packages/core/src/execution/rel019.integration.test.ts b/packages/core/src/execution/rel019.integration.test.ts
+index 2ffb575..2bea328 100644
+--- a/packages/core/src/execution/rel019.integration.test.ts
++++ b/packages/core/src/execution/rel019.integration.test.ts
+@@ -325,5 +325,20 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
+       { kind: "order", recorded_by: SCREEN, in_amount: "133200000" },
+       { kind: "reference", recorded_by: SCREEN, in_amount: "1000000000" },
+     ]);
++    // A fresh order is not re-requested while unused...
++    await expect(runEntryQuoteOnce(screen, provider, new Date())).resolves.toEqual({ recorded: 0, refused: 0 });
++    // ...but once an authorization is bound to it, the next entry gets its own order.
++    const order = await db.query<{ id: string }>("select id from reference_quote where kind = 'order'");
++    await db.query(
++      `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
++       values ('r19-other-domain', $1, 'entry', 5, now(), 'acct')`,
++      [mint],
++    );
++    await db.query(
++      `insert into risk_authorization (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at, created_at, order_quote_id)
++       values ('r19-other-domain', 'r19-other-domain', 'h', 'acct', 'a', 133200000, 5000, now() + interval '1 minute', now(), $1)`,
++      [order.rows[0]?.id],
++    );
++    await expect(runEntryQuoteOnce(screen, provider, new Date())).resolves.toEqual({ recorded: 1, refused: 0 });
+   }, 120_000);
+ });
+diff --git a/packages/core/src/workflow/servicePass.ts b/packages/core/src/workflow/servicePass.ts
+index 27c2f35..f63bb92 100644
+--- a/packages/core/src/workflow/servicePass.ts
++++ b/packages/core/src/workflow/servicePass.ts
+@@ -1478,10 +1478,13 @@ export async function runEntryQuoteOnce(
+        and not exists (
+          select 1 from risk_authorization a where a.intent_id = q.run_id and a.signature is not null
+        )
++       -- A fresh order already bound to another authorization does not count: each entry
++       -- (for example another execution domain on the same mint) needs its own order.
+        and not exists (
+          select 1 from reference_quote o
+          where o.kind = 'order' and o.output_mint = q.mint
+            and o.request_at >= clock_timestamp() - interval '10 seconds'
++           and not exists (select 1 from risk_authorization a where a.order_quote_id = o.id)
+        )`,
+     [now, ENTRY_DEADLINE_MS],
+   );
+-- 
+2.47.3
+
+
+From b329fbddb6379f4ab4fe163be6d34dc990bf9b75 Mon Sep 17 00:00:00 2001
+From: Arvin Morgan <arvin@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:15:17 -0500
+Subject: [PATCH 5/5] style(rel019): prettier formatting
+
+---
+ .../src/execution/rel016.integration.test.ts  |  5 ++-
+ .../src/execution/rel019.integration.test.ts  | 34 ++++++++++++++-----
+ packages/core/src/workflow/servicePass.ts     |  7 +++-
+ 3 files changed, 35 insertions(+), 11 deletions(-)
+
+diff --git a/packages/core/src/execution/rel016.integration.test.ts b/packages/core/src/execution/rel016.integration.test.ts
+index 1e71b78..35b4d90 100644
+--- a/packages/core/src/execution/rel016.integration.test.ts
++++ b/packages/core/src/execution/rel016.integration.test.ts
+@@ -471,7 +471,10 @@ describe.skipIf(!databaseUrl)(
+       const quotedMint = encodeBase58(accountFromLabel("rel019-quoted-mint"));
+       // The older run has no quotes (for example the quote service got no route for it).
+       await admitQualifiedCandidate(box.db, { mint: waiting, at: new Date(Date.now() - 186_000) });
+-      await admitQualifiedCandidate(box.db, { mint: quotedMint, at: new Date(Date.now() - 183_000) });
++      await admitQualifiedCandidate(box.db, {
++        mint: quotedMint,
++        at: new Date(Date.now() - 183_000),
++      });
+       await recordTestEntryQuotes(box.exec, { mints: [quotedMint] });
+       const first = await runExecutorPass(box.exec, { now: new Date(), clients });
+       expect(first.mint).toBe(quotedMint);
+diff --git a/packages/core/src/execution/rel019.integration.test.ts b/packages/core/src/execution/rel019.integration.test.ts
+index 2bea328..0ad2aaa 100644
+--- a/packages/core/src/execution/rel019.integration.test.ts
++++ b/packages/core/src/execution/rel019.integration.test.ts
+@@ -49,9 +49,7 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
+     await admin.end();
+   });
+ 
+-  async function setup(
+-    name: string,
+-  ): Promise<{
++  async function setup(name: string): Promise<{
+     db: pg.Pool;
+     w1: pg.Pool;
+     w2: pg.Pool;
+@@ -302,7 +300,10 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
+        values ($1, $2, 'post_graduation', 'wallet', 'pass', 'r19', false, false, $1)`,
+       [at, mint],
+     );
+-    await db.query("select qualify_run('r19-screen-run', 'solana', $1, $2, '2026-11-28.3', 'post_graduation')", [mint, at]);
++    await db.query(
++      "select qualify_run('r19-screen-run', 'solana', $1, $2, '2026-11-28.3', 'post_graduation')",
++      [mint, at],
++    );
+     const now = new Date();
+     const leg = (inAmount: string, outAmount: string) => ({
+       inAmount,
+@@ -315,9 +316,16 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
+     const provider = {
+       quote: () => Promise.resolve(null),
+       entry: () =>
+-        Promise.resolve({ reference: leg("1000000000", "150000000"), order: leg("133200000", "7000000"), provider: "stub" }),
++        Promise.resolve({
++          reference: leg("1000000000", "150000000"),
++          order: leg("133200000", "7000000"),
++          provider: "stub",
++        }),
+     };
+-    await expect(runEntryQuoteOnce(screen, provider, new Date())).resolves.toEqual({ recorded: 1, refused: 0 });
++    await expect(runEntryQuoteOnce(screen, provider, new Date())).resolves.toEqual({
++      recorded: 1,
++      refused: 0,
++    });
+     const recorded = await db.query<{ kind: string; recorded_by: string; in_amount: string }>(
+       "select kind, recorded_by, in_amount from reference_quote order by kind",
+     );
+@@ -326,9 +334,14 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
+       { kind: "reference", recorded_by: SCREEN, in_amount: "1000000000" },
+     ]);
+     // A fresh order is not re-requested while unused...
+-    await expect(runEntryQuoteOnce(screen, provider, new Date())).resolves.toEqual({ recorded: 0, refused: 0 });
++    await expect(runEntryQuoteOnce(screen, provider, new Date())).resolves.toEqual({
++      recorded: 0,
++      refused: 0,
++    });
+     // ...but once an authorization is bound to it, the next entry gets its own order.
+-    const order = await db.query<{ id: string }>("select id from reference_quote where kind = 'order'");
++    const order = await db.query<{ id: string }>(
++      "select id from reference_quote where kind = 'order'",
++    );
+     await db.query(
+       `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
+        values ('r19-other-domain', $1, 'entry', 5, now(), 'acct')`,
+@@ -339,6 +352,9 @@ describe.skipIf(!databaseUrl)("rel019 worker identity, entry quotes and fee book
+        values ('r19-other-domain', 'r19-other-domain', 'h', 'acct', 'a', 133200000, 5000, now() + interval '1 minute', now(), $1)`,
+       [order.rows[0]?.id],
+     );
+-    await expect(runEntryQuoteOnce(screen, provider, new Date())).resolves.toEqual({ recorded: 1, refused: 0 });
++    await expect(runEntryQuoteOnce(screen, provider, new Date())).resolves.toEqual({
++      recorded: 1,
++      refused: 0,
++    });
+   }, 120_000);
+ });
+diff --git a/packages/core/src/workflow/servicePass.ts b/packages/core/src/workflow/servicePass.ts
+index f63bb92..9685a6b 100644
+--- a/packages/core/src/workflow/servicePass.ts
++++ b/packages/core/src/workflow/servicePass.ts
+@@ -526,7 +526,12 @@ export async function runExecutorOnce(
+   // reference it was sized from, and sizes from that same reference. There is no fallback: no
+   // seeding, no cached price, no fixed size. A missing quote does not return early: the run
+   // must still reach its deadline handling, so it cannot wedge the entry queue.
+-  type PricedOrder = { order_id: string; order_in: string; order_out: string; reference_out: string };
++  type PricedOrder = {
++    order_id: string;
++    order_in: string;
++    order_out: string;
++    reference_out: string;
++  };
+   const boundOrder = await pool.query<PricedOrder>(
+     `select o.id as order_id, o.in_amount as order_in, o.out_amount as order_out,
+             r.out_amount as reference_out
+-- 
+2.47.3
+

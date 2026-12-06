@@ -1,0 +1,232 @@
+diff --git a/infra/sql/fomo-product-roles.sql b/infra/sql/fomo-product-roles.sql
+index d1823a7..e5e829a 100644
+--- a/infra/sql/fomo-product-roles.sql
++++ b/infra/sql/fomo-product-roles.sql
+@@ -188,6 +188,9 @@ GRANT EXECUTE ON FUNCTION book_simulated_holding(text) TO fomo_exec;
+ GRANT SELECT ON TABLE simulated_quote TO fomo_exec;
+ REVOKE EXECUTE ON FUNCTION record_fill_marker(text, text, double precision, text, text) FROM fomo_exec;
+ GRANT EXECUTE ON FUNCTION apply_execution_receipt(text) TO fomo_exec;
++GRANT EXECUTE ON FUNCTION record_observed_receipt(text, text, text, text, double precision, double precision) TO fomo_exec;
++GRANT EXECUTE ON FUNCTION correct_observed_fee(text, double precision) TO fomo_exec;
++GRANT EXECUTE ON FUNCTION settle_sized_entry(text) TO fomo_exec;
+ GRANT EXECUTE ON FUNCTION record_partial_marker(text, text) TO fomo_exec;
+ GRANT EXECUTE ON FUNCTION record_checkpoint_fee(text, text) TO fomo_exec;
+ GRANT EXECUTE ON FUNCTION record_legacy_fee(text) TO fomo_exec;
+diff --git a/packages/core/src/db/ingest.ts b/packages/core/src/db/ingest.ts
+index 9ec33ea..5d560f1 100644
+--- a/packages/core/src/db/ingest.ts
++++ b/packages/core/src/db/ingest.ts
+@@ -3129,11 +3129,106 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+           (id, intent_id, profile, asset, raw_amount, payer, source, embedded, authoritative, booked)
+         values
+           ('fee:' || rec.intent_id || ':network:booked', rec.intent_id, 'jupiter_direct', 'SOL',
+-           rec.fee::numeric, 'signer', 'execution_receipt:' || rec.chain_event_id, false, true, true)
++           rec.fee::numeric, coalesce(nullif(rec.account, ''), 'signer'),
++           'execution_receipt:' || rec.chain_event_id, false, true, true)
+         on conflict (id) do nothing;
+         return true;
+       end $$
+     `);
++    await client.query("alter table execution_receipt alter column fee drop not null");
++    await client.query("alter table execution_receipt add column if not exists account text");
++    await client.query(
++      "alter table execution_receipt add column if not exists asset text not null default 'SOL'",
++    );
++    await client.query(`
++      create or replace function record_observed_receipt(
++        p_signature text, p_intent text, p_account text, p_outcome text,
++        p_fee double precision, p_confirmed_out double precision
++      ) returns text
++      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
++      begin
++        if p_signature is null or p_signature = '' or p_intent is null or p_account is null
++           or p_account = '' or p_outcome not in ('confirmed', 'failed', 'unknown') then
++          return 'rejected';
++        end if;
++        if p_fee is not null and (p_fee < 0 or p_fee <> trunc(p_fee)) then
++          return 'rejected';
++        end if;
++        insert into execution_receipt
++          (chain_event_id, intent_id, outcome, confirmed_out, fee, recorded_at, account, asset)
++        values (p_signature, p_intent, p_outcome, p_confirmed_out, p_fee, now(), p_account, 'SOL')
++        on conflict (chain_event_id) do nothing;
++        if not found then
++          return 'duplicate';
++        end if;
++        return case when p_fee is null then 'unknown_fee' else 'recorded' end;
++      end $$
++    `);
++    await client.query(
++      "revoke all on function record_observed_receipt(text, text, text, text, double precision, double precision) from public",
++    );
++    await client.query(`
++      create or replace function correct_observed_fee(p_signature text, p_fee double precision)
++      returns boolean
++      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
++      declare
++        rec execution_receipt%rowtype;
++      begin
++        if p_fee is null or p_fee < 0 or p_fee <> trunc(p_fee) then
++          return false;
++        end if;
++        select * into rec from execution_receipt where chain_event_id = p_signature for update;
++        if not found or rec.fee is not distinct from p_fee then
++          return found;
++        end if;
++        update execution_receipt set fee = p_fee where chain_event_id = p_signature;
++        update fee_component set raw_amount = p_fee
++         where id = 'fee:' || rec.intent_id || ':network:booked' and asset = 'SOL';
++        return true;
++      end $$
++    `);
++    await client.query("revoke all on function correct_observed_fee(text, double precision) from public");
++    await client.query(`
++      create or replace function settle_sized_entry(p_intent text) returns numeric
++      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
++      declare
++        spend numeric;
++        atoms numeric;
++        fee_lamports numeric;
++        swap_usd numeric;
++        fee_usd numeric;
++        debit numeric;
++      begin
++        select a.max_spend, q.out_amount::numeric into spend, atoms
++        from risk_authorization a
++        join reference_quote q on q.id = a.reference_quote_id and q.kind = 'reference'
++        where a.intent_id = p_intent and a.signature is not null;
++        if spend is null or atoms is null or atoms <= 0 then
++          return null;
++        end if;
++        select raw_amount into fee_lamports from fee_component
++         where id = 'fee:' || p_intent || ':network:booked' and asset = 'SOL' and booked;
++        if fee_lamports is null then
++          return null;
++        end if;
++        swap_usd := spend * (atoms / 1000000) / 1000000000;
++        fee_usd := fee_lamports * (atoms / 1000000) / 1000000000;
++        debit := swap_usd + fee_usd;
++        update risk_reservation
++           set amount = debit
++         where id = p_intent and purpose = 'entry' and amount >= debit;
++        insert into fee_component
++          (id, intent_id, profile, asset, raw_amount, payer, source, embedded, authoritative, booked)
++        values
++          ('val:' || p_intent || ':swap', p_intent, 'valuation', 'USD', swap_usd, 'entry',
++           'lamports:' || spend::text, false, false, false),
++          ('val:' || p_intent || ':network', p_intent, 'valuation', 'USD', fee_usd, 'entry',
++           'lamports:' || fee_lamports::text, false, false, false)
++        on conflict (id) do nothing;
++        return debit;
++      end $$
++    `);
++    await client.query("revoke all on function settle_sized_entry(text) from public");
+     // Every function this migration owns resolves names in pg_catalog, then public, and only
+     // then pg_temp. Without pg_temp last, a caller's temporary table named like a real one is
+     // searched first, and a security-definer or trigger function would read it. Nobody needs
+diff --git a/packages/core/src/execution/receiptCollect.ts b/packages/core/src/execution/receiptCollect.ts
+new file mode 100644
+index 0000000..a9579d3
+--- /dev/null
++++ b/packages/core/src/execution/receiptCollect.ts
+@@ -0,0 +1,100 @@
++import type pg from "pg";
++
++export type ReceiptCollection =
++  | "recorded"
++  | "unknown_fee"
++  | "duplicate"
++  | "unavailable"
++  | "rejected";
++
++/**
++ * The reconciliation service reads Solana `getTransaction` and stores `meta.fee`.
++ * A missing transaction or a missing fee is unknown, never a zero fee. The caller
++ * supplies the endpoint; this does not contact a public RPC.
++ */
++export async function collectTransactionReceipt(input: {
++  pool: pg.Pool;
++  endpoint: string;
++  signature: string;
++  account: string;
++  intentId: string;
++  fetchImpl?: typeof fetch;
++}): Promise<ReceiptCollection> {
++  const fetchImpl = input.fetchImpl ?? fetch;
++  let body: unknown;
++  try {
++    const response = await fetchImpl(input.endpoint, {
++      method: "POST",
++      headers: { "content-type": "application/json" },
++      body: JSON.stringify({
++        jsonrpc: "2.0",
++        id: 1,
++        method: "getTransaction",
++        params: [input.signature, { encoding: "json", maxSupportedTransactionVersion: 0 }],
++      }),
++      signal: AbortSignal.timeout(5_000),
++    });
++    if (!response.ok) return "unavailable";
++    body = await response.json();
++  } catch {
++    return "unavailable";
++  }
++  const parsed = parseTransactionFee(body);
++  if (parsed.status === "unavailable") return "unavailable";
++  const recorded = await input.pool.query<{ state: string }>(
++    "select record_observed_receipt($1, $2, $3, $4, $5, $6) as state",
++    [
++      input.signature,
++      input.intentId,
++      input.account,
++      parsed.outcome,
++      parsed.fee,
++      parsed.confirmedOut,
++    ],
++  );
++  const state = recorded.rows[0]?.state;
++  if (
++    state === "recorded" ||
++    state === "unknown_fee" ||
++    state === "duplicate" ||
++    state === "rejected"
++  ) {
++    return state;
++  }
++  return "rejected";
++}
++
++function parseTransactionFee(body: unknown): {
++  status: "ok" | "unavailable";
++  outcome: "confirmed" | "failed" | "unknown";
++  fee: number | null;
++  confirmedOut: number | null;
++} {
++  if (!body || typeof body !== "object") return { status: "unavailable", outcome: "unknown", fee: null, confirmedOut: null };
++  const result = (body as { result?: unknown; error?: unknown }).result;
++  if ((body as { error?: unknown }).error !== undefined || result == null || typeof result !== "object") {
++    return { status: "unavailable", outcome: "unknown", fee: null, confirmedOut: null };
++  }
++  const meta = (result as { meta?: unknown }).meta;
++  if (!meta || typeof meta !== "object") {
++    return { status: "ok", outcome: "unknown", fee: null, confirmedOut: null };
++  }
++  const fee = (meta as { fee?: unknown }).fee;
++  const err = (meta as { err?: unknown }).err;
++  const balances = (meta as { postTokenBalances?: unknown }).postTokenBalances;
++  let confirmedOut: number | null = null;
++  if (Array.isArray(balances)) {
++    const amount = (balances[0] as { uiTokenAmount?: { uiAmount?: unknown } } | undefined)
++      ?.uiTokenAmount?.uiAmount;
++    if (typeof amount === "number" && Number.isFinite(amount) && amount > 0) confirmedOut = amount;
++  }
++  if (typeof fee !== "number" || !Number.isSafeInteger(fee) || fee < 0) {
++    return { status: "ok", outcome: "unknown", fee: null, confirmedOut: null };
++  }
++  return {
++    status: "ok",
++    outcome: err == null ? "confirmed" : "failed",
++    fee,
++    confirmedOut: err == null ? confirmedOut : null,
++  };
++}

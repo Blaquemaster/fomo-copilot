@@ -1,0 +1,1200 @@
+From 7018c0cf4fc540c895e5e79d58796ffeb4c5fda4 Mon Sep 17 00:00:00 2001
+From: "Grok Bot (acceptance)" <acceptance@fomo.invalid>
+Date: Sat, 5 Dec 2026 11:09:03 -0500
+Subject: [PATCH 1/3] Enforce the entry deadline on the signer's and
+ authorizer's clocks, keep consumed-unsigned entries uncertain, and never
+ revive an expired exit lease
+
+- The signer ignores any request-supplied time and checks the bound entry deadline on its
+  own clock; the authorizer refuses to consume an entry grant past its deadline (reason
+  entry_deadline) and never issues an entry grant without one (entry_deadline_missing).
+- A consumed grant with no durable signature is signing_unknown at every point, including
+  the expiry pass: the reservation stays, the outcome stays unresolved, it is never
+  finalized as expired_unfilled, and it leaves the entry queue so later entries proceed.
+- The pre-sign fence and the 30 s renewal require the current worker, generation and an
+  unexpired lease; renewal no longer skips a tick that fires a few ms early.
+---
+ .../core/src/execution/authorizer.test.ts     |   5 +
+ packages/core/src/execution/authorizer.ts     |  46 ++-
+ .../src/execution/packet34.acceptance.test.ts |   7 +
+ .../execution/packet34.integration.test.ts    |   1 +
+ .../execution/rel012.gaps.integration.test.ts |   2 +-
+ .../src/execution/rel012.integration.test.ts  |   9 +
+ .../src/execution/rel013.integration.test.ts  | 383 ++++++++++++++++++
+ packages/core/src/execution/signer.test.ts    |   1 +
+ packages/core/src/execution/signer.ts         |  13 +-
+ packages/core/src/workflow/servicePass.ts     |  67 ++-
+ 10 files changed, 514 insertions(+), 20 deletions(-)
+ create mode 100644 packages/core/src/execution/rel013.integration.test.ts
+
+diff --git a/packages/core/src/execution/authorizer.test.ts b/packages/core/src/execution/authorizer.test.ts
+index 73c3dad..6a5934b 100644
+--- a/packages/core/src/execution/authorizer.test.ts
++++ b/packages/core/src/execution/authorizer.test.ts
+@@ -43,6 +43,7 @@ describe("risk authorizer", () => {
+       txMessage,
+       wallet,
+       at: 1_000,
++      entryDeadline: 1_000 + 600_000,
+       reservationUsd: 5,
+     });
+     expect(issued.ok).toBe(true);
+@@ -54,6 +55,7 @@ describe("risk authorizer", () => {
+         txMessage,
+         wallet,
+         at: 1_000,
++        entryDeadline: 1_000 + 600_000,
+         reservationUsd: 5,
+       }),
+     ).toEqual({ ok: false, reason: "single_intent" });
+@@ -80,6 +82,7 @@ describe("risk authorizer", () => {
+       txMessage: message(),
+       wallet,
+       at: 1_000,
++      entryDeadline: 1_000 + 600_000,
+       reservationUsd: 5,
+     });
+     expect(issued.ok).toBe(true);
+@@ -104,6 +107,7 @@ describe("risk authorizer", () => {
+           txMessage: message(),
+           wallet,
+           at: 1,
++          entryDeadline: 1 + 600_000,
+           reservationUsd: 5,
+         })
+       ).ok,
+@@ -130,6 +134,7 @@ describe("risk authorizer", () => {
+       txMessage: message(),
+       wallet: encodeBase58(accountFromLabel("wallet")),
+       at: 1,
++      entryDeadline: 1 + 600_000,
+       reservationUsd: 5,
+     });
+     expect(result).toEqual({ ok: false, reason: "reserved_for_exit" });
+diff --git a/packages/core/src/execution/authorizer.ts b/packages/core/src/execution/authorizer.ts
+index ee518f8..3e80923 100644
+--- a/packages/core/src/execution/authorizer.ts
++++ b/packages/core/src/execution/authorizer.ts
+@@ -56,6 +56,12 @@ export interface AuthorizationStore {
+     at: number,
+     currentBlockHeight?: number | null,
+   ): Promise<DurableAuthorization | null>;
++  /**
++   * True when an unconsumed, valid grant for this exact message exists but its bound entry
++   * deadline has passed at `at`, so consumption was refused for the deadline and nothing was
++   * consumed. Used only to name the refusal.
++   */
++  entryDeadlinePassed?(intentId: string, txHash: string, at: number): Promise<boolean>;
+   /**
+    * Returns an authorization that was already consumed for this exact message and never
+    * invalidated, so a signer whose response was lost re-signs the same message (Ed25519 is
+@@ -111,6 +117,15 @@ export function issueAuthorization(
+   ) {
+     return { ok: false, reason: "exits_only" };
+   }
++  if (input.purpose === "entry") {
++    // The entry deadline is bound into the grant. An entry without one is never authorized,
++    // and one whose deadline has already passed is refused before anything is reserved.
++    const deadline = input.entryDeadline;
++    if (deadline === null || deadline === undefined || !Number.isFinite(deadline)) {
++      return { ok: false, reason: "entry_deadline_missing" };
++    }
++    if (input.at > deadline) return { ok: false, reason: "entry_deadline" };
++  }
+   if (input.terms.wallet !== input.wallet) return { ok: false, reason: "wallet_mismatch" };
+   if (input.terms.txHash !== hashMessage(input.txMessage))
+     return { ok: false, reason: "hash_mismatch" };
+@@ -217,7 +232,12 @@ export async function consumeAuthorization(
+     return { ok: true, authorization: replayed, replayed: true };
+   }
+   const row = await store.consume(input.intentId, input.txHash, input.at);
+-  if (!row) return { ok: false, reason: "authorization_not_usable" };
++  if (!row) {
++    if (await store.entryDeadlinePassed?.(input.intentId, input.txHash, input.at)) {
++      return { ok: false, reason: "entry_deadline" };
++    }
++    return { ok: false, reason: "authorization_not_usable" };
++  }
+   return { ok: true, authorization: row };
+ }
+ 
+@@ -350,10 +370,24 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
+     } else if (at > row.expiresAt) {
+       return Promise.resolve(null);
+     }
++    // The bound entry deadline is enforced at consumption, on the authorizer's clock.
++    if (row.entryDeadline !== null && at > row.entryDeadline) return Promise.resolve(null);
+     row.consumed = true;
+     return Promise.resolve({ ...row });
+   }
+ 
++  entryDeadlinePassed(intentId: string, txHash: string, at: number): Promise<boolean> {
++    const row = this.rows.get(intentId);
++    return Promise.resolve(
++      !!row &&
++        row.txHash === txHash &&
++        !row.consumed &&
++        !row.invalidated &&
++        row.entryDeadline !== null &&
++        at > row.entryDeadline,
++    );
++  }
++
+   refuse(input: { intentId: string; txHash: string; disposition: "refused" }): Promise<boolean> {
+     if (input.disposition !== "refused") return Promise.resolve(false);
+     const row = this.rows.get(input.intentId);
+@@ -587,6 +621,7 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
+         `update risk_authorization
+          set consumed_at = now()
+          where intent_id = $1 and tx_hash = $2 and consumed_at is null and invalidated_at is null
++           and (entry_deadline is null or entry_deadline >= to_timestamp($3 / 1000.0))
+            and (
+              (last_valid_block_height is null and expires_at > to_timestamp($3 / 1000.0))
+              or (
+@@ -601,6 +636,15 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
+       const row = result.rows[0];
+       return row ? fromAuthorizationRow(row) : null;
+     },
++    async entryDeadlinePassed(intentId, txHash, at) {
++      const result = await pool.query(
++        `select 1 from risk_authorization
++         where intent_id = $1 and tx_hash = $2 and consumed_at is null and invalidated_at is null
++           and entry_deadline is not null and entry_deadline < to_timestamp($3 / 1000.0)`,
++        [intentId, txHash, at],
++      );
++      return (result.rowCount ?? 0) > 0;
++    },
+     async replay(intentId, txHash) {
+       const result = await pool.query<AuthorizationRow>(
+         `select intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees,
+diff --git a/packages/core/src/execution/packet34.acceptance.test.ts b/packages/core/src/execution/packet34.acceptance.test.ts
+index d395857..ba1e06f 100644
+--- a/packages/core/src/execution/packet34.acceptance.test.ts
++++ b/packages/core/src/execution/packet34.acceptance.test.ts
+@@ -117,6 +117,7 @@ describe("authorization lifecycle", () => {
+       txMessage: buyMessage(),
+       wallet,
+       at: 1_000,
++      entryDeadline: 1_000 + 600_000,
+       reservationUsd: 5,
+     };
+     const issued = await authorizeIntent(store, request);
+@@ -167,6 +168,7 @@ describe("authorization lifecycle", () => {
+       txMessage: buyMessage(),
+       wallet,
+       at: 1_000,
++      entryDeadline: 1_000 + 600_000,
+       reservationUsd: 5,
+     });
+     if (!issued.ok) throw new Error("expected authorization");
+@@ -198,6 +200,7 @@ describe("authorization lifecycle", () => {
+         txMessage: buyMessage(),
+         wallet,
+         at: 1_100,
++        entryDeadline: 1_100 + 600_000,
+         reservationUsd: 5,
+       }),
+     ).toEqual({ ok: false, reason: "single_intent" });
+@@ -231,6 +234,7 @@ describe("authorization lifecycle", () => {
+       txMessage: buyMessage(),
+       wallet,
+       at: 1_000,
++      entryDeadline: 1_000 + 600_000,
+       reservationUsd: 5,
+     });
+     if (!issued.ok) throw new Error("expected authorization");
+@@ -262,6 +266,7 @@ describe("authorization lifecycle", () => {
+         txMessage: buyMessage(),
+         wallet,
+         at: 2_000,
++        entryDeadline: 2_000 + 600_000,
+         reservationUsd: 5,
+       }),
+     ).toEqual({ ok: false, reason: "single_intent" });
+@@ -277,6 +282,7 @@ describe("authorization lifecycle", () => {
+       txMessage: buyMessage(),
+       wallet,
+       at: 1_000,
++      entryDeadline: 1_000 + 600_000,
+       reservationUsd: 5,
+     });
+     if (!open.ok) throw new Error("expected authorization");
+@@ -399,6 +405,7 @@ describe("exit fees and frozen membership", () => {
+       txMessage: new Uint8Array(),
+       wallet: "wallet",
+       at: 1,
++      entryDeadline: 1 + 600_000,
+       reservationUsd: 5,
+       terms: terms(1),
+     });
+diff --git a/packages/core/src/execution/packet34.integration.test.ts b/packages/core/src/execution/packet34.integration.test.ts
+index 66e0d29..152ec49 100644
+--- a/packages/core/src/execution/packet34.integration.test.ts
++++ b/packages/core/src/execution/packet34.integration.test.ts
+@@ -254,6 +254,7 @@ describe.skipIf(!databaseUrl)("packet 34 durable rules", () => {
+       }),
+       wallet,
+       at: Date.now(),
++      entryDeadline: Date.now() + 600_000,
+       reservationUsd: 5,
+     });
+     expect(issued.ok).toBe(true);
+diff --git a/packages/core/src/execution/rel012.gaps.integration.test.ts b/packages/core/src/execution/rel012.gaps.integration.test.ts
+index 3d61171..4dc09b5 100644
+--- a/packages/core/src/execution/rel012.gaps.integration.test.ts
++++ b/packages/core/src/execution/rel012.gaps.integration.test.ts
+@@ -231,7 +231,7 @@ describe.skipIf(!databaseUrl)("REL-012 review gaps", () => {
+       wallet,
+       at: Date.now(),
+       reservationUsd: 5,
+-      entryDeadline: Date.now() - 1_000,
++      entryDeadline: Date.now() + 60_000,
+     });
+     expect(issued.ok).toBe(true);
+     if (!issued.ok) return;
+diff --git a/packages/core/src/execution/rel012.integration.test.ts b/packages/core/src/execution/rel012.integration.test.ts
+index 627cdac..d8c497f 100644
+--- a/packages/core/src/execution/rel012.integration.test.ts
++++ b/packages/core/src/execution/rel012.integration.test.ts
+@@ -58,12 +58,17 @@ type Stack = {
+   close: () => Promise<void>;
+ };
+ 
++/** Authorizer and signer clock for tests that run on simulated time. Null is wall time. */
++const simClock: { at: number | null } = { at: null };
++const serviceNow = (): number => simClock.at ?? Date.now();
++
+ async function stack(db: pg.Pool): Promise<Stack> {
+   const { privateKey, wallet } = walletKey();
+   const resolver = { load: () => Promise.resolve(null) };
+   const authorizer = await startAuthorizer({
+     token: "at",
+     store: createPostgresAuthorizationStore(db),
++    now: serviceNow,
+   });
+   const signer = await startIsolatedSigner({
+     token: "st",
+@@ -72,6 +77,7 @@ async function stack(db: pg.Pool): Promise<Stack> {
+     privateKey,
+     signerWallet: wallet,
+     resolver,
++    now: serviceNow,
+   });
+   const wrong = await startIsolatedSigner({
+     token: "st",
+@@ -237,11 +243,13 @@ describe.skipIf(!databaseUrl)("REL-012 corrections (packet 35)", () => {
+       const t0 = new Date("2026-12-05T14:00:00.000Z");
+       const at = (sec: number): Date => new Date(t0.getTime() + sec * 1000);
+       await candidate(db, MINTS[0] ?? "", t0);
++      simClock.at = at(5).getTime();
+       await runExecutorOnce(db, { now: at(5), clients: clients(s) });
+       expect((await runEvaluationOnce(db)).enrolled).toBe(1);
+       // Enrolled during a signing halt with no executor decision yet: still a member.
+       await db.query("update risk_control set mode = 'signing_halt' where id = 1");
+       await candidate(db, MINTS[1] ?? "", at(1));
++      simClock.at = at(6).getTime();
+       await runExecutorOnce(db, { now: at(6), clients: clients(s) });
+       expect((await runEvaluationOnce(db)).enrolled).toBe(2);
+       // A second decision pointing at an existing enrollment does not double-count it.
+@@ -256,6 +264,7 @@ describe.skipIf(!databaseUrl)("REL-012 corrections (packet 35)", () => {
+       await db.query("update frozen_enrollment set enrolled = false where mint = $1", [MINTS[1]]);
+       expect((await runEvaluationOnce(db)).enrolled).toBe(1);
+     } finally {
++      simClock.at = null;
+       await s.close();
+     }
+   });
+diff --git a/packages/core/src/execution/rel013.integration.test.ts b/packages/core/src/execution/rel013.integration.test.ts
+new file mode 100644
+index 0000000..96ac95c
+--- /dev/null
++++ b/packages/core/src/execution/rel013.integration.test.ts
+@@ -0,0 +1,383 @@
++import { createPublicKey, generateKeyPairSync } from "node:crypto";
++import { createServer } from "node:http";
++
++import { afterAll, describe, expect, it } from "vitest";
++import type pg from "pg";
++
++import { createPool, migrate } from "../index.js";
++import { encodeBase58 } from "../ingest/base58.js";
++import {
++  recordFillInventory,
++  renewHeldExitLease,
++  runExecutorOnce,
++  type ExecutorClients,
++} from "../workflow/servicePass.js";
++import { createPostgresAuthorizationStore, startAuthorizer } from "./authorizer.js";
++import { startIsolatedSigner } from "./signer.js";
++
++// Packet-36 acceptance findings: the signer's own clock enforces the bound entry deadline, a
++// consumed grant without a durable signature is never finalized or released by the deadline,
++// it does not block later entries, and an expired exit lease cannot be revived.
++const databaseUrl = process.env["PHASEC_TEST_DATABASE_URL"];
++const MINTS = [
++  "F5qb4aVp8uf3bqXdnqduMou1cpwSoHZPoWyUf1kHHpGf",
++  "4wxEz6jyNFrzMa5P6UaNLsX8ew6bHyEowHW6SvcK6HZ1",
++  "GSpJ2VBBbQQTbaw7fp1uXdEKphxrGD98bYmP1ZYfuN69",
++];
++
++function walletKey(): {
++  privateKey: ReturnType<typeof generateKeyPairSync>["privateKey"];
++  wallet: string;
++} {
++  const pair = generateKeyPairSync("ed25519");
++  const der = createPublicKey(pair.privateKey).export({ type: "spki", format: "der" });
++  return {
++    privateKey: pair.privateKey,
++    wallet: encodeBase58(new Uint8Array(der.subarray(der.length - 32))),
++  };
++}
++
++async function post(url: string, token: string, body: unknown): Promise<unknown> {
++  const response = await fetch(url, {
++    method: "POST",
++    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
++    body: JSON.stringify(body),
++  });
++  return response.json();
++}
++
++type SignBody = { ok: boolean; signature: string | null; reason: string; submit: false };
++
++describe.skipIf(!databaseUrl)("REL-013 acceptance corrections (packet 36)", () => {
++  const admin = createPool(databaseUrl ?? "");
++  const pools: pg.Pool[] = [];
++  const closers: Array<() => Promise<void>> = [];
++  // Wall time unless a test pins it. Authorizer and signer read it; request bodies cannot.
++  const clock: { at: number | null } = { at: null };
++  const serviceNow = (): number => clock.at ?? Date.now();
++
++  afterAll(async () => {
++    for (const close of closers) await close();
++    for (const p of pools) await p.end();
++    await admin.end();
++  });
++
++  async function fresh(name: string): Promise<pg.Pool> {
++    await admin.query(
++      `select pg_terminate_backend(pid) from pg_stat_activity where datname = $1 and pid <> pg_backend_pid()`,
++      [name],
++    );
++    await admin.query(`drop database if exists ${name}`);
++    await admin.query(`create database ${name}`);
++    const url = new URL(databaseUrl ?? "");
++    url.pathname = `/${name}`;
++    const db = createPool(url.toString());
++    pools.push(db);
++    await migrate(db);
++    await db.query(
++      "update risk_control set mode = 'open', bankroll = 1000, max_fee = 1 where id = 1",
++    );
++    return db;
++  }
++
++  async function stack(
++    db: pg.Pool,
++    fault?: (path: string) => boolean,
++  ): Promise<{ wallet: string; signerUrl: string; authorizerUrl: string }> {
++    const { privateKey, wallet } = walletKey();
++    const authorizer = await startAuthorizer({
++      token: "at",
++      store: createPostgresAuthorizationStore(db),
++      now: serviceNow,
++    });
++    // A proxy between signer and authorizer that can fail one route (persistence crash).
++    const proxy = createServer((request, response) => {
++      const chunks: Buffer[] = [];
++      request.on("data", (chunk: Buffer) => chunks.push(chunk));
++      request.on("end", () => {
++        void (async () => {
++          if (fault?.(request.url ?? "")) {
++            response.writeHead(500, { "content-type": "application/json" });
++            response.end("{}");
++            return;
++          }
++          const upstream = await fetch(`${authorizer.url}${request.url ?? "/"}`, {
++            method: "POST",
++            headers: {
++              authorization: request.headers.authorization ?? "",
++              "content-type": "application/json",
++            },
++            body: Buffer.concat(chunks).toString("utf8"),
++          });
++          response.writeHead(upstream.status, { "content-type": "application/json" });
++          response.end(await upstream.text());
++        })();
++      });
++    });
++    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", () => resolve()));
++    const address = proxy.address();
++    const proxyUrl = `http://127.0.0.1:${address && typeof address === "object" ? address.port : 0}`;
++    const signer = await startIsolatedSigner({
++      token: "st",
++      authorizerUrl: proxyUrl,
++      authorizerToken: "at",
++      privateKey,
++      signerWallet: wallet,
++      resolver: { load: () => Promise.resolve(null) },
++      now: serviceNow,
++    });
++    closers.push(async () => {
++      await signer.close();
++      await new Promise<void>((resolve) => proxy.close(() => resolve()));
++      await authorizer.close();
++    });
++    return { wallet, signerUrl: signer.url, authorizerUrl: authorizer.url };
++  }
++
++  function clients(
++    s: { wallet: string; signerUrl: string; authorizerUrl: string },
++    options: {
++      onAuthorized?: (txHash: string) => void;
++      beforeSign?: (input: { intentId: string; txMessageBase64: string }) => Promise<void>;
++      throwBeforeSign?: boolean;
++      seen?: SignBody[];
++    } = {},
++  ): ExecutorClients {
++    return {
++      signerWallet: s.wallet,
++      authorize: async (input) => {
++        const result = (await post(`${s.authorizerUrl}/authorize`, "at", input)) as
++          { ok: true; txHash: string } | { ok: false; reason: string };
++        if (result.ok) options.onAuthorized?.(result.txHash);
++        return result;
++      },
++      sign: async (input) => {
++        await options.beforeSign?.(input);
++        if (options.throwBeforeSign) throw new Error("signer crashed");
++        const body = (await post(`${s.signerUrl}/sign`, "st", input)) as SignBody;
++        options.seen?.push(body);
++        return body;
++      },
++      cancel: async (intentId) =>
++        (await post(`${s.authorizerUrl}/cancel`, "at", { intentId })) as { ok: boolean },
++    };
++  }
++
++  async function candidate(db: pg.Pool, mint: string, at: Date): Promise<string> {
++    const inserted = await db.query<{ id: string }>(
++      `insert into phasec_candidate
++        (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
++       values ($1,$2,'post_graduation','wallet','pass','synthetic',false,false,$1)
++       returning id::text`,
++      [at, mint],
++    );
++    return `exec:candidate:${inserted.rows[0]?.id ?? ""}`;
++  }
++
++  async function entryRecord(db: pg.Pool, runId: string) {
++    const grant = await db.query<{ consumed: boolean; signature: string | null; invalid: boolean }>(
++      `select consumed_at is not null as consumed, signature, invalidated_at is not null as invalid
++       from risk_authorization where intent_id = $1`,
++      [runId],
++    );
++    const reservation = await db.query("select 1 from risk_reservation where id = $1", [runId]);
++    const decision = await db.query<{ execution_state: string | null }>(
++      "select execution_state from completion_decision where id = $1",
++      [runId],
++    );
++    const step = await db.query<{ state: string; detail: string }>(
++      "select state, detail from workflow_step where run_id = $1 and step = 'execution'",
++      [runId],
++    );
++    const signed = await db.query(
++      "select 1 from execution_checkpoint where intent_id = $1 and stage = 'signed'",
++      [runId],
++    );
++    return {
++      grant: grant.rows[0] ?? null,
++      reserved: (reservation.rowCount ?? 0) > 0,
++      decision: decision.rows[0]?.execution_state ?? null,
++      step: step.rows[0] ? `${step.rows[0].state}:${step.rows[0].detail}` : null,
++      signed: (signed.rowCount ?? 0) > 0,
++    };
++  }
++
++  it("enforces the bound deadline on the signer's and authorizer's clocks, not the request's", async () => {
++    const db = await fresh("fomo_rel013_deadline");
++    const s = await stack(db);
++    const t0 = new Date("2026-12-05T14:00:00.000Z");
++    const at = (sec: number): Date => new Date(t0.getTime() + sec * 1000);
++    const run = await candidate(db, MINTS[0] ?? "", t0);
++    let captured: { intentId: string; txMessageBase64: string } | null = null;
++    clock.at = at(236).getTime();
++    await runExecutorOnce(db, {
++      now: at(236),
++      clients: clients(s, {
++        throwBeforeSign: true,
++        beforeSign: (input) => {
++          captured = input;
++          return Promise.resolve();
++        },
++      }),
++    });
++    expect(captured).not.toBeNull();
++    // The request reaches the signer after the deadline but claims an earlier time.
++    clock.at = at(241).getTime();
++    const late = (await post(`${s.signerUrl}/sign`, "st", {
++      ...(captured as unknown as { intentId: string; txMessageBase64: string }),
++      now: at(236).getTime(),
++    })) as SignBody;
++    expect(late.signature).toBeNull();
++    expect(late.reason).toBe("entry_deadline");
++    let record = await entryRecord(db, run);
++    expect(record.grant?.consumed).toBe(false);
++    expect(record.reserved).toBe(true);
++    // The expiry pass cancels the never-consumed grant before it releases anything.
++    const expired = await runExecutorOnce(db, { now: at(250), clients: clients(s) });
++    expect(expired.state).toBe("expired_unfilled");
++    record = await entryRecord(db, run);
++    expect(record.grant?.invalid).toBe(true);
++    expect(record.reserved).toBe(false);
++    expect(record.signed).toBe(false);
++
++    // An entry grant without a bound deadline is never issued.
++    const missing = (await post(`${s.authorizerUrl}/authorize`, "at", {
++      intentId: "no-deadline",
++      mint: MINTS[0],
++      purpose: "entry",
++      txMessageBase64: (captured as unknown as { txMessageBase64: string }).txMessageBase64,
++      wallet: s.wallet,
++    })) as { ok: boolean; reason?: string };
++    expect(missing).toEqual({ ok: false, reason: "entry_deadline_missing" });
++    clock.at = null;
++  });
++
++  it("keeps a consumed grant without a durable signature uncertain past the deadline, and does not block the queue", async () => {
++    const db = await fresh("fomo_rel013_uncertain");
++    const s = await stack(db);
++    const t0 = new Date("2026-12-05T14:00:00.000Z");
++    const at = (sec: number): Date => new Date(t0.getTime() + sec * 1000);
++    const run = await candidate(db, MINTS[0] ?? "", t0);
++    const next = await candidate(db, MINTS[1] ?? "", at(1));
++    let txHash = "";
++    clock.at = at(10).getTime();
++    // Deterministic crash after consumption and before signing.
++    const crashed = await runExecutorOnce(db, {
++      now: at(10),
++      clients: clients(s, {
++        onAuthorized: (hash) => (txHash = hash),
++        throwBeforeSign: true,
++        beforeSign: async (input) => {
++          await post(`${s.authorizerUrl}/consume`, "at", { intentId: input.intentId, txHash });
++        },
++      }),
++    });
++    expect(crashed.state).toBe("signer_unknown");
++    clock.at = at(20).getTime();
++    const retried = await runExecutorOnce(db, { now: at(20), clients: clients(s) });
++    expect(retried.state).toBe("signing_unknown");
++    let record = await entryRecord(db, run);
++    expect(record.step).toBe("held:signing_unknown");
++    expect(record.decision).toBe("signing_unknown");
++    expect(record.reserved).toBe(true);
++    // The next entry is not blocked behind the uncertain one.
++    const following = await runExecutorOnce(db, { now: at(21), clients: clients(s) });
++    expect(following.mint).toBe(MINTS[1]);
++    expect((await entryRecord(db, next)).signed).toBe(true);
++    // Restart after the deadline: replay-only never creates a first signature, and the
++    // reservation is not released.
++    clock.at = at(300).getTime();
++    await runExecutorOnce(db, { now: at(300), clients: clients(s) });
++    record = await entryRecord(db, run);
++    expect(record.grant?.signature).toBeNull();
++    expect(record.signed).toBe(false);
++    expect(record.reserved).toBe(true);
++    expect(record.decision).toBe("signing_unknown");
++    clock.at = null;
++  });
++
++  it("keeps the uncertainty and the reservation when the signature cannot be persisted", async () => {
++    const db = await fresh("fomo_rel013_persist");
++    let failPersist = true;
++    const s = await stack(db, (path) => failPersist && path === "/signature");
++    const t0 = new Date("2026-12-05T14:00:00.000Z");
++    const at = (sec: number): Date => new Date(t0.getTime() + sec * 1000);
++    const run = await candidate(db, MINTS[2] ?? "", t0);
++    const seen: SignBody[] = [];
++    clock.at = at(10).getTime();
++    const first = await runExecutorOnce(db, { now: at(10), clients: clients(s, { seen }) });
++    expect(first.state).toBe("signing_unknown");
++    expect(seen.every((body) => body.signature === null)).toBe(true);
++    failPersist = false;
++    clock.at = at(300).getTime();
++    await runExecutorOnce(db, { now: at(300), clients: clients(s) });
++    const record = await entryRecord(db, run);
++    expect(record.grant?.consumed).toBe(true);
++    expect(record.grant?.signature).toBeNull();
++    expect(record.reserved).toBe(true);
++    expect(record.decision).toBe("signing_unknown");
++    clock.at = null;
++  });
++
++  it("renews a live exit lease on every tick and never revives an expired one", async () => {
++    const db = await fresh("fomo_rel013_lease");
++    const s = await stack(db);
++    const mint = MINTS[0] ?? "";
++    await recordFillInventory(db, {
++      mint,
++      runId: `held-${mint}`,
++      chainEventId: `held-sig-${mint}`,
++      quantity: 10,
++      kind: "confirmed",
++      now: new Date(),
++    });
++    const exitRun = `exit:${mint}`;
++    await db.query(
++      `insert into execution_claim (intent_id, worker_id, generation, leased_until)
++       values ($1, 'worker-a', 1, now() + interval '95 seconds')`,
++      [exitRun],
++    );
++    // Less than 30s elapsed is still renewed: a timer tick a few ms early must not skip.
++    expect(
++      await renewHeldExitLease(db, { intentId: exitRun, workerId: "worker-a", generation: 1 }),
++    ).toBe(true);
++    const renewed = await db.query<{ left: number }>(
++      "select extract(epoch from leased_until - now())::float as left from execution_claim where intent_id = $1",
++      [exitRun],
++    );
++    expect(renewed.rows[0]?.left ?? 0).toBeGreaterThan(115);
++    // The lease lapses while the worker is stalled before signing, with no successor yet.
++    let release: () => void = () => undefined;
++    const stalled = new Promise<void>((resolve) => (release = resolve));
++    await db.query("delete from execution_claim where intent_id = $1", [exitRun]);
++    process.env["WORKER_ID"] = "worker-a";
++    const base = clients(s);
++    const running = runExecutorOnce(db, {
++      now: new Date(),
++      clients: {
++        ...base,
++        authorize: async (input) => {
++          await stalled;
++          return base.authorize(input);
++        },
++      },
++    });
++    await new Promise((resolve) => setTimeout(resolve, 300));
++    await db.query(
++      "update execution_claim set leased_until = now() - interval '1 second' where intent_id = $1",
++      [exitRun],
++    );
++    expect(
++      await renewHeldExitLease(db, { intentId: exitRun, workerId: "worker-a", generation: 1 }),
++    ).toBe(false);
++    release();
++    const resumed = await running;
++    delete process.env["WORKER_ID"];
++    expect(resumed.state).toBe("lost_fence");
++    const signed = await db.query(
++      "select 1 from execution_checkpoint where intent_id = $1 and stage = 'signed'",
++      [exitRun],
++    );
++    expect(signed.rowCount).toBe(0);
++  });
++});
+diff --git a/packages/core/src/execution/signer.test.ts b/packages/core/src/execution/signer.test.ts
+index 2f4e891..6f5549d 100644
+--- a/packages/core/src/execution/signer.test.ts
++++ b/packages/core/src/execution/signer.test.ts
+@@ -44,6 +44,7 @@ describe("isolated signer", () => {
+       txMessage,
+       wallet,
+       at: Date.now(),
++      entryDeadline: Date.now() + 600_000,
+       reservationUsd: 5,
+     });
+     expect(issued.ok).toBe(true);
+diff --git a/packages/core/src/execution/signer.ts b/packages/core/src/execution/signer.ts
+index 2a263e4..95fcbe7 100644
+--- a/packages/core/src/execution/signer.ts
++++ b/packages/core/src/execution/signer.ts
+@@ -34,7 +34,10 @@ export async function signAuthorizedMessage(input: {
+   recordSignature?: (intentId: string, txHash: string, signature: string) => Promise<boolean>;
+   /** Only return a signature that was already persisted. Never create the first one. */
+   replayOnly?: boolean;
+-  /** Clock used to enforce a bound entry deadline before a new signature. */
++  /**
++   * The signer's own clock, used to enforce a bound entry deadline before a new signature.
++   * It never comes from the caller's request: an executor-supplied time is not authoritative.
++   */
+   now?: number;
+   privateKey: KeyObject;
+   signerWallet: string;
+@@ -115,6 +118,8 @@ export async function startIsolatedSigner(input: {
+   signerWallet: string;
+   resolver: LookupTableResolver;
+   slot?: number;
++  /** Signer clock (tests inject one). Request bodies cannot set it. */
++  now?: () => number;
+ }): Promise<{ url: string; close: () => Promise<void> }> {
+   if (!input.token || !input.authorizerUrl || !input.authorizerToken) {
+     throw new Error("signer requires a token and an authorizer");
+@@ -151,6 +156,7 @@ async function handleSign(
+     signerWallet: string;
+     resolver: LookupTableResolver;
+     slot?: number;
++    now?: () => number;
+   },
+ ): Promise<void> {
+   if (!bearer(request.headers.authorization, input.token)) {
+@@ -167,7 +173,8 @@ async function handleSign(
+     json(response, 400, refused("body"));
+     return;
+   }
+-  let parsed: { intentId?: string; txMessageBase64?: string; replayOnly?: boolean; now?: number };
++  // Any `now` in the body is ignored: the deadline is checked on the signer's clock.
++  let parsed: { intentId?: string; txMessageBase64?: string; replayOnly?: boolean };
+   try {
+     parsed = JSON.parse(body) as typeof parsed;
+   } catch {
+@@ -186,7 +193,7 @@ async function handleSign(
+     resolver: input.resolver,
+     slot: input.slot,
+     replayOnly: parsed.replayOnly === true,
+-    now: typeof parsed.now === "number" ? parsed.now : Date.now(),
++    now: (input.now ?? Date.now)(),
+     consume: async (intentId, txHash, replay) =>
+       (await post(
+         "/consume",
+diff --git a/packages/core/src/workflow/servicePass.ts b/packages/core/src/workflow/servicePass.ts
+index 3fe89da..fcfe413 100644
+--- a/packages/core/src/workflow/servicePass.ts
++++ b/packages/core/src/workflow/servicePass.ts
+@@ -68,6 +68,7 @@ export interface ExecutorClients {
+     intentId: string;
+     txMessageBase64: string;
+     replayOnly?: boolean;
++    /** Diagnostic only. The signer enforces the bound deadline on its own clock. */
+     now?: number;
+   }) => Promise<SignResult>;
+   /** Atomic competitor of consumption: invalidates an unconsumed, unsigned authorization. */
+@@ -348,6 +349,43 @@ export async function runExecutorOnce(
+   });
+   const allowed = positionWriteAllowed(policy);
+   const candidateStage = row.stage === "second_wave" ? "second_wave" : "post_graduation";
++  /**
++   * A consumed grant with no durable signature may have been signed. It is signing_unknown:
++   * the reservation stays, the outcome stays unresolved (never a known zero), and
++   * reconciliation owns it. It leaves the entry queue so later entries are not blocked, and it
++   * is never finalized as expired_unfilled by the deadline.
++   */
++  const holdUncertain = async (): Promise<ServiceReport> => {
++    await pool.query(
++      `insert into completion_decision
++         (id, mint, event_ids, list_version, readiness, recorded_at, stage, enrollment_id, arm, execution_state, policy_version)
++       values ($1,$2,$3,$4,'ready',$5,$6,$1,'wallet','signing_unknown',$7)
++       on conflict (id) do update set execution_state = 'signing_unknown', enrollment_id = excluded.enrollment_id`,
++      [
++        runId,
++        row.mint,
++        `${row.signature}:0`,
++        FROZEN_LIST_VERSION,
++        input.now,
++        candidateStage,
++        POLICY_VERSION,
++      ],
++    );
++    await pool.query(
++      `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
++       values ($1,'execution',$2,'held','signing_unknown',$3)
++       on conflict (run_id, step) do update set state = 'held', detail = 'signing_unknown', recorded_at = excluded.recorded_at`,
++      [runId, row.mint, input.now],
++    );
++    return {
++      service: "executor",
++      state: "signing_unknown",
++      mint: row.mint,
++      policyVersion: POLICY_VERSION,
++      submit: false,
++      latencyMs: null,
++    };
++  };
+   const stage = stageAdmission(candidateStage, size.state === "ready" && allowed.written);
+   const admission = allowed.written
+     ? admitOne({
+@@ -503,6 +541,8 @@ export async function runExecutorOnce(
+       const first = await replay();
+       if (first === null) return reconcile();
+       if (first.ok && first.signature) return recordSigned(first.signature);
++      // Consumed but no durable signature: uncertain, never expired.
++      if (first.reason === "signing_unknown") return holdUncertain();
+       if (!input.clients.cancel) return reconcile();
+       let cancelled: { ok: boolean } | null;
+       try {
+@@ -516,6 +556,8 @@ export async function runExecutorOnce(
+         const second = await replay();
+         if (second === null) return reconcile();
+         if (second.ok && second.signature) return recordSigned(second.signature);
++        // Only an invalidated, never-consumed grant (not_signed) proves non-execution.
++        if (second.reason !== "not_signed") return holdUncertain();
+       }
+     } else {
+       // No signing request was ever sent; retire any unconsumed grant before expiring.
+@@ -617,16 +659,7 @@ export async function runExecutorOnce(
+           latencyMs: null,
+         };
+       }
+-      if (grant.rows[0]?.consumed) {
+-        return {
+-          service: "executor",
+-          state: "signing_unknown",
+-          mint: row.mint,
+-          policyVersion: POLICY_VERSION,
+-          submit: false,
+-          latencyMs: null,
+-        };
+-      }
++      if (grant.rows[0]?.consumed) return holdUncertain();
+       const cancelled = await input.clients.cancel?.(runId).catch(() => null);
+       if (!cancelled?.ok) {
+         return {
+@@ -690,7 +723,10 @@ export async function runExecutorOnce(
+       submit: false,
+     };
+   }
+-  if (!signed.ok && (signed.reason === "signing_unknown" || signed.reason === "entry_deadline")) {
++  if (!signed.ok && signed.reason === "signing_unknown") return holdUncertain();
++  if (!signed.ok && signed.reason === "entry_deadline") {
++    // Refused at consumption for the bound deadline: nothing was consumed. The reservation
++    // stays until the expiry pass cancels the grant and records expired_unfilled.
+     return {
+       service: "executor",
+       state: signed.reason,
+@@ -876,8 +912,9 @@ async function entryMaySign(
+ }
+ 
+ /**
+- * Extends an exit lease only when database time says at least 30s of it has elapsed.
+- * A lost generation or a recorded signature does not renew.
++ * Extends a held exit lease to 120s from database time. It runs every 30s while work is
++ * active. Only the current worker and generation renew, and only while the lease is still
++ * unexpired: an expired lease is never revived. A recorded signature does not renew.
+  */
+ export async function renewHeldExitLease(
+   pool: pg.Pool,
+@@ -889,7 +926,6 @@ export async function renewHeldExitLease(
+      where intent_id = $1 and worker_id = $2 and generation = $3
+        and signature is null
+        and leased_until > now()
+-       and leased_until <= now() + interval '90 seconds'
+      returning intent_id`,
+     [input.intentId, input.workerId, input.generation],
+   );
+@@ -1682,7 +1718,8 @@ async function signSwap(
+   const fenced = async (): Promise<boolean> => {
+     const renewed = await pool.query(
+       `update execution_claim set leased_until = now() + interval '120 seconds'
+-       where intent_id = $1 and worker_id = $2 and generation = $3 and signature is null`,
++       where intent_id = $1 and worker_id = $2 and generation = $3 and signature is null
++         and leased_until > now()`,
+       [input.runId, workerId, input.generation],
+     );
+     return (renewed.rowCount ?? 0) > 0;
+-- 
+2.47.3
+
+
+From fcc6b57b16d43c67a80b6ce56af97eb06218ab2c Mon Sep 17 00:00:00 2001
+From: Grok Bot <grok-bot@local>
+Date: Sat, 5 Dec 2026 11:26:43 -0500
+Subject: [PATCH 2/3] ROLE-1: let the executor role settle a simulated fill
+ (purpose column only)
+
+Reconcile under fomo_exec failed with permission denied for risk_reservation,
+so simulated fills never converted to simulated holdings and no cost legs
+were written. Grant UPDATE (purpose) only; the executor still cannot create a
+reservation or change an amount. The test applies the shipped fomo_exec
+statements to a scratch role and settles under it.
+---
+ infra/sql/fomo-product-roles.sql              |  3 +
+ packages/core/src/db/permissions.ts           |  1 +
+ .../src/execution/rel013.integration.test.ts  | 60 +++++++++++++++++++
+ 3 files changed, 64 insertions(+)
+
+diff --git a/infra/sql/fomo-product-roles.sql b/infra/sql/fomo-product-roles.sql
+index 3d413fd..8f709b9 100644
+--- a/infra/sql/fomo-product-roles.sql
++++ b/infra/sql/fomo-product-roles.sql
+@@ -127,6 +127,9 @@ REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE
+   risk_authorization, risk_reservation, risk_control
+   FROM fomo_exec;
+ GRANT DELETE ON TABLE risk_reservation TO fomo_exec;
++-- Settlement turns an entry reservation into a simulated holding (purpose only). The executor
++-- still cannot create a reservation or change its amount.
++GRANT UPDATE (purpose) ON TABLE risk_reservation TO fomo_exec;
+ GRANT SELECT ON TABLE
+   risk_control, risk_reservation, risk_authorization, replay_observation, execution_receipt
+   TO fomo_exec;
+diff --git a/packages/core/src/db/permissions.ts b/packages/core/src/db/permissions.ts
+index f3edd21..e86980d 100644
+--- a/packages/core/src/db/permissions.ts
++++ b/packages/core/src/db/permissions.ts
+@@ -109,6 +109,7 @@ export const PERMISSION_MAP = [
+       "autobuy_intent",
+       "execution_checkpoint",
+       "execution_park",
++      "risk_reservation.purpose",
+     ],
+   },
+   {
+diff --git a/packages/core/src/execution/rel013.integration.test.ts b/packages/core/src/execution/rel013.integration.test.ts
+index 96ac95c..5d5e494 100644
+--- a/packages/core/src/execution/rel013.integration.test.ts
++++ b/packages/core/src/execution/rel013.integration.test.ts
+@@ -1,5 +1,8 @@
+ import { createPublicKey, generateKeyPairSync } from "node:crypto";
++import { readFileSync } from "node:fs";
+ import { createServer } from "node:http";
++import path from "node:path";
++import { fileURLToPath } from "node:url";
+ 
+ import { afterAll, describe, expect, it } from "vitest";
+ import type pg from "pg";
+@@ -10,6 +13,7 @@ import {
+   recordFillInventory,
+   renewHeldExitLease,
+   runExecutorOnce,
++  settleSimulatedFills,
+   type ExecutorClients,
+ } from "../workflow/servicePass.js";
+ import { createPostgresAuthorizationStore, startAuthorizer } from "./authorizer.js";
+@@ -380,4 +384,60 @@ describe.skipIf(!databaseUrl)("REL-013 acceptance corrections (packet 36)", () =
+     );
+     expect(signed.rowCount).toBe(0);
+   });
++
++  it("lets the product executor role settle a simulated fill with the shipped grants", async () => {
++    const db = await fresh("fomo_rel013_roles");
++    const role = "fomo_exec_rel013";
++    await db.query(`drop owned by ${role}`).catch(() => undefined);
++    await admin.query(`drop role if exists ${role}`).catch(() => undefined);
++    await admin.query(`create role ${role} login password 'password1'`);
++    await db.query(`grant usage on schema public to ${role}`);
++    // Apply exactly the fomo_exec statements from the shipped role file, renamed.
++    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
++    const file = readFileSync(path.join(root, "infra/sql/fomo-product-roles.sql"), "utf8");
++    const statements = file
++      .replace(/^--.*$/gm, "")
++      .split(";")
++      .map((statement) => statement.trim())
++      .filter((statement) => /\b(TO|FROM) fomo_exec$/.test(statement));
++    expect(statements.length).toBeGreaterThan(5);
++    for (const statement of statements) {
++      await db.query(statement.replace(/\bfomo_exec\b/g, role));
++    }
++    const url = new URL(databaseUrl ?? "");
++    url.pathname = "/fomo_rel013_roles";
++    url.username = role;
++    url.password = "password1";
++    const exec = createPool(url.toString());
++    pools.push(exec);
++    const id = "exec:candidate:role-settle";
++    await db.query(
++      "insert into risk_reservation (id, mint, purpose, amount, created_at) values ($1,$2,'entry',5,now())",
++      [id, MINTS[0]],
++    );
++    await db.query(
++      `insert into cash_entry (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
++       values ($1,$1,'sim-fill-role','fill',11500,'quantity=simulated','simulated',now())`,
++      [id],
++    );
++    expect(await settleSimulatedFills(exec, new Date())).toBe(1);
++    const reservation = await db.query<{ purpose: string; amount: number }>(
++      "select purpose, amount::float as amount from risk_reservation where id = $1",
++      [id],
++    );
++    expect(reservation.rows[0]).toEqual({ purpose: "simulated_holding", amount: 5 });
++    // The column grant does not let the executor change an amount or create a reservation.
++    await expect(
++      exec.query("update risk_reservation set amount = 0 where id = $1", [id]),
++    ).rejects.toThrow(/permission denied/);
++    await expect(
++      exec.query(
++        "insert into risk_reservation (id, mint, purpose, amount, created_at) values ('x','y','entry',1,now())",
++      ),
++    ).rejects.toThrow(/permission denied/);
++    await exec.end();
++    pools.splice(pools.indexOf(exec), 1);
++    await db.query(`drop owned by ${role}`);
++    await admin.query(`drop role ${role}`);
++  });
+ });
+-- 
+2.47.3
+
+
+From bdbecd18c53685739aea80e74987c5eddfcc277d Mon Sep 17 00:00:00 2001
+From: Grok Bot <grok-bot@local>
+Date: Sat, 5 Dec 2026 11:27:43 -0500
+Subject: [PATCH 3/3] Fee funding: add a JSON-RPC getBalance reader and a
+ fixture test; unknown is never ready
+
+---
+ .../core/src/execution/feeFunding.rpc.test.ts | 103 ++++++++++++++++++
+ packages/core/src/execution/feeFunding.ts     |  42 +++++++
+ 2 files changed, 145 insertions(+)
+ create mode 100644 packages/core/src/execution/feeFunding.rpc.test.ts
+
+diff --git a/packages/core/src/execution/feeFunding.rpc.test.ts b/packages/core/src/execution/feeFunding.rpc.test.ts
+new file mode 100644
+index 0000000..03e1f1a
+--- /dev/null
++++ b/packages/core/src/execution/feeFunding.rpc.test.ts
+@@ -0,0 +1,103 @@
++import { createServer, type Server } from "node:http";
++import type { AddressInfo } from "node:net";
++import { afterAll, beforeAll, describe, expect, it } from "vitest";
++import { jsonRpcFeeFunding, liveExecutionReady, readFeeFunding } from "./feeFunding.js";
++
++// A local JSON-RPC fixture: no funded wallet and no production RPC.
++const replies: Record<string, { status: number; body: string; delayMs?: number }> = {
++  funded: {
++    status: 200,
++    body: JSON.stringify({
++      jsonrpc: "2.0",
++      id: 1,
++      result: { context: { slot: 1 }, value: 5_000_000 },
++    }),
++  },
++  short: {
++    status: 200,
++    body: JSON.stringify({ jsonrpc: "2.0", id: 1, result: { context: { slot: 1 }, value: 4_999 } }),
++  },
++  rpcError: {
++    status: 200,
++    body: JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32005, message: "busy" } }),
++  },
++  httpError: { status: 503, body: "unavailable" },
++  malformed: { status: 200, body: "{not json" },
++  stringValue: {
++    status: 200,
++    body: JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: "5000000" } }),
++  },
++  negative: { status: 200, body: JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: -1 } }) },
++  missing: { status: 200, body: JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }) },
++  slow: {
++    status: 200,
++    body: JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: 5_000_000 } }),
++    delayMs: 500,
++  },
++};
++
++let server: Server;
++let base = "";
++const seen: unknown[] = [];
++
++beforeAll(async () => {
++  server = createServer((request, response) => {
++    let raw = "";
++    request.on("data", (chunk) => (raw += chunk));
++    request.on("end", () => {
++      seen.push(JSON.parse(raw));
++      const reply = replies[(request.url ?? "/").slice(1)];
++      const send = () => {
++        response.writeHead(reply?.status ?? 404, { "content-type": "application/json" });
++        response.end(reply?.body ?? "");
++      };
++      if (reply?.delayMs) setTimeout(send, reply.delayMs);
++      else send();
++    });
++  });
++  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
++  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
++});
++
++afterAll(async () => {
++  server.closeAllConnections();
++  await new Promise<void>((resolve) => server.close(() => resolve()));
++});
++
++const read = (path: string, timeoutMs = 2_000) =>
++  readFeeFunding(jsonRpcFeeFunding({ endpoint: `${base}/${path}`, timeoutMs }), "Wallet111", 5_000);
++
++describe("fee funding against a JSON-RPC fixture", () => {
++  it("is ready only for a known balance at or above the requirement", async () => {
++    expect(await read("funded")).toEqual({ ready: true, lamports: 5_000_000 });
++    expect(await read("short")).toEqual({ ready: false, reason: "shortfall" });
++    expect(seen[0]).toMatchObject({
++      method: "getBalance",
++      params: ["Wallet111", { commitment: "confirmed" }],
++    });
++  });
++
++  it("reads every RPC, transport, timeout, or shape failure as unknown, which is not ready", async () => {
++    const unreachable = await readFeeFunding(
++      jsonRpcFeeFunding({ endpoint: "http://127.0.0.1:1/", timeoutMs: 500 }),
++      "Wallet111",
++      5_000,
++    );
++    const cases = [
++      await read("rpcError"),
++      await read("httpError"),
++      await read("malformed"),
++      await read("stringValue"),
++      await read("negative"),
++      await read("missing"),
++      await read("slow", 100),
++      unreachable,
++    ];
++    for (const funding of cases) {
++      expect(funding).toEqual({ ready: false, reason: "unknown" });
++      expect(liveExecutionReady({ feeCapOk: true, funding })).toBe(false);
++    }
++    expect(liveExecutionReady({ feeCapOk: false, funding: await read("funded") })).toBe(false);
++    expect(liveExecutionReady({ feeCapOk: true, funding: await read("funded") })).toBe(true);
++  });
++});
+diff --git a/packages/core/src/execution/feeFunding.ts b/packages/core/src/execution/feeFunding.ts
+index 5152bf2..b9983cf 100644
+--- a/packages/core/src/execution/feeFunding.ts
++++ b/packages/core/src/execution/feeFunding.ts
+@@ -30,3 +30,45 @@ export async function readFeeFunding(
+ export function liveExecutionReady(input: { feeCapOk: boolean; funding: FeeFunding }): boolean {
+   return input.feeCapOk && input.funding.ready;
+ }
++
++/**
++ * A Solana JSON-RPC `getBalance` reader for `readFeeFunding`. The caller supplies the endpoint;
++ * nothing here picks or contacts a default. Any transport error, timeout, RPC error, or response
++ * that is not a non-negative safe integer balance reads as unknown (null), never as funded.
++ */
++export function jsonRpcFeeFunding(input: {
++  endpoint: string;
++  timeoutMs?: number;
++  fetchImpl?: typeof fetch;
++}): FeeFundingRpc {
++  const fetchImpl = input.fetchImpl ?? fetch;
++  const timeoutMs = input.timeoutMs ?? 5_000;
++  return {
++    getBalanceLamports: async (wallet) => {
++      let body: unknown;
++      try {
++        const response = await fetchImpl(input.endpoint, {
++          method: "POST",
++          headers: { "content-type": "application/json" },
++          body: JSON.stringify({
++            jsonrpc: "2.0",
++            id: 1,
++            method: "getBalance",
++            params: [wallet, { commitment: "confirmed" }],
++          }),
++          signal: AbortSignal.timeout(timeoutMs),
++        });
++        if (!response.ok) return null;
++        body = await response.json();
++      } catch {
++        return null;
++      }
++      if (typeof body !== "object" || body === null) return null;
++      const record = body as { error?: unknown; result?: { value?: unknown } };
++      if (record.error !== undefined) return null;
++      const value = record.result?.value;
++      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return null;
++      return value;
++    },
++  };
++}
+-- 
+2.47.3
+

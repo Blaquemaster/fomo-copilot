@@ -1,0 +1,1278 @@
+From 6e2fcc2d5037405e81680fc31c0cbe521767e001 Mon Sep 17 00:00:00 2001
+From: "Grok Bot (for Arvin Morgan)" <grok-bot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 15:13:27 -0500
+Subject: [PATCH] REL-016: authorizer-side entry schedule, configured trading
+ account, exit-leg integrity, executor proceeds guard
+
+- Authorizer refuses an entry before T0+180s on its own clock (entry_not_due),
+  so the signer cannot sign an early entry even if the executor clock is wrong.
+- Authorizer has its own configured trading account (SIGNER_PUBLIC_KEY or
+  EXECUTION_ACCOUNT) and refuses another wallet before any write; the app
+  refuses to start without it; compose and CI set it.
+- Exit legs: a caller-named id must belong to the position; one open or settled
+  quote outcome per leg; settlement requires the leg to be reserved/signed and
+  a signed exit-purpose authorization for that leg.
+- Simulated exits follow the fixed 60-minute horizon from entry and skip a
+  position whose leg is already signed, so a signed unquoted leg no longer
+  starves entries and other exits.
+- fomo_exec cannot write proceeds or negative fee cash rows.
+- The legacy backfill report marks rows resolved after a successful rerun.
+---
+ apps/ingestor/src/authorizer.ts               |   4 +
+ infra/docker-compose.yml                      |   1 +
+ packages/core/src/db/ingest.ts                |  75 ++-
+ .../core/src/execution/authorizer.test.ts     |  40 +-
+ packages/core/src/execution/authorizer.ts     |  19 +-
+ packages/core/src/execution/exposure.ts       |  14 +-
+ .../src/execution/packet34.acceptance.test.ts |  10 +-
+ .../execution/packet34.integration.test.ts    |   2 +-
+ .../execution/packet36.integration.test.ts    |  14 +-
+ .../execution/packet37.integration.test.ts    |  38 +-
+ .../execution/rel012.gaps.integration.test.ts |   2 +-
+ .../src/execution/rel012.integration.test.ts  |   2 +-
+ .../src/execution/rel014.integration.test.ts  |  11 +
+ .../src/execution/rel015.integration.test.ts  |   4 +-
+ .../src/execution/rel016.integration.test.ts  | 427 ++++++++++++++++++
+ packages/core/src/execution/signer.test.ts    |   7 +-
+ packages/core/src/workflow/servicePass.ts     |  20 +-
+ scripts/ci-compose-gates.sh                   |   1 +
+ scripts/run-packaged-acceptance.sh            |   2 +-
+ 19 files changed, 646 insertions(+), 47 deletions(-)
+ create mode 100644 packages/core/src/execution/rel016.integration.test.ts
+
+diff --git a/apps/ingestor/src/authorizer.ts b/apps/ingestor/src/authorizer.ts
+index 56f6a76..b8c98af 100644
+--- a/apps/ingestor/src/authorizer.ts
++++ b/apps/ingestor/src/authorizer.ts
+@@ -16,6 +16,10 @@ if (!token || !databaseUrl) {
+ 
+ const pool = createPool(databaseUrl);
+ const exposure = serviceExposureConfig();
++if (!exposure.account) {
++  process.stderr.write("authorizer refused: SIGNER_PUBLIC_KEY (the trading account) is required\n");
++  process.exit(1);
++}
+ const feeRpcUrl = process.env["SOLANA_RPC_URL"];
+ const server = await startAuthorizer({
+   port: 8791,
+diff --git a/infra/docker-compose.yml b/infra/docker-compose.yml
+index 2dbf06d..7ac9862 100644
+--- a/infra/docker-compose.yml
++++ b/infra/docker-compose.yml
+@@ -332,6 +332,7 @@ services:
+     restart: "unless-stopped"
+     environment:
+       AUTOBUY_MODE: dry_run
++      SIGNER_PUBLIC_KEY: 99Fj2XCzfnUfeVwUJsirvcuNpiMw7HKe54nu4zsPye9j
+     env_file:
+       - path: ../.env
+         required: false
+diff --git a/packages/core/src/db/ingest.ts b/packages/core/src/db/ingest.ts
+index 331126e..9b952f8 100644
+--- a/packages/core/src/db/ingest.ts
++++ b/packages/core/src/db/ingest.ts
+@@ -1414,11 +1414,19 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+             recorded_at timestamptz not null default now()
+           )
+         `);
+-        await reporter.query("delete from risk_reservation_backfill_report");
++        await reporter.query(
++          "alter table risk_reservation_backfill_report add column if not exists resolved_at timestamptz",
++        );
++        // The report lists what is unresolved now. A row resolved by a later run keeps its history.
++        await reporter.query(
++          "delete from risk_reservation_backfill_report where resolved_at is null",
++        );
+         for (const row of unmapped.rows) {
+           await reporter.query(
+             `insert into risk_reservation_backfill_report (reservation_id, mint, reason)
+-             values ($1, $2, $3)`,
++             values ($1, $2, $3)
++             on conflict (reservation_id) do update
++               set mint = excluded.mint, reason = excluded.reason, recorded_at = now(), resolved_at = null`,
+             [row.id, row.mint, row.reason],
+           );
+         }
+@@ -1442,6 +1450,13 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+         recorded_at timestamptz not null default now()
+       )
+     `);
++    await client.query(
++      "alter table risk_reservation_backfill_report add column if not exists resolved_at timestamptz",
++    );
++    // Every reservation now has one owner, so earlier report rows are resolved, not current.
++    await client.query(
++      "update risk_reservation_backfill_report set resolved_at = now() where resolved_at is null",
++    );
+     // The executor may settle an entry into a simulated holding only when a simulated fill
+     // already exists. Any other purpose change is refused.
+     await client.query(`
+@@ -1799,6 +1814,10 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+         recorded_at timestamptz not null default now()
+       )
+     `);
++    await client.query(`
++      create unique index if not exists simulated_outcome_one_per_leg
++        on simulated_outcome (exit_leg_id) where state in ('open', 'settled')
++    `);
+     await client.query(`
+       create or replace function simulated_outcome_immutable() returns trigger
+       language plpgsql as $$
+@@ -1883,6 +1902,13 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+         if mint is null then
+           raise exception 'no position for %', p_position using errcode = '42501';
+         end if;
++        -- A leg id names this position's exit. It cannot borrow another intent's id (for example
++        -- the signed entry), because settlement looks for the signed authorization of the leg id.
++        if p_id is null
++           or left(p_id, length('exit-leg:' || p_position || ':')) <> 'exit-leg:' || p_position || ':'
++           or length(p_id) = length('exit-leg:' || p_position || ':') then
++          raise exception 'exit leg id must belong to position %', p_position using errcode = '42501';
++        end if;
+         select id into open_id from exit_leg
+         where position_id = p_position and state in ('reserved', 'signed')
+         order by recorded_at
+@@ -1890,6 +1916,9 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+         if open_id is not null then
+           return open_id;
+         end if;
++        if exists (select 1 from exit_leg where id = p_id) then
++          raise exception 'exit leg % is already used', p_id using errcode = '42501';
++        end if;
+         select coalesce(sum(quantity), 0) into reserved
+         from exit_leg where position_id = p_position and state in ('reserved', 'signed');
+         if reserved + p_quantity > available then
+@@ -1928,10 +1957,19 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+         if p_expires <= p_now or p_observed > p_now then
+           return null;
+         end if;
+-        select quantity into leg_qty from exit_leg where id = p_leg and position_id = p_position;
++        select quantity into leg_qty from exit_leg
++        where id = p_leg and position_id = p_position and state in ('reserved', 'signed')
++        for update;
+         if leg_qty is null or leg_qty <> p_quantity then
+           return null;
+         end if;
++        -- One outcome per leg. A second quote for the same leg is not a second sale.
++        if exists (
++          select 1 from simulated_outcome o
++          where o.exit_leg_id = p_leg and o.state in ('open', 'settled')
++        ) then
++          return null;
++        end if;
+         insert into simulated_outcome (
+           id, position_id, exit_leg_id, quantity, domain, chain, account,
+           proceeds, fee, quote_observed_at, quote_expires_at, route, model_version, state
+@@ -1951,6 +1989,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+         rec risk_reservation%rowtype;
+         qty double precision;
+         hold text;
++        leg_state text;
+       begin
+         select * into outcome from simulated_outcome where id = p_outcome for update;
+         if not found or outcome.state <> 'open' then
+@@ -1960,8 +1999,15 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+           update simulated_outcome set state = 'unresolved' where id = p_outcome;
+           return false;
+         end if;
++        select state into leg_state from exit_leg
++        where id = outcome.exit_leg_id and position_id = outcome.position_id
++        for update;
++        if leg_state is null or leg_state not in ('reserved', 'signed') then
++          return false;
++        end if;
+         if not exists (
+           select 1 from risk_authorization a
++          join risk_reservation x on x.id = a.reservation_id and x.purpose = 'exit'
+           where a.intent_id = outcome.exit_leg_id and a.signature is not null
+         ) then
+           raise exception 'settlement requires the signed exit leg' using errcode = '42501';
+@@ -1971,7 +2017,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+         if not found then
+           raise exception 'no simulated holding to settle' using errcode = '42501';
+         end if;
+-        if rec.execution_domain <> outcome.domain then
++        if rec.execution_domain <> outcome.domain or rec.cluster <> outcome.chain then
+           raise exception 'outcome domain does not match the position' using errcode = '42501';
+         end if;
+         select quantity, holding into qty, hold from owner_position where mint = rec.mint for update;
+@@ -2017,6 +2063,27 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+       before update of purpose on risk_reservation
+       for each row execute function risk_reservation_purpose_guard()
+     `);
++    // Sale proceeds come only from a settled quote outcome (security definer, owner rights).
++    // The executor still records fills, costs and fees it observed, but never proceeds or a
++    // negative fee, so the report's cash cannot be raised by an executor-written row.
++    await client.query(`
++      create or replace function cash_entry_executor_guard() returns trigger
++      language plpgsql as $$
++      begin
++        if current_user like 'fomo_exec%'
++           and (new.kind = 'proceeds' or (new.kind = 'fee' and new.amount < 0)) then
++          raise exception 'proceeds come from a settled quote outcome' using errcode = '42501';
++        end if;
++        return new;
++      end
++      $$
++    `);
++    await client.query("drop trigger if exists cash_entry_executor_guard on cash_entry");
++    await client.query(`
++      create trigger cash_entry_executor_guard
++      before insert or update on cash_entry
++      for each row execute function cash_entry_executor_guard()
++    `);
+     await client.query(`
+       create unique index if not exists risk_reservation_exposure_idx
+       on risk_reservation (execution_domain, cluster, account, mint)
+diff --git a/packages/core/src/execution/authorizer.test.ts b/packages/core/src/execution/authorizer.test.ts
+index 2159d52..308f9cf 100644
+--- a/packages/core/src/execution/authorizer.test.ts
++++ b/packages/core/src/execution/authorizer.test.ts
+@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
+ 
+ import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
+ import { authorizeIntent, consumeAuthorization, MemoryAuthorizationStore } from "./authorizer.js";
+-import { ENTRY_DEADLINE_MS } from "./entryWindow.js";
++import { ENTRY_DEADLINE_MS, ENTRY_DUE_MS } from "./entryWindow.js";
+ import { accountFromLabel, hashMessage } from "./message.js";
+ import { TOKEN_PROGRAM_ID } from "./pda.js";
+ import { buildDryRunSwap } from "./swapReview.js";
+@@ -35,7 +35,7 @@ function message(wallet = accountFromLabel("wallet"), side: "buy" | "sell" = "bu
+ describe("risk authorizer", () => {
+   it("issues one durable authorization and consumes it once", async () => {
+     const store = new MemoryAuthorizationStore(control);
+-    store.setEnrollment("intent-1", 1_000);
++    store.setEnrollment("intent-1", 1_000 - ENTRY_DUE_MS);
+     const txMessage = message();
+     const wallet = encodeBase58(accountFromLabel("wallet"));
+     const issued = await authorizeIntent(store, {
+@@ -76,7 +76,7 @@ describe("risk authorizer", () => {
+ 
+   it("does not consume a different message hash", async () => {
+     const store = new MemoryAuthorizationStore(control);
+-    store.setEnrollment("intent-2", 1_000);
++    store.setEnrollment("intent-2", 1_000 - ENTRY_DUE_MS);
+     const wallet = encodeBase58(accountFromLabel("wallet"));
+     const issued = await authorizeIntent(store, {
+       intentId: "intent-2",
+@@ -130,7 +130,7 @@ describe("risk authorizer", () => {
+ 
+   it("refuses an entry that would spend the exit reserve", async () => {
+     const store = new MemoryAuthorizationStore({ ...control, bankroll: 9, exitReserve: 5 });
+-    store.setEnrollment("too-big", 1);
++    store.setEnrollment("too-big", 1 - ENTRY_DUE_MS);
+     const result = await authorizeIntent(store, {
+       intentId: "too-big",
+       mint: "mint-a",
+@@ -146,7 +146,7 @@ describe("risk authorizer", () => {
+ 
+   it("derives the entry deadline from the frozen T0 and ignores a supplied deadline", async () => {
+     const store = new MemoryAuthorizationStore(control);
+-    store.setEnrollment("derived", 10_000);
++    store.setEnrollment("derived", 10_000 - ENTRY_DUE_MS);
+     const txMessage = message();
+     const wallet = encodeBase58(accountFromLabel("wallet"));
+     const issued = await authorizeIntent(store, {
+@@ -168,8 +168,8 @@ describe("risk authorizer", () => {
+     });
+     expect(consumed.ok).toBe(true);
+     if (!consumed.ok) return;
+-    expect(consumed.authorization.entryDeadline).toBe(10_000 + ENTRY_DEADLINE_MS);
+-    store.setEnrollment("late", 10_000);
++    expect(consumed.authorization.entryDeadline).toBe(10_000 - ENTRY_DUE_MS + ENTRY_DEADLINE_MS);
++    store.setEnrollment("late", 10_000 - ENTRY_DUE_MS);
+     expect(
+       await authorizeIntent(store, {
+         intentId: "late",
+@@ -201,7 +201,7 @@ describe("risk authorizer", () => {
+     const txMessage = message();
+     const wallet = encodeBase58(accountFromLabel("wallet"));
+     const open = (intentId: string) => {
+-      store.setEnrollment(intentId, 10_000);
++      store.setEnrollment(intentId, 10_000 - ENTRY_DUE_MS);
+       return authorizeIntent(store, {
+         intentId,
+         mint: "mint-a",
+@@ -219,4 +219,28 @@ describe("risk authorizer", () => {
+     store.releaseReservation("run-a");
+     expect((await open("run-d")).ok).toBe(true);
+   });
++
++  it("schedules an entry before T0+180s on its own clock and reserves nothing", async () => {
++    const store = new MemoryAuthorizationStore(control);
++    store.setEnrollment("scheduled", 10_000);
++    const wallet = encodeBase58(accountFromLabel("wallet"));
++    const request = (at: number) =>
++      authorizeIntent(store, {
++        intentId: "scheduled",
++        mint: "mint-a",
++        purpose: "entry",
++        txMessage: message(),
++        wallet,
++        at,
++        entryDeadline: null,
++        reservationUsd: 5,
++      });
++    expect(await request(10_000 + 20_000)).toEqual({ ok: false, reason: "entry_not_due" });
++    expect(await request(10_000 + ENTRY_DUE_MS - 1)).toEqual({
++      ok: false,
++      reason: "entry_not_due",
++    });
++    expect(await store.reservedTotal()).toBe(0);
++    expect((await request(10_000 + ENTRY_DUE_MS)).ok).toBe(true);
++  });
+ });
+diff --git a/packages/core/src/execution/authorizer.ts b/packages/core/src/execution/authorizer.ts
+index 86338fd..bfc42a4 100644
+--- a/packages/core/src/execution/authorizer.ts
++++ b/packages/core/src/execution/authorizer.ts
+@@ -3,7 +3,7 @@ import { timingSafeEqual } from "node:crypto";
+ 
+ import type pg from "pg";
+ 
+-import { ENTRY_DEADLINE_MS } from "./entryWindow.js";
++import { ENTRY_DEADLINE_MS, ENTRY_DUE_MS } from "./entryWindow.js";
+ import { exposureKey, PRIMARY_CLUSTER, PRIMARY_EXECUTION_DOMAIN } from "./exposure.js";
+ import { LIVE_FEE_RESERVE_LAMPORTS, type FeeFundingRpc } from "./feeFunding.js";
+ import { readRiskMode, type RiskMode } from "./ledger.js";
+@@ -97,6 +97,8 @@ export interface AuthorizationStore {
+   /** The domain this authorizer writes. It does not come from the request. */
+   configuredDomain(): string;
+   configuredCluster(): string;
++  /** The trading account this authorizer signs for, when configured. Requests for another are refused. */
++  configuredAccount?(): string | null;
+   /** Qualification for this run, when the admission path recorded one. */
+   qualificationFor?(runId: string): Promise<{ mint: string; policy: string } | null>;
+ }
+@@ -227,6 +229,9 @@ export async function authorizeIntent(
+       return { ok: false, reason: "control_unreadable" };
+     }
+     entryDeadline = t0 === null ? null : t0 + ENTRY_DEADLINE_MS;
++    // The frozen schedule enters at T0+180s. Before that the run is scheduled, not signable,
++    // whatever the executor's clock says. Nothing is reserved.
++    if (t0 !== null && input.at < t0 + ENTRY_DUE_MS) return { ok: false, reason: "entry_not_due" };
+   }
+   const issued = issueAuthorization(control, await store.reservedTotal(input.intentId), {
+     ...input,
+@@ -559,10 +564,11 @@ function fromAuthorizationRow(row: AuthorizationRow): DurableAuthorization {
+ 
+ export function createPostgresAuthorizationStore(
+   pool: pg.Pool,
+-  exposure?: { executionDomain?: string; cluster?: string },
++  exposure?: { executionDomain?: string; cluster?: string; account?: string | null },
+ ): AuthorizationStore {
+   const executionDomain = exposure?.executionDomain ?? PRIMARY_EXECUTION_DOMAIN;
+   const cluster = exposure?.cluster ?? PRIMARY_CLUSTER;
++  const account = exposure?.account ?? null;
+   return {
+     async enrollmentT0(intentId) {
+       const result = await pool.query<{ t0: Date }>(
+@@ -897,6 +903,9 @@ export function createPostgresAuthorizationStore(
+     configuredCluster() {
+       return cluster;
+     },
++    configuredAccount() {
++      return account;
++    },
+     async qualificationFor(runId) {
+       const result = await pool.query<{ mint: string; policy_version: string }>(
+         `select mint, policy_version from qualification where run_id = $1 and chain = $2`,
+@@ -1116,7 +1125,11 @@ async function handleAuthorizer(
+     json(response, 200, { ok: false, reason: "cluster_mismatch", executionDomain: serverDomain });
+     return;
+   }
+-  if (parsed.configuredAccount && parsed.wallet && parsed.configuredAccount !== parsed.wallet) {
++  const serverAccount = store.configuredAccount?.() ?? null;
++  if (
++    (parsed.configuredAccount && parsed.wallet && parsed.configuredAccount !== parsed.wallet) ||
++    (serverAccount !== null && parsed.wallet !== serverAccount)
++  ) {
+     json(response, 200, { ok: false, reason: "account_mismatch", executionDomain: serverDomain });
+     return;
+   }
+diff --git a/packages/core/src/execution/exposure.ts b/packages/core/src/execution/exposure.ts
+index 16bd1b9..8e74301 100644
+--- a/packages/core/src/execution/exposure.ts
++++ b/packages/core/src/execution/exposure.ts
+@@ -7,16 +7,26 @@ export const PRIMARY_EXECUTION_DOMAIN = "simulated:primary";
+ export const PRIMARY_CLUSTER = "solana";
+ 
+ /** Domain and cluster come from the service process, never from a request body. */
+-export function serviceExposureConfig(): { executionDomain: string; cluster: string } {
++export function serviceExposureConfig(): {
++  executionDomain: string;
++  cluster: string;
++  account: string | null;
++} {
+   const executionDomain = process.env["EXECUTION_DOMAIN"]?.trim() || PRIMARY_EXECUTION_DOMAIN;
+   const cluster = process.env["EXECUTION_CLUSTER"]?.trim() || PRIMARY_CLUSTER;
++  // The trading account is the signer's public key. The authorizer refuses requests for any other.
++  const account =
++    process.env["EXECUTION_ACCOUNT"]?.trim() || process.env["SIGNER_PUBLIC_KEY"]?.trim() || null;
+   if (executionDomain.length === 0 || executionDomain.length > 80) {
+     throw new Error("execution domain is not configured");
+   }
+   if (cluster.length === 0 || cluster.length > 80) {
+     throw new Error("execution cluster is not configured");
+   }
+-  return { executionDomain, cluster };
++  if (account !== null && account.length > 64) {
++    throw new Error("execution account is not configured");
++  }
++  return { executionDomain, cluster, account };
+ }
+ 
+ export function exposureKey(input: {
+diff --git a/packages/core/src/execution/packet34.acceptance.test.ts b/packages/core/src/execution/packet34.acceptance.test.ts
+index 233bb50..a4d9bfd 100644
+--- a/packages/core/src/execution/packet34.acceptance.test.ts
++++ b/packages/core/src/execution/packet34.acceptance.test.ts
+@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
+ import { comparisonOutcome, inFrozenComparison, primaryReport } from "../evaluation/primary.js";
+ import { issueAuthorization, MemoryAuthorizationStore, authorizeIntent } from "./authorizer.js";
+ import { competeAuthorization, nextAuthorization } from "./authorizationLifecycle.js";
+-import { entryClock, entryTiming } from "./entryWindow.js";
++import { entryClock, entryTiming, ENTRY_DUE_MS } from "./entryWindow.js";
+ import { fenceExit, EXIT_LEASE_MS, type ExitClaim } from "./exitLease.js";
+ import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
+ import { accountFromLabel, hashMessage } from "./message.js";
+@@ -122,7 +122,7 @@ describe("immutable entry deadline", () => {
+ describe("authorization lifecycle", () => {
+   it("records a durable refusal and then allows one recovered attempt", async () => {
+     const store = new MemoryAuthorizationStore(control);
+-    store.setEnrollment("intent-1", 1_000);
++    store.setEnrollment("intent-1", 1_000 - ENTRY_DUE_MS);
+     const wallet = encodeBase58(accountFromLabel("wallet"));
+     const request = {
+       intentId: "intent-1",
+@@ -174,7 +174,7 @@ describe("authorization lifecycle", () => {
+ 
+   it("lets cancellation and consumption beat each other, and retries an unknown response in place", async () => {
+     const store = new MemoryAuthorizationStore(control);
+-    store.setEnrollment("intent-2", 1_000);
++    store.setEnrollment("intent-2", 1_000 - ENTRY_DUE_MS);
+     const wallet = encodeBase58(accountFromLabel("wallet"));
+     const issued = await authorizeIntent(store, {
+       intentId: "intent-2",
+@@ -241,7 +241,7 @@ describe("authorization lifecycle", () => {
+ 
+   it("reconciles a signature instead of replacing it, and expires on lastValidBlockHeight", async () => {
+     const store = new MemoryAuthorizationStore(control);
+-    store.setEnrollment("intent-3", 1_000);
++    store.setEnrollment("intent-3", 1_000 - ENTRY_DUE_MS);
+     const wallet = encodeBase58(accountFromLabel("wallet"));
+     const issued = await authorizeIntent(store, {
+       intentId: "intent-3",
+@@ -291,7 +291,7 @@ describe("authorization lifecycle", () => {
+     );
+ 
+     const expiring = new MemoryAuthorizationStore(control);
+-    expiring.setEnrollment("intent-4", 1_000);
++    expiring.setEnrollment("intent-4", 1_000 - ENTRY_DUE_MS);
+     const open = await authorizeIntent(expiring, {
+       intentId: "intent-4",
+       mint: "mint-a",
+diff --git a/packages/core/src/execution/packet34.integration.test.ts b/packages/core/src/execution/packet34.integration.test.ts
+index 332c2c2..1a7d643 100644
+--- a/packages/core/src/execution/packet34.integration.test.ts
++++ b/packages/core/src/execution/packet34.integration.test.ts
+@@ -237,7 +237,7 @@ describe.skipIf(!databaseUrl)("packet 34 durable rules", () => {
+     await db.query(
+       `insert into frozen_enrollment
+          (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
+-       values ('packet-auth','mint-a','wallet','post_graduation', now(), now() + interval '180 seconds',
++       values ('packet-auth','mint-a','wallet','post_graduation', now() - interval '185 seconds', now() - interval '5 seconds',
+          to_timestamp(0), 'v3', '2026-11-28.3', true)`,
+     );
+     const store = createPostgresAuthorizationStore(db);
+diff --git a/packages/core/src/execution/packet36.integration.test.ts b/packages/core/src/execution/packet36.integration.test.ts
+index 8ea7dbe..aa11270 100644
+--- a/packages/core/src/execution/packet36.integration.test.ts
++++ b/packages/core/src/execution/packet36.integration.test.ts
+@@ -279,8 +279,8 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () =>
+       purpose: "entry",
+       txMessage: buyMessage(box.stack.wallet, MINTS[0] ?? ""),
+       wallet: box.stack.wallet,
+-      at: box.at(22).getTime(),
+-      entryDeadline: box.at(22).getTime() + 600_000,
++      at: box.at(195).getTime(),
++      entryDeadline: box.at(195).getTime() + 600_000,
+       reservationUsd: 5,
+     });
+     expect(second).toEqual({ ok: false, reason: "exposure_open" });
+@@ -367,7 +367,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () =>
+   it("does not let independent simulated portfolios block each other", async () => {
+     const box = await fresh("fomo_p36_portfolios");
+     const s = await stack(box.auth);
+-    const t0 = new Date();
++    const t0 = new Date(Date.now() - 185_000);
+     await enroll(box.db, "paper-a", MINTS[0] ?? "", t0);
+     await enroll(box.db, "paper-b", MINTS[0] ?? "", t0);
+     const alpha = createPostgresAuthorizationStore(box.auth, {
+@@ -379,7 +379,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () =>
+       purpose: "entry" as const,
+       txMessage: buyMessage(s.wallet, MINTS[0] ?? ""),
+       wallet: s.wallet,
+-      at: t0.getTime(),
++      at: Date.now(),
+       entryDeadline: 1,
+       reservationUsd: 5,
+     };
+@@ -402,7 +402,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () =>
+   it("lets two racing workers across runs create only one entry attempt", async () => {
+     const box = await fresh("fomo_p36_race");
+     const s = await stack(box.auth);
+-    const t0 = new Date();
++    const t0 = new Date(Date.now() - 185_000);
+     await enroll(box.db, "race-a", MINTS[0] ?? "", t0);
+     await enroll(box.db, "race-b", MINTS[0] ?? "", t0);
+     const request = {
+@@ -410,7 +410,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () =>
+       purpose: "entry" as const,
+       txMessage: buyMessage(s.wallet, MINTS[0] ?? ""),
+       wallet: s.wallet,
+-      at: t0.getTime(),
++      at: Date.now(),
+       entryDeadline: t0.getTime() + 600_000,
+       reservationUsd: 5,
+     };
+@@ -551,7 +551,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () =>
+     closers.push(() => new Promise((resolve) => server.close(() => resolve())));
+     const box = await fresh("fomo_p36_fees");
+     const s = await stack(box.auth);
+-    const t0 = new Date();
++    const t0 = new Date(Date.now() - 190_000);
+     await candidate(box.db, MINTS[0] ?? "", t0);
+     const funded = await runExecutorOnce(box.exec, {
+       now: new Date(t0.getTime() + 190_000),
+diff --git a/packages/core/src/execution/packet37.integration.test.ts b/packages/core/src/execution/packet37.integration.test.ts
+index 8f165dc..0f3dc1d 100644
+--- a/packages/core/src/execution/packet37.integration.test.ts
++++ b/packages/core/src/execution/packet37.integration.test.ts
+@@ -316,7 +316,11 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+       executionDomain: "escape",
+     });
+     // This authorizer is funded, so the ready flag is irrelevant and the domain stays the server's.
+-    await admitQualifiedCandidate(box.db, { mint: MINTS[0] ?? "", at: new Date() });
++    // Admitted 185 s ago, so the entry is inside its window (due at T0+180s).
++    await admitQualifiedCandidate(box.db, {
++      mint: MINTS[0] ?? "",
++      at: new Date(Date.now() - 185_000),
++    });
+     const opened = await openEntryRun(box.exec, MINTS[0] ?? "");
+     const issued = await post(`${authorizer.url}/authorize`, {
+       intentId: opened.runId,
+@@ -377,7 +381,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+     expect(stillHeld.rowCount).toBe(1);
+ 
+     const book = async (mint: string, event: string) => {
+-      const at = new Date();
++      const at = new Date(Date.now() - 185_000);
+       await admitQualifiedCandidate(box.db, { mint, at });
+       const run = await openEntryRun(box.exec, mint);
+       const result = await post(`${authorizer.url}/authorize`, {
+@@ -678,8 +682,12 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+        values ('hold-1', $1, 'simulated_holding', 20, now(), 'simulated:primary', 'solana', $2)`,
+       [mint, wallet],
+     );
++    // Exits follow the fixed 60-minute horizon from entry.
++    const exitAt = (): Date => new Date(Date.now() + 61 * 60_000);
++    const early = await runExecutorOnce(box.exec, { now: new Date(), clients });
++    expect(early.state).toBe("idle");
+     const mismatch = await runExecutorOnce(box.exec, {
+-      now: new Date(),
++      now: exitAt(),
+       clients,
+       executionDomain: "simulated:alpha",
+     });
+@@ -691,7 +699,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+     expect(noLeg.rowCount).toBe(0);
+ 
+     await reserveExitLeg(box.exec, "hold-1", 4, "exit-leg:hold-1:1");
+-    const first = await runExecutorOnce(box.exec, { now: new Date(), clients });
++    const first = await runExecutorOnce(box.exec, { now: exitAt(), clients });
+     expect(first.mint).toBe(mint);
+     expect(first.submit).toBe(false);
+     const firstSig = await box.db.query<{ signature: string; intent_id: string }>(
+@@ -708,7 +716,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+       key: "sim-4",
+     });
+     await reserveExitLeg(box.exec, "hold-1", 3, "exit-leg:hold-1:2");
+-    const second = await runExecutorOnce(box.exec, { now: new Date(), clients });
++    const second = await runExecutorOnce(box.exec, { now: exitAt(), clients });
+     expect(second.mint).toBe(mint);
+     expect(second.submit).toBe(false);
+     const sigs = await box.db.query<{ intent_id: string }>(
+@@ -745,10 +753,13 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+       getBalanceLamports: () => Promise.resolve(5_000_000),
+       getBalance: () => Promise.resolve({ lamports: 5_000_000, slot: 8 }),
+     };
++    // The authorizer's own clock decides when run B is due. The test moves it with the executor's.
++    let authNow: number | null = null;
+     const authorizer = await startAuthorizer({
+       token: "at",
+       store: createPostgresAuthorizationStore(box.auth),
+       feeFunding: funded,
++      now: () => authNow ?? Date.now(),
+     });
+     const signer = await startIsolatedSigner({
+       token: "st",
+@@ -831,10 +842,22 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+       (await box.db.query("select 1 from risk_authorization where intent_id = $1", [runB]))
+         .rowCount,
+     ).toBe(0);
++    // Before its due time the authorizer itself refuses run B, whatever the executor says.
++    const direct = await post(`${authorizer.url}/authorize`, {
++      intentId: runB,
++      mint,
++      purpose: "entry",
++      txMessageBase64: message,
++      wallet,
++      reservationUsd: 5,
++    });
++    expect(direct).toMatchObject({ ok: false, reason: "entry_not_due" });
++    authNow = t0B.getTime() + 190_000;
+     const entered = await runExecutorOnce(box.exec, {
+       now: new Date(t0B.getTime() + 190_000),
+       clients,
+     });
++    authNow = null;
+     expect(entered.state).toBe("submission_boundary_held");
+     expect(entered.submit).toBe(false);
+     const enrolled = await box.db.query<{ t0: Date }>(
+@@ -881,7 +904,8 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+     const firstLeg = await reserveExitLeg(box.exec, runB, 4, "exit-leg:run-b:1");
+     const retriedLeg = await reserveExitLeg(box.exec, runB, 4, "exit-leg:run-b:1");
+     expect(retriedLeg).toBe(firstLeg);
+-    const signedPartial = await runExecutorOnce(box.exec, { now: started, clients });
++    const exitDue = new Date(t0B.getTime() + 180_000 + 61 * 60_000);
++    const signedPartial = await runExecutorOnce(box.exec, { now: exitDue, clients });
+     expect(signedPartial.submit).toBe(false);
+     await expect(
+       settleSimulatedExit(box.exec, {
+@@ -908,7 +932,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+ 
+     const rest = await reserveExitLeg(box.exec, runB, 6, "exit-leg:run-b:2");
+     expect(await reserveExitLeg(box.exec, runB, 6, "exit-leg:run-b:9")).toBe(rest);
+-    const signedRest = await runExecutorOnce(box.exec, { now: started, clients });
++    const signedRest = await runExecutorOnce(box.exec, { now: exitDue, clients });
+     expect(signedRest.submit).toBe(false);
+     await quoteExit(box.db, box.exec, {
+       positionId: runB,
+diff --git a/packages/core/src/execution/rel012.gaps.integration.test.ts b/packages/core/src/execution/rel012.gaps.integration.test.ts
+index 56c06d3..af995a8 100644
+--- a/packages/core/src/execution/rel012.gaps.integration.test.ts
++++ b/packages/core/src/execution/rel012.gaps.integration.test.ts
+@@ -208,7 +208,7 @@ describe.skipIf(!databaseUrl)("REL-012 review gaps", () => {
+     await db.query("grant select, insert, update on risk_authorization to fomo_auth_gap");
+     await db.query("grant select on frozen_enrollment to fomo_auth_gap");
+     await db.query("grant select on risk_reservation_audit to fomo_auth_gap");
+-    const enrolledAt = new Date();
++    const enrolledAt = new Date(Date.now() - 185_000);
+     await db.query(
+       `insert into frozen_enrollment
+          (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
+diff --git a/packages/core/src/execution/rel012.integration.test.ts b/packages/core/src/execution/rel012.integration.test.ts
+index 0373f65..8d3dc80 100644
+--- a/packages/core/src/execution/rel012.integration.test.ts
++++ b/packages/core/src/execution/rel012.integration.test.ts
+@@ -306,7 +306,7 @@ describe.skipIf(!databaseUrl)("REL-012 corrections (packet 35)", () => {
+     const db = await fresh("fomo_rel012_lost");
+     const s = await stack(db);
+     try {
+-      const t0 = new Date(Date.now() - 1000);
++      const t0 = new Date(Date.now() - 191_000);
+       const at = (sec: number): Date => new Date(t0.getTime() + sec * 1000);
+       // Lost response inside the window: the retry records the same signature, keeps the reservation.
+       const run = await candidate(db, LOST[0] ?? "", t0);
+diff --git a/packages/core/src/execution/rel014.integration.test.ts b/packages/core/src/execution/rel014.integration.test.ts
+index 6098b32..c6cdd34 100644
+--- a/packages/core/src/execution/rel014.integration.test.ts
++++ b/packages/core/src/execution/rel014.integration.test.ts
+@@ -121,6 +121,17 @@ describe.skipIf(!databaseUrl)("rel014 exposure integrity", () => {
+       "select reason from risk_reservation_backfill_report where reservation_id = 'legacy-unmapped'",
+     );
+     expect(report.rows[0]?.reason).toBe("no_authorization");
++    // Remediated by the operator: the next run succeeds and marks the report row resolved.
++    await db.query("update risk_reservation set account = $1 where id = 'legacy-unmapped'", [
++      WALLET,
++    ]);
++    await migrate(db);
++    const resolved = await db.query<{ open: string; done: string }>(
++      `select count(*) filter (where resolved_at is null)::text as open,
++              count(*) filter (where resolved_at is not null)::text as done
++       from risk_reservation_backfill_report`,
++    );
++    expect(resolved.rows[0]).toEqual({ open: "0", done: "1" });
+   });
+ 
+   it("allows only entry to simulated_holding as a reservation purpose change", async () => {
+diff --git a/packages/core/src/execution/rel015.integration.test.ts b/packages/core/src/execution/rel015.integration.test.ts
+index 6d07160..cb672f3 100644
+--- a/packages/core/src/execution/rel015.integration.test.ts
++++ b/packages/core/src/execution/rel015.integration.test.ts
+@@ -158,7 +158,7 @@ describe.skipIf(!databaseUrl)("rel015 settlement evidence and fee commitments",
+     });
+     closers.push(() => authorizer.close());
+     const mint = MINTS[0] ?? "";
+-    await admitQualifiedCandidate(box.db, { mint, at: new Date() });
++    await admitQualifiedCandidate(box.db, { mint, at: new Date(Date.now() - 185_000) });
+     const run = await openEntryRun(box.exec, mint);
+     const issued = (await post(`${authorizer.url}/authorize`, {
+       intentId: run.runId,
+@@ -233,7 +233,7 @@ describe.skipIf(!databaseUrl)("rel015 settlement evidence and fee commitments",
+     });
+     closers.push(() => signer.close());
+     const open = async (mint: string): Promise<{ runId: string; ok: boolean; signed: boolean }> => {
+-      await admitQualifiedCandidate(box.db, { mint, at: new Date() });
++      await admitQualifiedCandidate(box.db, { mint, at: new Date(Date.now() - 185_000) });
+       const run = await openEntryRun(box.exec, mint);
+       const message = Buffer.from(buyMessage(wallet, mint)).toString("base64");
+       const issued = await post(`${authorizer.url}/authorize`, {
+diff --git a/packages/core/src/execution/rel016.integration.test.ts b/packages/core/src/execution/rel016.integration.test.ts
+new file mode 100644
+index 0000000..df4461a
+--- /dev/null
++++ b/packages/core/src/execution/rel016.integration.test.ts
+@@ -0,0 +1,427 @@
++import { createPublicKey, generateKeyPairSync } from "node:crypto";
++import { readFileSync } from "node:fs";
++import path from "node:path";
++import { fileURLToPath } from "node:url";
++
++import { afterAll, describe, expect, it } from "vitest";
++import type pg from "pg";
++
++import { createPool, migrate } from "../index.js";
++import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
++import {
++  admitQualifiedCandidate,
++  recordSimulatedOutcome,
++  reserveExitLeg,
++  runExecutorOnce,
++  settleSimulatedOutcome,
++  type ExecutorClients,
++} from "../workflow/servicePass.js";
++import { accountFromLabel } from "./message.js";
++import { createPostgresAuthorizationStore, startAuthorizer } from "./authorizer.js";
++import { startIsolatedSigner } from "./signer.js";
++import { TOKEN_PROGRAM_ID } from "./pda.js";
++import { buildDryRunSwap } from "./swapReview.js";
++
++const databaseUrl = process.env["PHASEC_TEST_DATABASE_URL"];
++const AUTH_ROLE = "fomo_auth_r16";
++const EXEC_ROLE = "fomo_exec_r16";
++const WSOL = "So11111111111111111111111111111111111111112";
++const MINTS = [
++  "F5qb4aVp8uf3bqXdnqduMou1cpwSoHZPoWyUf1kHHpGf",
++  "4wxEz6jyNFrzMa5P6UaNLsX8ew6bHyEowHW6SvcK6HZ1",
++  "GSpJ2VBBbQQTbaw7fp1uXdEKphxrGD98bYmP1ZYfuN69",
++  encodeBase58(accountFromLabel("rel016-mint")),
++];
++
++function walletKey(): {
++  privateKey: ReturnType<typeof generateKeyPairSync>["privateKey"];
++  wallet: string;
++} {
++  const pair = generateKeyPairSync("ed25519");
++  const der = createPublicKey(pair.privateKey).export({ type: "spki", format: "der" });
++  return {
++    privateKey: pair.privateKey,
++    wallet: encodeBase58(new Uint8Array(der.subarray(der.length - 32))),
++  };
++}
++
++function buyMessage(wallet: string, mint: string): Uint8Array {
++  const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
++  return buildDryRunSwap({
++    wallet: decodeBase58(wallet),
++    inputMint: decodeBase58(WSOL),
++    outputMint: decodeBase58(mint),
++    inputTokenProgram: tokenProgram,
++    outputTokenProgram: tokenProgram,
++    inAmount: 1_000_000,
++    quotedOut: 1_000_000,
++    slippageBps: 50,
++    side: "buy",
++  });
++}
++
++function roleStatements(role: "fomo_auth" | "fomo_exec"): string[] {
++  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
++  const file = readFileSync(path.join(root, "infra/sql/fomo-product-roles.sql"), "utf8");
++  return file
++    .replace(/^--.*$/gm, "")
++    .split(";")
++    .map((statement) => statement.trim())
++    .filter((statement) => new RegExp(`\\b(TO|FROM) ${role}$`).test(statement));
++}
++
++async function post(url: string, body: unknown): Promise<{ ok: boolean; reason?: string }> {
++  const response = await fetch(url, {
++    method: "POST",
++    headers: { authorization: "Bearer at", "content-type": "application/json" },
++    body: JSON.stringify(body),
++  });
++  return response.json() as Promise<{ ok: boolean; reason?: string }>;
++}
++
++describe.skipIf(!databaseUrl)(
++  "rel016 entry schedule, trading account, exit legs and proceeds",
++  () => {
++    const admin = createPool(databaseUrl ?? "");
++    const pools: pg.Pool[] = [];
++    const databases: string[] = [];
++    const closers: Array<() => Promise<void>> = [];
++
++    afterAll(async () => {
++      for (const close of closers) await close();
++      for (const name of databases) {
++        const url = new URL(databaseUrl ?? "");
++        url.pathname = `/${name}`;
++        const db = createPool(url.toString());
++        await db.query(`drop owned by ${AUTH_ROLE}, ${EXEC_ROLE}`).catch(() => undefined);
++        await db.end();
++      }
++      for (const p of pools) await p.end();
++      await admin.query(`drop role if exists ${AUTH_ROLE}`).catch(() => undefined);
++      await admin.query(`drop role if exists ${EXEC_ROLE}`).catch(() => undefined);
++      await admin.end();
++    });
++
++    async function fresh(name: string): Promise<{ db: pg.Pool; exec: pg.Pool; auth: pg.Pool }> {
++      for (const role of [AUTH_ROLE, EXEC_ROLE]) {
++        await admin.query(`
++        do $$ begin
++          if not exists (select 1 from pg_roles where rolname = '${role}') then
++            create role ${role} login password 'password1';
++          end if;
++        end $$
++      `);
++      }
++      await admin.query(
++        `select pg_terminate_backend(pid) from pg_stat_activity where datname = $1 and pid <> pg_backend_pid()`,
++        [name],
++      );
++      await admin.query(`drop database if exists ${name}`);
++      await admin.query(`create database ${name}`);
++      databases.push(name);
++      const url = new URL(databaseUrl ?? "");
++      url.pathname = `/${name}`;
++      const db = createPool(url.toString());
++      pools.push(db);
++      await migrate(db);
++      await db.query(
++        "update risk_control set mode = 'open', bankroll = 1000, exit_reserve = 5, max_fee = 1000000000 where id = 1",
++      );
++      await db.query(`grant connect on database ${name} to ${AUTH_ROLE}, ${EXEC_ROLE}`);
++      await db.query(`grant usage on schema public to ${AUTH_ROLE}, ${EXEC_ROLE}`);
++      for (const role of ["fomo_auth", "fomo_exec"] as const) {
++        const renamed = role === "fomo_auth" ? AUTH_ROLE : EXEC_ROLE;
++        for (const statement of roleStatements(role)) {
++          await db.query(statement.replaceAll(role, renamed));
++        }
++      }
++      const authUrl = new URL(url.toString());
++      authUrl.username = AUTH_ROLE;
++      authUrl.password = "password1";
++      const execUrl = new URL(url.toString());
++      execUrl.username = EXEC_ROLE;
++      execUrl.password = "password1";
++      const auth = createPool(authUrl.toString());
++      const exec = createPool(execUrl.toString());
++      pools.push(auth, exec);
++      return { db, exec, auth };
++    }
++
++    async function holding(
++      db: pg.Pool,
++      input: { id: string; mint: string; wallet: string; quantity: number; t0?: Date },
++    ): Promise<void> {
++      await db.query(
++        `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
++       values ($1, $2, 'simulated_holding', 5, now(), $3)`,
++        [input.id, input.mint, input.wallet],
++      );
++      await db.query(
++        `insert into owner_position (mint, reserved, observed_at, holding, quantity)
++       values ($1, 0, now(), 'simulated', $2)`,
++        [input.mint, input.quantity],
++      );
++      if (input.t0) {
++        await db.query(
++          `insert into frozen_enrollment
++           (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
++         values ($1, $2, 'wallet', 'post_graduation', $3, $3::timestamptz + interval '180 seconds',
++                 $3::timestamptz + interval '240 seconds', 'v3', '2026-11-28.3', true)`,
++          [input.id, input.mint, input.t0],
++        );
++      }
++    }
++
++    async function signedAuthorization(
++      db: pg.Pool,
++      input: { intentId: string; reservationId: string; wallet: string; signature: string },
++    ): Promise<void> {
++      await db.query(
++        `insert into risk_authorization
++         (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at,
++          created_at, signature, signer_status)
++       values ($1, $2, $3, $4, 'fixture', 0, 0.01, now() + interval '1 minute', now(), $5, 'signed')`,
++        [
++          input.intentId,
++          input.reservationId,
++          `hash-${input.intentId}`,
++          input.wallet,
++          input.signature,
++        ],
++      );
++    }
++
++    async function quote(
++      db: pg.Pool,
++      input: { id: string; position: string; leg: string; quantity: number; proceeds: number },
++    ): Promise<{ outcomeId: string } | { unresolved: string }> {
++      const now = new Date();
++      return recordSimulatedOutcome(db, {
++        outcomeId: input.id,
++        positionId: input.position,
++        legId: input.leg,
++        domain: "simulated:primary",
++        chain: "solana",
++        account: "fixture",
++        quote: {
++          quantity: input.quantity,
++          proceeds: input.proceeds,
++          fee: 1,
++          observedAt: now,
++          expiresAt: new Date(now.getTime() + 60_000),
++          route: "fixture",
++          modelVersion: "sim-1",
++        },
++        now,
++      });
++    }
++
++    it("refuses an entry before its due time and one for another trading account, writing nothing", async () => {
++      const box = await fresh("fomo_r16_schedule");
++      const { wallet } = walletKey();
++      const other = walletKey().wallet;
++      const mint = MINTS[0] ?? "";
++      const authorizer = await startAuthorizer({
++        token: "at",
++        store: createPostgresAuthorizationStore(box.auth, { account: wallet }),
++      });
++      closers.push(() => authorizer.close());
++      const qualify = (run: string, at: Date) =>
++        box.db.query(
++          "select qualify_run($1, 'solana', $2, $3, '2026-11-28.3', 'post_graduation')",
++          [run, mint, at],
++        );
++      await qualify("run-early", new Date(Date.now() - 20_000));
++      const early = await post(`${authorizer.url}/authorize`, {
++        intentId: "run-early",
++        mint,
++        purpose: "entry",
++        txMessageBase64: Buffer.from(buyMessage(wallet, mint)).toString("base64"),
++        wallet,
++        reservationUsd: 5,
++      });
++      expect(early).toMatchObject({ ok: false, reason: "entry_not_due" });
++      await qualify("run-other", new Date(Date.now() - 190_000));
++      const foreign = await post(`${authorizer.url}/authorize`, {
++        intentId: "run-other",
++        mint,
++        purpose: "entry",
++        txMessageBase64: Buffer.from(buyMessage(other, mint)).toString("base64"),
++        wallet: other,
++        reservationUsd: 5,
++        configuredAccount: other,
++      });
++      expect(foreign).toMatchObject({ ok: false, reason: "account_mismatch" });
++      expect((await box.db.query("select 1 from risk_reservation")).rowCount).toBe(0);
++      expect((await box.db.query("select 1 from risk_authorization")).rowCount).toBe(0);
++      const due = await post(`${authorizer.url}/authorize`, {
++        intentId: "run-other",
++        mint,
++        purpose: "entry",
++        txMessageBase64: Buffer.from(buyMessage(wallet, mint)).toString("base64"),
++        wallet,
++        reservationUsd: 5,
++      });
++      expect(due).toMatchObject({ ok: true });
++    });
++
++    it("settles each exit leg once, only from this position's signed exit, and keeps proceeds out of executor rows", async () => {
++      const box = await fresh("fomo_r16_legs");
++      const { wallet } = walletKey();
++      const mint = MINTS[1] ?? "";
++      await holding(box.db, { id: "pos-1", mint, wallet, quantity: 10 });
++      await signedAuthorization(box.db, {
++        intentId: "pos-1",
++        reservationId: "pos-1",
++        wallet,
++        signature: "sig-entry",
++      });
++      // The entry's signed authorization cannot be borrowed as an exit leg.
++      await expect(reserveExitLeg(box.exec, "pos-1", 10, "pos-1")).rejects.toThrow(/belong/);
++      await expect(reserveExitLeg(box.exec, "pos-1", 10, "exit-leg:pos-1:")).rejects.toThrow(
++        /belong/,
++      );
++      const leg = await reserveExitLeg(box.exec, "pos-1", 4);
++      expect(leg).toBe("exit-leg:pos-1:1");
++      await box.db.query(
++        "insert into risk_reservation (id, mint, purpose, amount, created_at, account) values ($1, $2, 'exit', 0, now(), $3)",
++        [leg, mint, wallet],
++      );
++      await signedAuthorization(box.db, {
++        intentId: leg,
++        reservationId: leg,
++        wallet,
++        signature: "sig-exit-1",
++      });
++      const first = await quote(box.db, {
++        id: "o-1",
++        position: "pos-1",
++        leg,
++        quantity: 4,
++        proceeds: 8,
++      });
++      expect(first).toEqual({ outcomeId: "o-1" });
++      expect(await settleSimulatedOutcome(box.exec, "o-1")).toBe(true);
++      // A second quote delivered for the same leg is not a second sale.
++      expect(
++        await quote(box.db, { id: "o-2", position: "pos-1", leg, quantity: 4, proceeds: 8 }),
++      ).toEqual({
++        unresolved: "quantity",
++      });
++      expect(await settleSimulatedOutcome(box.exec, "o-2")).toBe(false);
++      const position = await box.db.query<{ quantity: number }>(
++        "select quantity::float as quantity from owner_position where mint = $1",
++        [mint],
++      );
++      expect(position.rows[0]?.quantity).toBe(6);
++      // A leg whose signed authorization is not an exit does not settle.
++      const second = await reserveExitLeg(box.exec, "pos-1", 6);
++      await signedAuthorization(box.db, {
++        intentId: second,
++        reservationId: "pos-1",
++        wallet,
++        signature: "sig-not-exit",
++      });
++      expect(
++        await quote(box.db, {
++          id: "o-3",
++          position: "pos-1",
++          leg: second,
++          quantity: 6,
++          proceeds: 50,
++        }),
++      ).toEqual({
++        outcomeId: "o-3",
++      });
++      await expect(settleSimulatedOutcome(box.exec, "o-3")).rejects.toThrow(/signed exit leg/);
++      const proceeds = await box.db.query<{ total: number }>(
++        "select coalesce(sum(amount), 0)::float as total from cash_entry where kind = 'proceeds'",
++      );
++      expect(proceeds.rows[0]?.total).toBe(8);
++      const insert = (kind: string, amount: number) =>
++        box.exec.query(
++          `insert into cash_entry (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
++         values ('pos-1', 'pos-1', $1, $2, $3, 'executor row', 'simulated', now())`,
++          [`row-${kind}-${amount}`, kind, amount],
++        );
++      await expect(insert("proceeds", 1_000_000)).rejects.toThrow(/settled quote outcome/);
++      await expect(insert("fee", -5)).rejects.toThrow(/settled quote outcome/);
++      await insert("fee", 1);
++    });
++
++    it("exits a simulated holding at the fixed horizon and does not let a signed leg hold up entries", async () => {
++      const box = await fresh("fomo_r16_horizon");
++      const { wallet, privateKey } = walletKey();
++      const authorizer = await startAuthorizer({
++        token: "at",
++        store: createPostgresAuthorizationStore(box.auth),
++        feeFunding: {
++          getBalanceLamports: () => Promise.resolve(5_000_000),
++          getBalance: () => Promise.resolve({ lamports: 5_000_000, slot: 8 }),
++        },
++      });
++      const signer = await startIsolatedSigner({
++        token: "st",
++        authorizerUrl: authorizer.url,
++        authorizerToken: "at",
++        privateKey,
++        signerWallet: wallet,
++        resolver: { load: () => Promise.resolve(null) },
++      });
++      closers.push(async () => {
++        await signer.close();
++        await authorizer.close();
++      });
++      const clients: ExecutorClients = {
++        signerWallet: wallet,
++        authorize: async (input) =>
++          (await post(`${authorizer.url}/authorize`, input)) as
++            { ok: true; txHash: string } | { ok: false; reason: string },
++        sign: async (input) => {
++          const response = await fetch(`${signer.url}/sign`, {
++            method: "POST",
++            headers: { authorization: "Bearer st", "content-type": "application/json" },
++            body: JSON.stringify(input),
++          });
++          return response.json() as Promise<{
++            ok: boolean;
++            signature: string | null;
++            reason: string;
++            submit: false;
++          }>;
++        },
++        cancel: async (intentId) =>
++          (await post(`${authorizer.url}/cancel`, { intentId })) as { ok: boolean },
++      };
++      const held = MINTS[2] ?? "";
++      const fresh2 = MINTS[3] ?? "";
++      const legs = async () =>
++        (
++          await box.db.query<{ id: string }>("select id from exit_leg order by recorded_at")
++        ).rows.map((row) => row.id);
++      // Entered 10 minutes ago: not due to exit.
++      await holding(box.db, {
++        id: "pos-young",
++        mint: held,
++        wallet,
++        quantity: 10,
++        t0: new Date(Date.now() - 600_000),
++      });
++      await runExecutorOnce(box.exec, { now: new Date(), clients });
++      expect(await legs()).toEqual([]);
++      const later = new Date(Date.now() + 61 * 60_000);
++      await runExecutorOnce(box.exec, { now: later, clients });
++      expect(await legs()).toEqual(["exit-leg:pos-young:1"]);
++      const signed = await box.db.query(
++        "select 1 from risk_authorization where intent_id = 'exit-leg:pos-young:1' and signature is not null",
++      );
++      expect(signed.rowCount).toBe(1);
++      // The signed leg waits for its quote. The next entry is worked on the next pass.
++      await admitQualifiedCandidate(box.db, { mint: fresh2, at: new Date(Date.now() - 185_000) });
++      const next = await runExecutorOnce(box.exec, { now: new Date(), clients });
++      expect(next.mint).toBe(fresh2);
++      expect(next.state).toBe("submission_boundary_held");
++      expect(await legs()).toEqual(["exit-leg:pos-young:1"]);
++    });
++  },
++);
+diff --git a/packages/core/src/execution/signer.test.ts b/packages/core/src/execution/signer.test.ts
+index cdcde4d..3cac95d 100644
+--- a/packages/core/src/execution/signer.test.ts
++++ b/packages/core/src/execution/signer.test.ts
+@@ -7,6 +7,7 @@ import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
+ import { TOKEN_PROGRAM_ID } from "./pda.js";
+ import { buildDryRunSwap } from "./swapReview.js";
+ import { signAuthorizedMessage, startIsolatedSigner } from "./signer.js";
++import { ENTRY_DUE_MS } from "./entryWindow.js";
+ 
+ const control = { mode: "open" as const, bankroll: 20, exitReserve: 5, maxFee: 1 };
+ 
+@@ -37,7 +38,7 @@ describe("isolated signer", () => {
+       side: "buy",
+     });
+     const store = new MemoryAuthorizationStore(control);
+-    store.setEnrollment("intent-1", Date.now());
++    store.setEnrollment("intent-1", Date.now() - ENTRY_DUE_MS);
+     const issued = await authorizeIntent(store, {
+       intentId: "intent-1",
+       mint: "mint-a",
+@@ -172,7 +173,7 @@ describe("isolated signer", () => {
+       side: "buy",
+     });
+     const store = new MemoryAuthorizationStore(control);
+-    store.setEnrollment("crash-consume", Date.now());
++    store.setEnrollment("crash-consume", Date.now() - ENTRY_DUE_MS);
+     const issued = await authorizeIntent(store, {
+       intentId: "crash-consume",
+       mint: "mint-a",
+@@ -223,7 +224,7 @@ describe("isolated signer", () => {
+       side: "buy",
+     });
+     const store = new MemoryAuthorizationStore(control);
+-    store.setEnrollment("crash-persist", Date.now());
++    store.setEnrollment("crash-persist", Date.now() - ENTRY_DUE_MS);
+     const issued = await authorizeIntent(store, {
+       intentId: "crash-persist",
+       mint: "mint-a",
+diff --git a/packages/core/src/workflow/servicePass.ts b/packages/core/src/workflow/servicePass.ts
+index 4c7823f..8be5b44 100644
+--- a/packages/core/src/workflow/servicePass.ts
++++ b/packages/core/src/workflow/servicePass.ts
+@@ -218,7 +218,7 @@ export async function runExecutorOnce(
+     }
+   }
+   if (mode !== "signing_halt") {
+-    const simulatedExit = await nextSimulatedExit(pool, workerId);
++    const simulatedExit = await nextSimulatedExit(pool, workerId, input.now);
+     if (simulatedExit) {
+       const exitLease = await claimExitLease(pool, simulatedExit.runId, workerId);
+       if (exitLease.ok) {
+@@ -1138,6 +1138,7 @@ async function boundaryFunding(
+ async function nextSimulatedExit(
+   pool: pg.Pool,
+   workerId: string,
++  now: Date,
+ ): Promise<{
+   mint: string;
+   runId: string;
+@@ -1167,9 +1168,24 @@ async function nextSimulatedExit(
+            and cl.worker_id is not null and cl.worker_id <> $1
+            and cl.leased_until > now() and cl.signature is null
+        )
++       -- The primary policy exits at a fixed horizon after entry, not as soon as the holding exists.
++       and coalesce(
++         (select e.entry_due from frozen_enrollment e where e.id = r.id),
++         (select min(c.recorded_at) from cash_entry c where c.intent_id = r.id and c.kind = 'fill'),
++         r.created_at
++       ) + ($2::double precision * interval '1 millisecond') <= $3
++       -- A signed leg waits for its quote outcome. It is not signed again, and it does not hold
++       -- up entries or other exits.
++       and not exists (
++         select 1 from exit_leg leg
++         join risk_authorization a on a.intent_id = leg.id
++         where leg.position_id = r.id
++           and leg.state in ('reserved', 'signed')
++           and a.signature is not null
++       )
+      order by p.observed_at asc
+      limit 1`,
+-    [workerId],
++    [workerId, EXPERIMENT_PROTOCOL.horizonMs, now],
+   );
+   const row = open.rows[0];
+   if (!row) return null;
+diff --git a/scripts/ci-compose-gates.sh b/scripts/ci-compose-gates.sh
+index 35a1c4f..8e2d2b2 100755
+--- a/scripts/ci-compose-gates.sh
++++ b/scripts/ci-compose-gates.sh
+@@ -307,6 +307,7 @@ compose --profile paper run -d --name fomo-ci-executor --no-deps --entrypoint no
+ docker run -d --name fomo-ci-authorizer --network container:fomo-ci-executor --entrypoint node \
+   -e DATABASE_URL=postgres://fomo_auth:password1@postgres:5432/fomo \
+   -e AUTHORIZER_TOKEN=ci-authorizer-token \
++  -e SIGNER_PUBLIC_KEY=99Fj2XCzfnUfeVwUJsirvcuNpiMw7HKe54nu4zsPye9j \
+   -e SOLANA_RPC_URL=http://fomo-ci-fee:8792/ \
+   "$image" apps/ingestor/dist/authorizer.js
+ docker run -d --name fomo-ci-signer --network container:fomo-ci-executor --entrypoint node \
+diff --git a/scripts/run-packaged-acceptance.sh b/scripts/run-packaged-acceptance.sh
+index 2819361..e88ea70 100755
+--- a/scripts/run-packaged-acceptance.sh
++++ b/scripts/run-packaged-acceptance.sh
+@@ -136,7 +136,7 @@ const services = [
+   ["ingestor", ["node", "apps/ingestor/dist/main.js"], "fomo_ingest", "database and Helius; no signer seed", "configuration error without those secrets"],
+   ["migrate", ["node", "apps/ingestor/dist/migrate.js"], "database owner", "database owner password", "36 migrations ending at 036_startup_halt"],
+   ["executor", ["node", "apps/ingestor/dist/serviceLoop.js", "executor"], "fomo_exec", "SIGNER_URL and AUTHORIZER_URL; no signer seed", "refused without signer and authorizer urls"],
+-  ["authorizer", ["node", "apps/ingestor/dist/authorizer.js"], "fomo_auth", "AUTHORIZER_TOKEN and database", "refused without its token"],
++  ["authorizer", ["node", "apps/ingestor/dist/authorizer.js"], "fomo_auth", "AUTHORIZER_TOKEN, database and SIGNER_PUBLIC_KEY", "refused without its token"],
+   ["signer", ["node", "apps/ingestor/dist/signer.js"], "no database login", "SIGNER_MODE=test and SIGNER_TOKEN", "refused unless SIGNER_MODE is test"],
+   ["reconcile", ["node", "apps/ingestor/dist/serviceLoop.js", "reconcile"], "fomo_exec", "database", "unknown kind is refused; reconcile is a known kind"],
+   ["history", ["node", "apps/ingestor/dist/serviceLoop.js", "history"], "fomo_ingest", "database", "packaged serviceLoop.js is present"],
+-- 
+2.47.3
+

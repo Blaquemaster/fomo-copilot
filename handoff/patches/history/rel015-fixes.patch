@@ -1,0 +1,813 @@
+From b8ff07af941609f24a8b8ca7240b9e1e56a03a53 Mon Sep 17 00:00:00 2001
+From: Grok Bot <grok-bot@local>
+Date: Sat, 5 Dec 2026 13:36:19 -0500
+Subject: [PATCH] Bind simulated settlement to signed records and count
+ realized cash in the authorizer
+
+- A simulated holding needs a signed entry authorization (signature recorded by the
+  authorizer from the signer); executor-written fill rows alone no longer convert or
+  release an uncertain entry. settleSimulatedFills skips unsigned entries.
+- apply_simulated_settlement requires the signed exit authorization for the mint and
+  takes its signature as the event id; it records proceeds and fee in the audit row.
+- The Postgres authorization store counts committed cash as open reservations plus the
+  cost of fully settled holdings less net settled proceeds, read from the settlement
+  audit (fomo_auth gets SELECT on risk_reservation_audit). The authorizer now enforces
+  the 980/992/1008/986 figures itself.
+- Consume-time fee recheck no longer counts the grant's own commitment twice, and a
+  simulated holding no longer holds a fee commitment.
+- Tests: fixtures record the signer's signature; packet37 drives a real signer and
+  signed exits and asserts the authorizer's spendable; new rel015 tests.
+---
+ infra/sql/fomo-product-roles.sql              |   4 +
+ packages/core/src/db/ingest.ts                |  32 +-
+ packages/core/src/execution/authorizer.ts     |  33 ++-
+ .../execution/packet36.integration.test.ts    |   5 +
+ .../execution/packet37.integration.test.ts    |  90 +++++-
+ .../src/execution/rel008.integration.test.ts  |   8 +
+ .../src/execution/rel010.integration.test.ts  |   7 +
+ .../execution/rel012.gaps.integration.test.ts |   1 +
+ .../src/execution/rel013.integration.test.ts  |   7 +
+ .../src/execution/rel014.integration.test.ts  |  13 +
+ .../src/execution/rel015.integration.test.ts  | 278 ++++++++++++++++++
+ packages/core/src/workflow/servicePass.ts     |  14 +-
+ 12 files changed, 475 insertions(+), 17 deletions(-)
+ create mode 100644 packages/core/src/execution/rel015.integration.test.ts
+
+diff --git a/infra/sql/fomo-product-roles.sql b/infra/sql/fomo-product-roles.sql
+index 0c601cb..ddbd2f6 100644
+--- a/infra/sql/fomo-product-roles.sql
++++ b/infra/sql/fomo-product-roles.sql
+@@ -150,6 +150,10 @@ GRANT SELECT ON TABLE
+ GRANT SELECT ON TABLE risk_control TO fomo_auth;
+ REVOKE SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLE frozen_enrollment FROM fomo_auth;
+ GRANT SELECT (id, t0) ON TABLE frozen_enrollment TO fomo_auth;
++-- Spendable cash counts settled simulated exits from the settlement audit, which only the
++-- settlement function writes. It does not read executor-written cash rows.
++GRANT SELECT ON TABLE risk_reservation_audit TO fomo_auth;
++REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE risk_reservation_audit FROM fomo_auth;
+ GRANT SELECT, INSERT ON TABLE risk_reservation TO fomo_auth;
+ GRANT SELECT, INSERT, UPDATE ON TABLE risk_authorization TO fomo_auth;
+ REVOKE DELETE, TRUNCATE ON TABLE risk_reservation, risk_authorization FROM fomo_auth;
+diff --git a/packages/core/src/db/ingest.ts b/packages/core/src/db/ingest.ts
+index c63fe94..eeeeba1 100644
+--- a/packages/core/src/db/ingest.ts
++++ b/packages/core/src/db/ingest.ts
+@@ -1348,6 +1348,14 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+         recorded_at timestamptz not null default now()
+       )
+     `);
++    // The authorizer reads realized simulated cash from these columns, written only by
++    // apply_simulated_settlement. cash_entry is executor-writable and is not a funding source.
++    await client.query(
++      "alter table risk_reservation_audit add column if not exists proceeds double precision not null default 0",
++    );
++    await client.query(
++      "alter table risk_reservation_audit add column if not exists fee double precision not null default 0",
++    );
+     await client.query(`
+       create table if not exists risk_reservation_backfill_report (
+         reservation_id text primary key,
+@@ -1446,6 +1454,15 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+             raise exception 'uncertain submission cannot be settled'
+               using errcode = '42501';
+           end if;
++          -- The fill row and the inventory are executor-written. The signature is recorded by
++          -- the authorizer from the signer, so an entry that was never signed stays an entry.
++          if not exists (
++            select 1 from risk_authorization a
++            where a.intent_id = old.id and a.signature is not null
++          ) then
++            raise exception 'simulated holding requires a signed entry'
++              using errcode = '42501';
++          end if;
+         end if;
+         return new;
+       end
+@@ -1584,6 +1601,14 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+         if not found then
+           raise exception 'no simulated holding to settle' using errcode = '42501';
+         end if;
++        -- A settlement names the signed exit it settles. The signature is authorizer-recorded,
++        -- so the executor cannot settle (and release) a holding nobody signed an exit for.
++        if not exists (
++          select 1 from risk_authorization a
++          where a.intent_id = 'exit:' || rec.mint and a.signature is not null and a.signature = p_event
++        ) then
++          raise exception 'settlement requires the signed exit for this holding' using errcode = '42501';
++        end if;
+         select quantity, holding into qty, hold from owner_position where mint = rec.mint for update;
+         if hold is distinct from 'simulated' or qty is null or qty < p_quantity then
+           raise exception 'inventory does not cover the settlement' using errcode = '42501';
+@@ -1597,11 +1622,12 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+         set quantity = quantity - p_quantity, observed_at = now()
+         where mint = rec.mint and holding = 'simulated';
+         insert into risk_reservation_audit
+-          (reservation_id, mint, purpose, amount, execution_domain, cluster, account, transition, detail)
++          (reservation_id, mint, purpose, amount, execution_domain, cluster, account, transition, detail,
++           proceeds, fee)
+         values (
+           rec.id, rec.mint, rec.purpose, rec.amount, rec.execution_domain, rec.cluster, rec.account,
+           case when qty = p_quantity then 'settled_exit' else 'partial_exit' end,
+-          p_event
++          p_event, p_proceeds, p_fee
+         );
+         if qty = p_quantity then
+           delete from risk_reservation where id = p_intent and purpose = 'simulated_holding';
+@@ -1673,6 +1699,8 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+         if exists (select 1 from pg_roles where rolname = 'fomo_auth') then
+           execute 'revoke select, insert, update, delete, truncate on table frozen_enrollment from fomo_auth';
+           execute 'grant select (id, t0) on table frozen_enrollment to fomo_auth';
++          execute 'grant select on table risk_reservation_audit to fomo_auth';
++          execute 'revoke insert, update, delete, truncate on table risk_reservation_audit from fomo_auth';
+         end if;
+         if exists (select 1 from pg_roles where rolname = 'fomo_report') then
+           execute 'grant select on table frozen_enrollment to fomo_report';
+diff --git a/packages/core/src/execution/authorizer.ts b/packages/core/src/execution/authorizer.ts
+index 38cb9ea..15ed1e7 100644
+--- a/packages/core/src/execution/authorizer.ts
++++ b/packages/core/src/execution/authorizer.ts
+@@ -577,10 +577,21 @@ export function createPostgresAuthorizationStore(
+       }
+     },
+     async reservedTotal(excludeIntentId) {
++      // Committed cash in this domain: open reservations, plus the cost of holdings that were
++      // fully sold, less the net proceeds of every settled exit. The settled figures come from
++      // the settlement audit, which only apply_simulated_settlement writes.
+       const result = await pool.query<{ total: string }>(
+-        `select coalesce(sum(amount), 0)::text as total from risk_reservation
+-         where execution_domain = $1 and cluster = $2
+-           and ($3::text is null or id <> $3)`,
++        `select (
++           coalesce((select sum(amount) from risk_reservation
++                     where execution_domain = $1 and cluster = $2
++                       and ($3::text is null or id <> $3)), 0)
++         + coalesce((select sum(amount) from risk_reservation_audit
++                     where execution_domain = $1 and cluster = $2
++                       and transition = 'settled_exit'), 0)
++         - coalesce((select sum(proceeds - fee) from risk_reservation_audit
++                     where execution_domain = $1 and cluster = $2
++                       and transition in ('settled_exit', 'partial_exit')), 0)
++         )::text as total`,
+         [executionDomain, cluster, excludeIntentId ?? null],
+       );
+       return Number(result.rows[0]?.total ?? "0");
+@@ -836,7 +847,11 @@ export function createPostgresAuthorizationStore(
+            and a.invalidated_at is null
+            and a.fee_commit_lamports is not null
+            and ($2 = '' or a.intent_id <> $2)
+-           and exists (select 1 from risk_reservation r where r.id = a.intent_id)`,
++           -- A simulated holding's entry was never broadcast, so its fee is not outstanding.
++           and exists (
++             select 1 from risk_reservation r
++             where r.id = a.intent_id and r.purpose <> 'simulated_holding'
++           )`,
+         [wallet, exceptIntentId],
+       );
+       return Number(result.rows[0]?.total ?? "0");
+@@ -984,7 +999,15 @@ async function handleAuthorizer(
+     if (feeFunding && parsed.replay !== true) {
+       const commitment = await store.feeCommitment?.(parsed.intentId);
+       if (commitment && commitment.commitLamports > 0) {
+-        const again = await assessFeeFunding(feeFunding, store, commitment.wallet, "", now());
++        // Same requirement as at authorization: this grant's own commitment plus the other open
++        // commitments for the payer. Counting this grant among the "others" would ask twice.
++        const again = await assessFeeFunding(
++          feeFunding,
++          store,
++          commitment.wallet,
++          parsed.intentId,
++          now(),
++        );
+         if (!again.ok) {
+           json(response, 200, { ok: false, reason: again.reason });
+           return;
+diff --git a/packages/core/src/execution/packet36.integration.test.ts b/packages/core/src/execution/packet36.integration.test.ts
+index afdfac5..ca28632 100644
+--- a/packages/core/src/execution/packet36.integration.test.ts
++++ b/packages/core/src/execution/packet36.integration.test.ts
+@@ -418,6 +418,11 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () =>
+       "select count(*)::text as n from risk_authorization",
+     );
+     expect(grants.rows[0]?.n).toBe("1");
++    // The signer records its signature through the authorizer; stand in for that here.
++    await box.db.query(
++      `update risk_authorization set signer_status = 'signed', signature = intent_id || ':sig'
++       where intent_id in (select id from risk_reservation where purpose = 'entry')`,
++    );
+     await box.db.query(
+       `insert into cash_entry
+          (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+diff --git a/packages/core/src/execution/packet37.integration.test.ts b/packages/core/src/execution/packet37.integration.test.ts
+index 67332b1..9949d57 100644
+--- a/packages/core/src/execution/packet37.integration.test.ts
++++ b/packages/core/src/execution/packet37.integration.test.ts
+@@ -25,6 +25,7 @@ import {
+   startAuthorizer,
+ } from "./authorizer.js";
+ import { serviceExposureConfig } from "./exposure.js";
++import { startIsolatedSigner } from "./signer.js";
+ import { TOKEN_PROGRAM_ID } from "./pda.js";
+ import { buildDryRunSwap } from "./swapReview.js";
+ 
+@@ -66,6 +67,21 @@ function buyMessage(wallet: string, mint: string): Uint8Array {
+   });
+ }
+ 
++function sellMessage(wallet: string, mint: string): Uint8Array {
++  const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
++  return buildDryRunSwap({
++    wallet: decodeBase58(wallet),
++    inputMint: decodeBase58(mint),
++    outputMint: decodeBase58(WSOL),
++    inputTokenProgram: tokenProgram,
++    outputTokenProgram: tokenProgram,
++    inAmount: 1_000_000,
++    quotedOut: 1_000_000,
++    slippageBps: 50,
++    side: "sell",
++  });
++}
++
+ function roleStatements(role: "fomo_auth" | "fomo_exec"): string[] {
+   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+   const file = readFileSync(path.join(root, "infra/sql/fomo-product-roles.sql"), "utf8");
+@@ -181,7 +197,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+ 
+   it("runs admission, funding, settlement, and a later enrollment under the shipped roles", async () => {
+     const box = await fresh("fomo_p37_life");
+-    const { wallet } = walletKey();
++    const { wallet, privateKey } = walletKey();
+     const funded = {
+       getBalanceLamports: () => Promise.resolve(5_000_000),
+       getBalance: () => Promise.resolve({ lamports: 5_000_000, slot: 9 }),
+@@ -196,6 +212,46 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+       feeFunding: funded,
+     });
+     closers.push(() => authorizer.close());
++    const lifeSigner = await startIsolatedSigner({
++      token: "st",
++      authorizerUrl: authorizer.url,
++      authorizerToken: "at",
++      privateKey,
++      signerWallet: wallet,
++      resolver: { load: () => Promise.resolve(null) },
++    });
++    closers.push(() => lifeSigner.close());
++    const signWith = async (intentId: string, message: Uint8Array): Promise<string> => {
++      const response = await fetch(`${lifeSigner.url}/sign`, {
++        method: "POST",
++        headers: { authorization: "Bearer st", "content-type": "application/json" },
++        body: JSON.stringify({
++          intentId,
++          txMessageBase64: Buffer.from(message).toString("base64"),
++        }),
++      });
++      const body = (await response.json()) as { signature: string | null };
++      expect(body.signature).toBeTruthy();
++      return body.signature ?? "";
++    };
++    // The settlement event is the signature of the authorized exit, recorded by the authorizer.
++    const exitSigned = async (mint: string): Promise<string> => {
++      const intentId = `exit:${mint}`;
++      const issued = await post(`${authorizer.url}/authorize`, {
++        intentId,
++        mint,
++        purpose: "exit",
++        txMessageBase64: Buffer.from(sellMessage(wallet, mint)).toString("base64"),
++        wallet,
++        reservationUsd: 0,
++      });
++      expect(issued.ok).toBe(true);
++      return signWith(intentId, sellMessage(wallet, mint));
++    };
++    const authorizerStore = createPostgresAuthorizationStore(box.auth);
++    // The authorizer's own view: bankroll less what it counts as committed.
++    const authorizerSpendable = async (): Promise<number> =>
++      1000 - (await authorizerStore.reservedTotal());
+     const previous = process.env["EXECUTION_DOMAIN"];
+     process.env["EXECUTION_DOMAIN"] = "simulated:alpha";
+     const configured = serviceExposureConfig();
+@@ -228,6 +284,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+     });
+     expect(denied).toEqual({ ok: false, reason: "entry_deadline_missing" });
+     expect(issued.ok).toBe(true);
++    await signWith(opened.runId, buyMessage(wallet, MINTS[0] ?? ""));
+     const domain = await box.db.query<{ execution_domain: string; slot: string | null }>(
+       "select execution_domain, fee_slot::text as slot from risk_reservation r join risk_authorization a on a.intent_id = r.id where r.id = $1",
+       [opened.runId],
+@@ -257,6 +314,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+     });
+     expect(await settleSimulatedFills(box.exec, new Date())).toBe(1);
+     expect(await spendable(box.db, opened.runId)).toBe(980);
++    expect(await authorizerSpendable()).toBe(980);
+     await box.db.query(
+       `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+        values ($1,'execution',$2,'requested','close_requested',now())
+@@ -284,6 +342,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+         ready: true,
+       });
+       expect(result.ok).toBe(true);
++      await signWith(run.runId, buyMessage(wallet, mint));
+       await recordFillInventory(box.exec, {
+         mint,
+         runId: run.runId,
+@@ -298,16 +357,28 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+     };
+ 
+     const fullLoss = await book(MINTS[1] ?? "", "loss");
++    await expect(
++      settleSimulatedExit(box.exec, {
++        intentId: fullLoss,
++        eventId: "exit-loss",
++        proceeds: 1_000_000,
++        fee: 0,
++        quantity: 10,
++      }),
++    ).rejects.toThrow(/signed exit/);
++    const lossExit = await exitSigned(MINTS[1] ?? "");
+     expect(
+       await settleSimulatedExit(box.exec, {
+         intentId: fullLoss,
+-        eventId: "exit-loss",
++        eventId: lossExit,
+         proceeds: 15,
+         fee: 3,
+         quantity: 10,
+       }),
+     ).toBe(true);
+     expect(await spendable(box.db, fullLoss)).toBe(992);
++    // 980 for the still-open first holding, less the $8 loss: the authorizer counts it.
++    expect(await authorizerSpendable()).toBe(972);
+     const again = createPool(
+       (() => {
+         const url = new URL(databaseUrl ?? "");
+@@ -321,41 +392,48 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+     expect(
+       await settleSimulatedExit(again, {
+         intentId: fullLoss,
+-        eventId: "exit-loss",
++        eventId: lossExit,
+         proceeds: 15,
+         fee: 3,
+         quantity: 10,
+       }),
+     ).toBe(false);
+     expect(await spendable(box.db, fullLoss)).toBe(992);
++    expect(await authorizerSpendable()).toBe(972);
+     const proceeds = await box.db.query(
+-      "select 1 from cash_entry where chain_event_id = 'exit-loss' and kind = 'proceeds'",
++      "select 1 from cash_entry where chain_event_id = $1 and kind = 'proceeds'",
++      [lossExit],
+     );
+     expect(proceeds.rowCount).toBe(1);
+ 
+     const fullGain = await book(MINTS[2] ?? "", "gain");
++    const gainExit = await exitSigned(MINTS[2] ?? "");
+     expect(
+       await settleSimulatedExit(box.exec, {
+         intentId: fullGain,
+-        eventId: "exit-gain",
++        eventId: gainExit,
+         proceeds: 30,
+         fee: 2,
+         quantity: 10,
+       }),
+     ).toBe(true);
+     expect(await spendable(box.db, fullGain)).toBe(1008);
++    expect(await authorizerSpendable()).toBe(980);
+ 
+     const partial = await book(MINTS[3] ?? "", "part");
++    const partExit = await exitSigned(MINTS[3] ?? "");
+     expect(
+       await settleSimulatedExit(box.exec, {
+         intentId: partial,
+-        eventId: "exit-part",
++        eventId: partExit,
+         proceeds: 8,
+         fee: 2,
+         quantity: 4,
+       }),
+     ).toBe(true);
+     expect(await spendable(box.db, partial)).toBe(986);
++    // Two open $20 holdings, the realized -$8 and +$8, and the partial's +$6.
++    expect(await authorizerSpendable()).toBe(966);
+     const qty = await box.db.query<{ quantity: number }>(
+       "select quantity::float as quantity from owner_position where mint = $1",
+       [MINTS[3]],
+diff --git a/packages/core/src/execution/rel008.integration.test.ts b/packages/core/src/execution/rel008.integration.test.ts
+index 6405dc6..bb23a19 100644
+--- a/packages/core/src/execution/rel008.integration.test.ts
++++ b/packages/core/src/execution/rel008.integration.test.ts
+@@ -535,6 +535,14 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
+        values ('exec:candidate:wave',$1,'entry',5,$2,'wave-settled')`,
+       [waveMint, waveNow],
+     );
++    // The settled one was signed; the signer records that through the authorizer.
++    await pool.query(
++      `insert into risk_authorization
++         (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at,
++          created_at, signer_status, signature)
++       values ($1, $1, 'fixture-' || $1, 'fixture-wallet', '', 5, 0, now(), now(), 'signed', $2)`,
++      ["exec:candidate:wave", "wave-sig"],
++    );
+     await pool.query(
+       `insert into risk_reservation
+          (id, mint, purpose, amount, created_at, account)
+diff --git a/packages/core/src/execution/rel010.integration.test.ts b/packages/core/src/execution/rel010.integration.test.ts
+index b5034ee..0c83f4c 100644
+--- a/packages/core/src/execution/rel010.integration.test.ts
++++ b/packages/core/src/execution/rel010.integration.test.ts
+@@ -261,6 +261,13 @@ describe.skipIf(!databaseUrl)("REL-010 corrections", () => {
+        values ($1,$2,'entry',20,$3)`,
+       [runId, waveMint, at(81_000)],
+     );
++    await db.query(
++      `insert into risk_authorization
++         (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at,
++          created_at, signer_status, signature)
++       values ($1, $1, 'fixture-' || $1, 'fixture-wallet', '', 5, 0, now(), now(), 'signed', $2)`,
++      [runId, signature.rows[0]?.sig ?? ""],
++    );
+     await recordFillInventory(db, {
+       mint: waveMint,
+       runId,
+diff --git a/packages/core/src/execution/rel012.gaps.integration.test.ts b/packages/core/src/execution/rel012.gaps.integration.test.ts
+index c0bb850..d981a7d 100644
+--- a/packages/core/src/execution/rel012.gaps.integration.test.ts
++++ b/packages/core/src/execution/rel012.gaps.integration.test.ts
+@@ -207,6 +207,7 @@ describe.skipIf(!databaseUrl)("REL-012 review gaps", () => {
+     await db.query("grant select, insert on risk_reservation to fomo_auth_gap");
+     await db.query("grant select, insert, update on risk_authorization to fomo_auth_gap");
+     await db.query("grant select on frozen_enrollment to fomo_auth_gap");
++    await db.query("grant select on risk_reservation_audit to fomo_auth_gap");
+     const enrolledAt = new Date();
+     await db.query(
+       `insert into frozen_enrollment
+diff --git a/packages/core/src/execution/rel013.integration.test.ts b/packages/core/src/execution/rel013.integration.test.ts
+index 5d5e494..c133451 100644
+--- a/packages/core/src/execution/rel013.integration.test.ts
++++ b/packages/core/src/execution/rel013.integration.test.ts
+@@ -415,6 +415,13 @@ describe.skipIf(!databaseUrl)("REL-013 acceptance corrections (packet 36)", () =
+       "insert into risk_reservation (id, mint, purpose, amount, created_at) values ($1,$2,'entry',5,now())",
+       [id, MINTS[0]],
+     );
++    await db.query(
++      `insert into risk_authorization
++         (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at,
++          created_at, signer_status, signature)
++       values ($1, $1, 'fixture-' || $1, 'fixture-wallet', '', 5, 0, now(), now(), 'signed', $2)`,
++      [id, "sim-sig-role"],
++    );
+     await db.query(
+       `insert into cash_entry (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+        values ($1,$1,'sim-fill-role','fill',11500,'quantity=simulated','simulated',now())`,
+diff --git a/packages/core/src/execution/rel014.integration.test.ts b/packages/core/src/execution/rel014.integration.test.ts
+index bd9adba..27470be 100644
+--- a/packages/core/src/execution/rel014.integration.test.ts
++++ b/packages/core/src/execution/rel014.integration.test.ts
+@@ -136,6 +136,19 @@ describe.skipIf(!databaseUrl)("rel014 exposure integrity", () => {
+         ]),
+       ).rejects.toThrow(/not allowed/);
+     }
++    // An unsigned entry stays an entry even with a fill row: the fill is executor-written.
++    await expect(
++      db.query(
++        "update risk_reservation set purpose = 'simulated_holding' where id = 'exec:candidate:1'",
++      ),
++    ).rejects.toThrow(/signed entry/);
++    await db.query(
++      `insert into risk_authorization
++         (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at,
++          created_at, signer_status, signature)
++       values ($1, $1, 'fixture-' || $1, 'fixture-wallet', '', 5, 0, now(), now(), 'signed', $2)`,
++      ["exec:candidate:1", "fixture-sig"],
++    );
+     await db.query(
+       "update risk_reservation set purpose = 'simulated_holding' where id = 'exec:candidate:1'",
+     );
+diff --git a/packages/core/src/execution/rel015.integration.test.ts b/packages/core/src/execution/rel015.integration.test.ts
+new file mode 100644
+index 0000000..fcb36ec
+--- /dev/null
++++ b/packages/core/src/execution/rel015.integration.test.ts
+@@ -0,0 +1,278 @@
++import { createPublicKey, generateKeyPairSync } from "node:crypto";
++import { readFileSync } from "node:fs";
++import path from "node:path";
++import { fileURLToPath } from "node:url";
++
++import { afterAll, describe, expect, it } from "vitest";
++import type pg from "pg";
++
++import { createPool, migrate } from "../index.js";
++import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
++import {
++  admitQualifiedCandidate,
++  openEntryRun,
++  recordFillInventory,
++  settleSimulatedExit,
++  settleSimulatedFills,
++} from "../workflow/servicePass.js";
++import { accountFromLabel } from "./message.js";
++import { createPostgresAuthorizationStore, startAuthorizer } from "./authorizer.js";
++import { startIsolatedSigner } from "./signer.js";
++import { TOKEN_PROGRAM_ID } from "./pda.js";
++import { buildDryRunSwap } from "./swapReview.js";
++
++const databaseUrl = process.env["PHASEC_TEST_DATABASE_URL"];
++const AUTH_ROLE = "fomo_auth_r15";
++const EXEC_ROLE = "fomo_exec_r15";
++const WSOL = "So11111111111111111111111111111111111111112";
++const MINTS = [
++  "F5qb4aVp8uf3bqXdnqduMou1cpwSoHZPoWyUf1kHHpGf",
++  "4wxEz6jyNFrzMa5P6UaNLsX8ew6bHyEowHW6SvcK6HZ1",
++  "GSpJ2VBBbQQTbaw7fp1uXdEKphxrGD98bYmP1ZYfuN69",
++  encodeBase58(accountFromLabel("packet37-mint")),
++];
++
++function walletKey(): {
++  privateKey: ReturnType<typeof generateKeyPairSync>["privateKey"];
++  wallet: string;
++} {
++  const pair = generateKeyPairSync("ed25519");
++  const der = createPublicKey(pair.privateKey).export({ type: "spki", format: "der" });
++  return {
++    privateKey: pair.privateKey,
++    wallet: encodeBase58(new Uint8Array(der.subarray(der.length - 32))),
++  };
++}
++
++function buyMessage(wallet: string, mint: string): Uint8Array {
++  const tokenProgram = decodeBase58(TOKEN_PROGRAM_ID);
++  return buildDryRunSwap({
++    wallet: decodeBase58(wallet),
++    inputMint: decodeBase58(WSOL),
++    outputMint: decodeBase58(mint),
++    inputTokenProgram: tokenProgram,
++    outputTokenProgram: tokenProgram,
++    inAmount: 1_000_000,
++    quotedOut: 1_000_000,
++    slippageBps: 50,
++    side: "buy",
++  });
++}
++
++function roleStatements(role: "fomo_auth" | "fomo_exec"): string[] {
++  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
++  const file = readFileSync(path.join(root, "infra/sql/fomo-product-roles.sql"), "utf8");
++  return file
++    .replace(/^--.*$/gm, "")
++    .split(";")
++    .map((statement) => statement.trim())
++    .filter((statement) => new RegExp(`\\b(TO|FROM) ${role}$`).test(statement));
++}
++
++async function post(url: string, body: unknown): Promise<{ ok: boolean; reason?: string }> {
++  const response = await fetch(url, {
++    method: "POST",
++    headers: { authorization: "Bearer at", "content-type": "application/json" },
++    body: JSON.stringify(body),
++  });
++  return response.json() as Promise<{ ok: boolean; reason?: string }>;
++}
++
++describe.skipIf(!databaseUrl)("rel015 settlement evidence and fee commitments", () => {
++  const admin = createPool(databaseUrl ?? "");
++  const pools: pg.Pool[] = [];
++  const databases: string[] = [];
++  const closers: Array<() => Promise<void>> = [];
++
++  afterAll(async () => {
++    for (const close of closers) await close();
++    for (const name of databases) {
++      const url = new URL(databaseUrl ?? "");
++      url.pathname = `/${name}`;
++      const db = createPool(url.toString());
++      await db.query(`drop owned by ${AUTH_ROLE}, ${EXEC_ROLE}`).catch(() => undefined);
++      await db.end();
++    }
++    for (const p of pools) await p.end();
++    await admin.query(`drop role if exists ${AUTH_ROLE}`).catch(() => undefined);
++    await admin.query(`drop role if exists ${EXEC_ROLE}`).catch(() => undefined);
++    await admin.end();
++  });
++
++  async function fresh(name: string): Promise<{ db: pg.Pool; exec: pg.Pool; auth: pg.Pool }> {
++    for (const role of [AUTH_ROLE, EXEC_ROLE]) {
++      await admin.query(`
++        do $$ begin
++          if not exists (select 1 from pg_roles where rolname = '${role}') then
++            create role ${role} login password 'password1';
++          end if;
++        end $$
++      `);
++    }
++    await admin.query(
++      `select pg_terminate_backend(pid) from pg_stat_activity where datname = $1 and pid <> pg_backend_pid()`,
++      [name],
++    );
++    await admin.query(`drop database if exists ${name}`);
++    await admin.query(`create database ${name}`);
++    databases.push(name);
++    const url = new URL(databaseUrl ?? "");
++    url.pathname = `/${name}`;
++    const db = createPool(url.toString());
++    pools.push(db);
++    await migrate(db);
++    await db.query(
++      "update risk_control set mode = 'open', bankroll = 1000, exit_reserve = 5, max_fee = 1000000000 where id = 1",
++    );
++    await db.query(`grant connect on database ${name} to ${AUTH_ROLE}, ${EXEC_ROLE}`);
++    await db.query(`grant usage on schema public to ${AUTH_ROLE}, ${EXEC_ROLE}`);
++    for (const role of ["fomo_auth", "fomo_exec"] as const) {
++      const renamed = role === "fomo_auth" ? AUTH_ROLE : EXEC_ROLE;
++      for (const statement of roleStatements(role)) {
++        await db.query(statement.replaceAll(role, renamed));
++      }
++    }
++    const authUrl = new URL(url.toString());
++    authUrl.username = AUTH_ROLE;
++    authUrl.password = "password1";
++    const execUrl = new URL(url.toString());
++    execUrl.username = EXEC_ROLE;
++    execUrl.password = "password1";
++    const auth = createPool(authUrl.toString());
++    const exec = createPool(execUrl.toString());
++    pools.push(auth, exec);
++    return { db, exec, auth };
++  }
++
++  it("keeps an unsigned entry's exposure even with executor-written fill, inventory and settlement", async () => {
++    const box = await fresh("fomo_r15_forge");
++    const { wallet } = walletKey();
++    const funded = {
++      getBalanceLamports: () => Promise.resolve(5_000_000),
++      getBalance: () => Promise.resolve({ lamports: 5_000_000, slot: 3 }),
++    };
++    const authorizer = await startAuthorizer({
++      token: "at",
++      store: createPostgresAuthorizationStore(box.auth),
++      feeFunding: funded,
++    });
++    closers.push(() => authorizer.close());
++    const mint = MINTS[0] ?? "";
++    await admitQualifiedCandidate(box.db, { mint, at: new Date() });
++    const run = await openEntryRun(box.exec, mint);
++    const issued = (await post(`${authorizer.url}/authorize`, {
++      intentId: run.runId,
++      mint,
++      purpose: "entry",
++      txMessageBase64: Buffer.from(buyMessage(wallet, mint)).toString("base64"),
++      wallet,
++      reservationUsd: 20,
++    })) as { ok: boolean; txHash?: string };
++    expect(issued.ok).toBe(true);
++    // Consumed and never signed: the outcome is uncertain.
++    expect(
++      (await post(`${authorizer.url}/consume`, { intentId: run.runId, txHash: issued.txHash })).ok,
++    ).toBe(true);
++    await box.exec.query(
++      `insert into cash_entry (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
++       values ($1,$1,'forged-fill','fill',0,'quantity=10','simulated',now())`,
++      [run.runId],
++    );
++    await recordFillInventory(box.exec, {
++      mint,
++      runId: run.runId,
++      chainEventId: "forged-inventory",
++      quantity: 10,
++      kind: "simulated",
++      now: new Date(),
++    });
++    await expect(
++      box.exec.query("update risk_reservation set purpose = 'simulated_holding' where id = $1", [
++        run.runId,
++      ]),
++    ).rejects.toThrow(/signed entry/);
++    expect(await settleSimulatedFills(box.exec, new Date())).toBe(0);
++    await expect(
++      settleSimulatedExit(box.exec, {
++        intentId: run.runId,
++        eventId: "forged-exit",
++        proceeds: 1_000_000,
++        fee: 0,
++        quantity: 10,
++      }),
++    ).rejects.toThrow(/no simulated holding/);
++    const kept = await box.db.query<{ purpose: string }>(
++      "select purpose from risk_reservation where id = $1",
++      [run.runId],
++    );
++    expect(kept.rows).toEqual([{ purpose: "entry" }]);
++    expect(await createPostgresAuthorizationStore(box.auth).reservedTotal()).toBe(20);
++  });
++
++  it("asks for one fee commitment at signing and drops it once the entry is a simulated holding", async () => {
++    const box = await fresh("fomo_r15_fee");
++    const { wallet, privateKey } = walletKey();
++    let lamports = 7_500;
++    const reader = {
++      getBalanceLamports: () => Promise.resolve(lamports),
++      getBalance: () => Promise.resolve({ lamports, slot: 4 }),
++    };
++    const authorizer = await startAuthorizer({
++      token: "at",
++      store: createPostgresAuthorizationStore(box.auth),
++      feeFunding: reader,
++    });
++    closers.push(() => authorizer.close());
++    const signer = await startIsolatedSigner({
++      token: "st",
++      authorizerUrl: authorizer.url,
++      authorizerToken: "at",
++      privateKey,
++      signerWallet: wallet,
++      resolver: { load: () => Promise.resolve(null) },
++    });
++    closers.push(() => signer.close());
++    const open = async (mint: string): Promise<{ runId: string; ok: boolean; signed: boolean }> => {
++      await admitQualifiedCandidate(box.db, { mint, at: new Date() });
++      const run = await openEntryRun(box.exec, mint);
++      const message = Buffer.from(buyMessage(wallet, mint)).toString("base64");
++      const issued = await post(`${authorizer.url}/authorize`, {
++        intentId: run.runId,
++        mint,
++        purpose: "entry",
++        txMessageBase64: message,
++        wallet,
++        reservationUsd: 20,
++      });
++      if (!issued.ok) return { runId: run.runId, ok: false, signed: false };
++      const response = await fetch(`${signer.url}/sign`, {
++        method: "POST",
++        headers: { authorization: "Bearer st", "content-type": "application/json" },
++        body: JSON.stringify({ intentId: run.runId, txMessageBase64: message }),
++      });
++      const body = (await response.json()) as { signature: string | null };
++      return { runId: run.runId, ok: true, signed: Boolean(body.signature) };
++    };
++    // 7,500 lamports cover one 5,000-lamport commitment: authorized and signed.
++    const first = await open(MINTS[0] ?? "");
++    expect(first).toMatchObject({ ok: true, signed: true });
++    // The first grant still holds its commitment, so a second does not fit.
++    const second = await open(MINTS[1] ?? "");
++    expect(second.ok).toBe(false);
++    // Once the first is a simulated holding, its fee is no longer outstanding.
++    await recordFillInventory(box.exec, {
++      mint: MINTS[0] ?? "",
++      runId: first.runId,
++      chainEventId: "fill-first",
++      quantity: 10,
++      kind: "simulated",
++      now: new Date(),
++    });
++    expect(await settleSimulatedFills(box.exec, new Date())).toBe(1);
++    const third = await open(MINTS[2] ?? "");
++    expect(third).toMatchObject({ ok: true, signed: true });
++    lamports = 4_999;
++    const short = await open(MINTS[3] ?? "");
++    expect(short.ok).toBe(false);
++  });
++});
+diff --git a/packages/core/src/workflow/servicePass.ts b/packages/core/src/workflow/servicePass.ts
+index dbaa2d4..f574ac2 100644
+--- a/packages/core/src/workflow/servicePass.ts
++++ b/packages/core/src/workflow/servicePass.ts
+@@ -1182,9 +1182,10 @@ export async function openEntryRun(
+ }
+ 
+ /**
+- * Applies one simulated exit receipt. Proceeds and fees are recorded once; a repeated event
+- * id does nothing. A full sale releases the holding. A partial sale keeps it. Calling this
+- * without a real receipt is not possible: the database checks the inventory.
++ * Applies one simulated exit receipt. The event id is the signature of the authorized, signed
++ * exit for this holding's mint; the database refuses any other. Proceeds and fees are recorded
++ * once; a repeated event id does nothing. A full sale releases the holding. A partial sale
++ * keeps it. The authorizer counts the settled amounts from the settlement audit.
+  */
+ export async function settleSimulatedExit(
+   pool: pg.Pool,
+@@ -1207,7 +1208,8 @@ export async function settleSimulatedExit(
+  * A simulated fill turns its entry reservation into the recorded simulated cost and holding.
+  * The money stays committed while the simulated tokens are held: the reservation becomes a
+  * holding reservation, a cost leg records the amount, and owner_position carries it.
+- * A submission that is still uncertain keeps its entry reservation.
++ * A submission that is still uncertain keeps its entry reservation, and so does an entry the
++ * signer never signed: the database refuses that conversion, so it is not attempted.
+  */
+ export async function settleSimulatedFills(pool: pg.Pool, now: Date): Promise<number> {
+   const due = await pool.query<{ id: string; mint: string; amount: number; fill: string }>(
+@@ -1216,6 +1218,10 @@ export async function settleSimulatedFills(pool: pg.Pool, now: Date): Promise<nu
+      join cash_entry c
+        on c.intent_id = r.id and c.kind = 'fill' and c.quantity_kind = 'simulated'
+      where r.purpose = 'entry'
++       and exists (
++         select 1 from risk_authorization a
++         where a.intent_id = r.id and a.signature is not null
++       )
+        and not exists (
+          select 1 from execution_checkpoint k
+          where k.intent_id = r.id
+-- 
+2.47.3
+

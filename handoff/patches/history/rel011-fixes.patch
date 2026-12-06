@@ -1,0 +1,827 @@
+From c4afc86bd8285647843a0c10794d8c7da9caf19f Mon Sep 17 00:00:00 2001
+From: "Arvin Morgan (via Grok Bot)" <noreply@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 07:58:13 -0500
+Subject: [PATCH] Retry refused exits, require executor provenance, dedupe
+ evidence, fix helper compose env
+
+D2-b: an exit refused by the authorizer parked as block_cleared and nothing ever asked
+again, so the exit stayed stranded after the condition cleared. After its retry time the
+claim holder asks the authorizer again; a refusal keeps the same episode with a new retry
+time and only an authorized exit resolves the park. Another worker's exit claim no longer
+blocks a worker's own pass (no head-of-line block), and signed/failed checkpoints record
+the real WORKER_ID.
+
+D3-b: the frozen comparison counted any completion_decision carrying the frozen labels,
+so the packaged simulated workflow was enrolled. Membership now also requires the
+executor's own passing, executable phasec_candidate whose recorded stage is
+post_graduation.
+
+E1: raw_market_evidence gained one row per event on every minute sync. The unapplied 036
+block adds event_signature/event_index with a unique index and the sync inserts with
+on conflict do nothing. 036 migration proof rerun on the 90-intent fixture.
+
+H2/H3: compose commands in the deploy helper lacked INGEST_ROLE_PASSWORD and
+INGEST_DATABASE_URL, so backup and promote failed interpolation of the real compose file;
+a failed backup left a 0644 partial ciphertext. Compose commands get the compose
+interpolation keys (backup gets only those), backups are written as umask-077 .partial
+files renamed after both dumps succeed, and the filtered env file is removed on exit.
+The harness now interpolates every compose env against infra/docker-compose.yml with
+real docker compose config and checks a failed dump leaves nothing.
+---
+ docs/completion/deploy-helper-privileges.txt  |   8 +
+ docs/deployment-acceptance.md                 |   2 +-
+ infra/release-pins.json                       |   2 +-
+ packages/core/src/db/ingest.ts                |  11 +
+ packages/core/src/evaluation/primary.ts       |   8 +-
+ .../src/execution/rel008.integration.test.ts  |   2 +
+ .../src/execution/rel010.integration.test.ts  |  15 +-
+ .../src/execution/rel011.integration.test.ts  | 212 ++++++++++++++++++
+ packages/core/src/history/sync.ts             |  16 +-
+ packages/core/src/phasec/review3.ts           |  10 +-
+ packages/core/src/workflow/servicePass.ts     |  50 ++++-
+ scripts/fomo-deploy-helper                    |  49 +++-
+ scripts/test-deploy-helper-env.sh             |  89 +++++++-
+ 13 files changed, 438 insertions(+), 36 deletions(-)
+ create mode 100644 packages/core/src/execution/rel011.integration.test.ts
+
+diff --git a/docs/completion/deploy-helper-privileges.txt b/docs/completion/deploy-helper-privileges.txt
+index 3212400..8f05cf7 100644
+--- a/docs/completion/deploy-helper-privileges.txt
++++ b/docs/completion/deploy-helper-privileges.txt
+@@ -17,7 +17,15 @@ migrate
+ 
+ backup, promote, preflight, report, diagnostic-start and migrate write a per-command env
+ allowlist. Bare names are not copied. Duplicate keys and signer settings are refused.
++Commands that run docker compose (backup, promote, preflight, report) also get the values the
++protected compose file requires for interpolation: POSTGRES_USER, POSTGRES_PASSWORD,
++POSTGRES_DB, INGEST_ROLE_PASSWORD, INGEST_DATABASE_URL. backup gets only those. migrate and
++diagnostic-start use docker run and get POSTGRES_*, DATABASE_URL, HELIUS_API_KEY, NODE_ENV.
++The filtered env file is removed when the helper exits.
+ Backups are age ciphertext under /var/lib/fomo/backups, root-owned mode 0700, files mode 0600.
++They are written as .partial files with umask 077 and renamed only after both dumps succeed;
++a failed dump leaves no backup file. The recipient is the root-owned age public key in
++/etc/fomo/backup-recipient, and age must be installed on the host.
+ The role dump keeps passwords inside that ciphertext and is not written with --no-role-passwords.
+ Nothing from the backup is placed in the deploy home.
+ 
+diff --git a/docs/deployment-acceptance.md b/docs/deployment-acceptance.md
+index 5539acc..7436082 100644
+--- a/docs/deployment-acceptance.md
++++ b/docs/deployment-acceptance.md
+@@ -84,7 +84,7 @@ Dispatch Publish with that push run's id and the `release-oci` artifact id, and
+ sudo -u fomo-deploy sudo -n /usr/local/lib/fomo/fomo-deploy-helper backup
+ ```
+ 
+-The dump is written under `/home/fomo-deploy/backups`. Copy both files off the machine. A dump is a snapshot: restoring it later discards ingestion that happened after the dump.
++The helper encrypts both dumps with `age` to the public key in root-owned `/etc/fomo/backup-recipient` and writes them under root-owned `/var/lib/fomo/backups` (directory 0700, files 0600). Nothing is written to the deploy home and the role dump keeps its passwords inside the ciphertext. Copy both `.age` files off the machine as root. The private key never belongs on the droplet. A failed dump leaves no file. A dump is a snapshot: restoring it later discards ingestion that happened after the dump.
+ 
+ 4. Install the rollback controller outside the checkout. Do not load a rebuilt image in place of the recorded reference:
+ 
+diff --git a/infra/release-pins.json b/infra/release-pins.json
+index 8f538b2..26c9f63 100644
+--- a/infra/release-pins.json
++++ b/infra/release-pins.json
+@@ -17,7 +17,7 @@
+     "scripts/setup-deploy-user.sh": "105972a429a27995dd90a6cc684505d1659c4fdf1f40ffe8bcbe82e6801a9113",
+     "scripts/setup-export-user.sh": "f942cfb752a927d2645eb3da0596a07f4a45479685fcdb8c9bd0ccee31b33259",
+     "scripts/fomo-export-helper": "fb17c500de8219df3c50e30db8933025feabab082e869971da9512c7824218d7",
+-    "scripts/fomo-deploy-helper": "3498caf99b9e818ad69bc66f17cac82ed33d7fbec54d86f7f274b8de78d7a319",
++    "scripts/fomo-deploy-helper": "02c688621517afed9faedb091f3bec7777a2b3100b28b598f6b1868d74d0d972",
+     "scripts/cutover-report.sh": "857f3483bec8bcb8bdd963d7d3379d011a306d285a73dbedc68429e4015e1f38",
+     "scripts/copy-tested-oci.sh": "ab2ba48b4a3defcf59acc63cd0f7f69c1094017d2e105818017ceecbe300a456",
+     "scripts/verify-release-handoff.sh": "2d1a77ae974a1057dea71d4b08282ba2c81dfdffb302c8f05fcc2f5e09d2986f",
+diff --git a/packages/core/src/db/ingest.ts b/packages/core/src/db/ingest.ts
+index e694b0f..e17646b 100644
+--- a/packages/core/src/db/ingest.ts
++++ b/packages/core/src/db/ingest.ts
+@@ -1266,6 +1266,17 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+       "create index if not exists execution_park_open_idx on execution_park (mint) where resolved_at is null",
+     );
+     await client.query("alter table completion_decision add column if not exists stage text");
++    // Each raw trade event is evidence once, however often the minute sync runs.
++    await client.query(
++      "alter table raw_market_evidence add column if not exists event_signature text",
++    );
++    await client.query(
++      "alter table raw_market_evidence add column if not exists event_index integer",
++    );
++    await client.query(
++      `create unique index if not exists raw_market_evidence_event_idx
++       on raw_market_evidence (event_signature, event_index)`,
++    );
+     await client.query(
+       "alter table owner_position add column if not exists holding text not null default 'none'",
+     );
+diff --git a/packages/core/src/evaluation/primary.ts b/packages/core/src/evaluation/primary.ts
+index e40b89b..4f3f5dc 100644
+--- a/packages/core/src/evaluation/primary.ts
++++ b/packages/core/src/evaluation/primary.ts
+@@ -61,17 +61,21 @@ export function evaluationRunner(input: {
+ 
+ /**
+  * Frozen-comparison membership. A post_graduation label is not enough: the row also has to
+- * be the frozen list, the frozen policy, and a ready decision. Second wave, unknown stages,
+- * legacy stages, and unrelated runs stay out.
++ * be the frozen list, the frozen policy, a ready decision, and the executor's decision for a
++ * candidate whose own recorded stage is post_graduation (candidateStage comes from that
++ * candidate row, not from the decision). Second wave, unknown stages, legacy stages, and
++ * unrelated runs stay out.
+  */
+ export function inFrozenComparison(row: {
+   stage: string | null;
+   listVersion: string | null;
+   policyVersion: string | null;
+   readiness: string | null;
++  candidateStage: string | null;
+ }): boolean {
+   return (
+     row.stage === "post_graduation" &&
++    row.candidateStage === "post_graduation" &&
+     row.listVersion === "v3" &&
+     row.policyVersion === "2026-11-28.3" &&
+     row.readiness === "ready"
+diff --git a/packages/core/src/execution/rel008.integration.test.ts b/packages/core/src/execution/rel008.integration.test.ts
+index 33014eb..5f28faa 100644
+--- a/packages/core/src/execution/rel008.integration.test.ts
++++ b/packages/core/src/execution/rel008.integration.test.ts
+@@ -492,6 +492,7 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
+         listVersion: "v3",
+         policyVersion: "2026-11-28.3",
+         readiness: "ready",
++        candidateStage: "post_graduation",
+       }),
+     ).toBe(false);
+     expect(
+@@ -500,6 +501,7 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
+         listVersion: null,
+         policyVersion: null,
+         readiness: null,
++        candidateStage: "post_graduation",
+       }),
+     ).toBe(false);
+     expect(
+diff --git a/packages/core/src/execution/rel010.integration.test.ts b/packages/core/src/execution/rel010.integration.test.ts
+index bc1e9e2..07f7410 100644
+--- a/packages/core/src/execution/rel010.integration.test.ts
++++ b/packages/core/src/execution/rel010.integration.test.ts
+@@ -182,7 +182,8 @@ describe.skipIf(!databaseUrl)("REL-010 corrections", () => {
+          ('unknown-stage','unknown-mint','','v3','ready',$1,'trench','2026-11-28.3'),
+          ('other-list','other-list','','v2','ready',$1,'post_graduation','2026-11-28.3'),
+          ('other-policy','other-policy','','v3','ready',$1,'post_graduation','other'),
+-         ('unrelated-run','unrelated','','v0','unavailable',$1,'post_graduation',null)`,
++         ('unrelated-run','unrelated','','v0','unavailable',$1,'post_graduation',null),
++         ('simulated-run','simulated-mint','','v3','ready',$1,'post_graduation','2026-11-28.3')`,
+       [at(82_000)],
+     );
+     const after = await runEvaluationOnce(db);
+@@ -193,14 +194,26 @@ describe.skipIf(!databaseUrl)("REL-010 corrections", () => {
+         listVersion: "v3",
+         policyVersion: "2026-11-28.3",
+         readiness: "ready",
++        candidateStage: "post_graduation",
+       }),
+     ).toBe(true);
++    // The labels alone, without the executor's own post_graduation candidate row, are not membership.
++    expect(
++      inFrozenComparison({
++        stage: "post_graduation",
++        listVersion: "v3",
++        policyVersion: "2026-11-28.3",
++        readiness: "ready",
++        candidateStage: null,
++      }),
++    ).toBe(false);
+     expect(
+       inFrozenComparison({
+         stage: "second_wave",
+         listVersion: "v3",
+         policyVersion: "2026-11-28.3",
+         readiness: "ready",
++        candidateStage: "post_graduation",
+       }),
+     ).toBe(false);
+ 
+diff --git a/packages/core/src/execution/rel011.integration.test.ts b/packages/core/src/execution/rel011.integration.test.ts
+new file mode 100644
+index 0000000..622df5d
+--- /dev/null
++++ b/packages/core/src/execution/rel011.integration.test.ts
+@@ -0,0 +1,212 @@
++import { afterAll, describe, expect, it } from "vitest";
++import type pg from "pg";
++
++import { createPool, migrate } from "../index.js";
++import { syncMarketMinutes } from "../history/sync.js";
++import {
++  recordFillInventory,
++  runEvaluationOnce,
++  runExecutorOnce,
++  type ExecutorClients,
++} from "../workflow/servicePass.js";
++import { runSimulatedWorkflow } from "../workflow/run.js";
++import { TEST_SIGNER_WALLET } from "./testWallet.js";
++
++const databaseUrl = process.env["PHASEC_TEST_DATABASE_URL"];
++const databaseName = "fomo_rel011_test";
++const exitMint = "EGedTSu2zdFNT1k7phURksCpcwHNyxepLzSMYGApump";
++const entryMint = "9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK";
++const evidenceMint = "So11111111111111111111111111111111111111112";
++
++type Calls = { authorize: string[]; sign: { intentId: string; worker: string }[] };
++
++// The authorizer refuses the exit while `blocked.exit` is set, as the packaged authorizer does
++// when the bankroll cannot cover the exit reservation.
++function clients(calls: Calls, blocked: { exit: boolean }): ExecutorClients {
++  let n = 0;
++  return {
++    signerWallet: TEST_SIGNER_WALLET,
++    authorize: async (input) => {
++      calls.authorize.push(input.intentId);
++      if (input.purpose === "exit" && blocked.exit)
++        return { ok: false, reason: "reserved_for_exit" };
++      return { ok: true, txHash: `hash-${input.intentId}` };
++    },
++    sign: async (input) => {
++      calls.sign.push({ intentId: input.intentId, worker: process.env["WORKER_ID"] ?? "executor" });
++      n += 1;
++      return { ok: true, signature: `sig-${n}`, reason: "signed", submit: false };
++    },
++  };
++}
++
++async function asWorker<T>(worker: string, run: () => Promise<T>): Promise<T> {
++  process.env["WORKER_ID"] = worker;
++  try {
++    return await run();
++  } finally {
++    delete process.env["WORKER_ID"];
++  }
++}
++
++describe.skipIf(!databaseUrl)("REL-011 corrections", () => {
++  const admin = createPool(databaseUrl ?? "");
++  let pool: pg.Pool | undefined;
++
++  afterAll(async () => {
++    await pool?.end();
++    await admin.end();
++  });
++
++  it("retries a refused exit after the block clears, once across two workers, keeps unrelated runs out, and stores evidence once", async () => {
++    await admin.query(
++      `select pg_terminate_backend(pid) from pg_stat_activity
++       where datname = $1 and pid <> pg_backend_pid()`,
++      [databaseName],
++    );
++    await admin.query(`drop database if exists ${databaseName}`);
++    await admin.query(`create database ${databaseName}`);
++    const url = new URL(databaseUrl ?? "");
++    url.pathname = `/${databaseName}`;
++    pool = createPool(url.toString());
++    const db = pool;
++    await migrate(db);
++    await db.query("update risk_control set mode = 'open' where id = 1");
++    const calls: Calls = { authorize: [], sign: [] };
++    const blocked = { exit: true };
++    const executor = clients(calls, blocked);
++    const t0 = new Date("2026-12-05T12:00:00.000Z");
++    const at = (ms: number): Date => new Date(t0.getTime() + ms);
++    const exitRun = `exit:${exitMint}`;
++    const episodes = async () =>
++      (
++        await db.query<{ reason: string; retry_when: string; resolved: boolean }>(
++          `select reason, retry_when, resolved_at is not null as resolved
++           from execution_park where mint = $1 order by recorded_at, intent_id`,
++          [exitMint],
++        )
++      ).rows;
++
++    await recordFillInventory(db, {
++      mint: exitMint,
++      runId: "confirmed-exit",
++      chainEventId: "confirmed-exit-sig",
++      quantity: 10,
++      kind: "confirmed",
++      now: t0,
++    });
++
++    // Worker A asks; the authorizer refuses; the exit parks until it can ask again.
++    await asWorker("worker-a", () => runExecutorOnce(db, { now: at(0), clients: executor }));
++    expect(calls.authorize).toEqual([exitRun]);
++    expect(calls.sign).toEqual([]);
++    expect(await episodes()).toEqual([
++      { reason: "reserved_for_exit", retry_when: "block_cleared", resolved: false },
++    ]);
++
++    // Before the retry time nobody asks again.
++    await asWorker("worker-a", () => runExecutorOnce(db, { now: at(30_000), clients: executor }));
++    expect(calls.authorize).toEqual([exitRun]);
++
++    // After the retry time the holder asks again. Still refused: the same episode, no signature.
++    await asWorker("worker-a", () => runExecutorOnce(db, { now: at(61_000), clients: executor }));
++    expect(calls.authorize).toEqual([exitRun, exitRun]);
++    expect(calls.sign).toEqual([]);
++    expect(await episodes()).toEqual([
++      { reason: "reserved_for_exit", retry_when: "block_cleared", resolved: false },
++    ]);
++
++    // A second worker does not take the exit worker A holds and is not blocked by it:
++    // it executes a ready entry in the same pass.
++    const entry = await db.query<{ id: string }>(
++      `insert into phasec_candidate
++        (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
++       values ($1,$2,'post_graduation','wallet','pass','synthetic',false,false,$1)
++       returning id::text`,
++      [at(121_500), entryMint],
++    );
++    const entryRun = `exec:candidate:${entry.rows[0]?.id}`;
++    blocked.exit = false;
++    const b = await asWorker("worker-b", () =>
++      runExecutorOnce(db, { now: at(122_000), clients: executor }),
++    );
++    expect(b.mint).toBe(entryMint);
++    expect(calls.sign).toEqual([{ intentId: entryRun, worker: "worker-b" }]);
++    expect(calls.authorize.filter((id) => id === exitRun)).toHaveLength(2);
++
++    // The block is gone: worker A's next due retry signs the exit once and closes the episode.
++    const a = await asWorker("worker-a", () =>
++      runExecutorOnce(db, { now: at(122_500), clients: executor }),
++    );
++    expect(a.mint).toBe(exitMint);
++    expect(calls.sign.filter((call) => call.intentId === exitRun)).toEqual([
++      { intentId: exitRun, worker: "worker-a" },
++    ]);
++    expect(await episodes()).toEqual([
++      { reason: "reserved_for_exit", retry_when: "block_cleared", resolved: true },
++    ]);
++    const signed = await db.query<{ intent_id: string; worker_id: string }>(
++      `select intent_id, worker_id from execution_checkpoint
++       where stage = 'signed' order by intent_id`,
++    );
++    expect(signed.rows).toEqual(
++      [
++        { intent_id: exitRun, worker_id: "worker-a" },
++        { intent_id: entryRun, worker_id: "worker-b" },
++      ].sort((x, y) => x.intent_id.localeCompare(y.intent_id)),
++    );
++    for (const worker of ["worker-a", "worker-b", "worker-a", "worker-b"]) {
++      await asWorker(worker, () => runExecutorOnce(db, { now: at(400_000), clients: executor }));
++    }
++    expect(calls.sign.filter((call) => call.intentId === exitRun)).toHaveLength(1);
++    expect(calls.authorize.filter((id) => id === exitRun)).toHaveLength(3);
++
++    // A run that writes frozen-comparison labels without an executor candidate is not membership.
++    const before = await runEvaluationOnce(db);
++    const simMint = "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R";
++    await runSimulatedWorkflow(db, {
++      runId: `sim:${simMint}`,
++      mint: simMint,
++      signature: `simsig-${simMint}`,
++      wallet: TEST_SIGNER_WALLET,
++      amount: 5,
++      now: at(500_000),
++      releaseSha: "rel011-test",
++      buy: "available",
++      sell: "available",
++      jupiterNet: null,
++    });
++    const simulated = await db.query<{ stage: string; readiness: string }>(
++      "select stage, readiness from completion_decision where id = $1",
++      [`sim:${simMint}`],
++    );
++    // The simulated run writes the frozen labels; that alone must not enrol it.
++    expect(simulated.rows).toEqual([{ stage: "post_graduation", readiness: "ready" }]);
++    await db.query(
++      `insert into completion_decision
++         (id, mint, event_ids, list_version, readiness, recorded_at, stage, policy_version)
++       values ('labels-only','labels-only-mint','','v3','ready',$1,'post_graduation','2026-11-28.3')`,
++      [at(500_000)],
++    );
++    const after = await runEvaluationOnce(db);
++    expect(after.enrolled).toBe(before.enrolled);
++
++    // Syncing the same minute twice stores each trade event once.
++    const minute = new Date("2026-12-05T12:10:00.000Z");
++    for (const [i, kind] of ["pump_buy", "pump_sell", "pump_buy"].entries()) {
++      await db.query(
++        `insert into raw_events (signature, event_index, slot, program_id, event_kind, mint, pool, payload, byte_length, received_at)
++         values ('evidence-sig', $1, 1, 'program', $2, $3, 'pool', '{}', 1, $4)`,
++        [i, kind, evidenceMint, new Date(minute.getTime() + 10_000 * (i + 1))],
++      );
++    }
++    const syncAt = new Date("2026-12-05T12:11:30.000Z");
++    await syncMarketMinutes(db, syncAt, { tradesSubscribed: true });
++    await syncMarketMinutes(db, syncAt, { tradesSubscribed: true });
++    const evidence = await db.query<{ n: number }>(
++      "select count(*)::int as n from raw_market_evidence where mint = $1",
++      [evidenceMint],
++    );
++    expect(evidence.rows[0]?.n).toBe(3);
++  });
++});
+diff --git a/packages/core/src/history/sync.ts b/packages/core/src/history/sync.ts
+index b75a91d..6f08ac5 100644
+--- a/packages/core/src/history/sync.ts
++++ b/packages/core/src/history/sync.ts
+@@ -49,8 +49,13 @@ export async function syncMarketMinutes(
+   const minute = new Date(next.getTime() - 60_000);
+   const observed = await minuteObserved(pool, next, observation);
+   for (const mint of universe) {
+-    const events = await pool.query<{ observed_at: Date; kind: string }>(
+-      `select received_at as observed_at, event_kind as kind
++    const events = await pool.query<{
++      observed_at: Date;
++      kind: string;
++      signature: string;
++      event_index: number;
++    }>(
++      `select received_at as observed_at, event_kind as kind, signature, event_index
+        from raw_events
+        where mint = $1 and received_at >= $2 and received_at < $3
+          and (event_kind like '%buy%' or event_kind like '%sell%' or event_kind like '%swap%'
+@@ -59,9 +64,12 @@ export async function syncMarketMinutes(
+     );
+     for (const event of events.rows) {
+       const kind = event.kind.includes("liquidity") ? "liquidity" : "swap";
++      // volume is 1 per event: an event count, not traded volume.
+       await pool.query(
+-        `insert into raw_market_evidence (mint, observed_at, volume, kind) values ($1,$2,1,$3)`,
+-        [mint, event.observed_at, kind],
++        `insert into raw_market_evidence (mint, observed_at, volume, kind, event_signature, event_index)
++         values ($1,$2,1,$3,$4,$5)
++         on conflict (event_signature, event_index) do nothing`,
++        [mint, event.observed_at, kind, event.signature, event.event_index],
+       );
+     }
+     const bars = minuteAggregates({
+diff --git a/packages/core/src/phasec/review3.ts b/packages/core/src/phasec/review3.ts
+index 30ad8d6..838f60c 100644
+--- a/packages/core/src/phasec/review3.ts
++++ b/packages/core/src/phasec/review3.ts
+@@ -782,11 +782,6 @@ export function scenarioFills(input: {
+   }));
+ }
+ 
+-/**
+- * An unresolved fill is not equity. The $20 is unavailable for a new entry.
+- * Recoverable value and opportunity return stay unknown. Loss-pause does not
+- * treat that unknown as a realized loss. This does not admit or reject a shadow enrollment.
+- */
+ /**
+  * Spendable cash counts each intent once. A simulated holding reservation is the committed
+  * cash; its cost leg is the same commitment, not a second subtraction. Token inventory is
+@@ -811,6 +806,11 @@ export function spendableCash(input: {
+   return input.bankroll - held;
+ }
+ 
++/**
++ * An unresolved fill is not equity. The $20 is unavailable for a new entry.
++ * Recoverable value and opportunity return stay unknown. Loss-pause does not
++ * treat that unknown as a realized loss. This does not admit or reject a shadow enrollment.
++ */
+ export function valueUnresolvedFill(input: {
+   bankroll: number;
+   notional: number;
+diff --git a/packages/core/src/workflow/servicePass.ts b/packages/core/src/workflow/servicePass.ts
+index 038901a..b1dbc89 100644
+--- a/packages/core/src/workflow/servicePass.ts
++++ b/packages/core/src/workflow/servicePass.ts
+@@ -120,15 +120,24 @@ export async function runExecutorOnce(
+        )
+        and not exists (
+          select 1 from execution_park k
+-         where k.mint = p.mint and k.resolved_at is null
++         where k.mint = p.mint
++           and k.resolved_at is null
++           and not (k.retry_when = 'block_cleared' and k.retry_at is not null and k.retry_at <= $1)
+        )
+        and not exists (
+          select 1 from execution_checkpoint c
+          where c.intent_id = 'exit:' || p.mint
+            and c.stage in ('signed', 'submitted', 'ambiguous')
+        )
++       and not exists (
++         select 1 from execution_checkpoint c
++         where c.intent_id = 'exit:' || p.mint
++           and c.stage = 'reserved'
++           and c.worker_id <> $2
++       )
+      order by observed_at asc
+      limit 1`,
++    [input.now, workerId],
+   );
+   const exitMint = openExit.rows[0]?.mint;
+   if (exitMint && mode !== "signing_halt") {
+@@ -273,9 +282,9 @@ export async function runExecutorOnce(
+     await pool.query(
+       `insert into execution_checkpoint
+          (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
+-       values ($1,'failed','executor',null,'rejected',$2)
++       values ($1,'failed',$3,null,'rejected',$2)
+        on conflict (intent_id, stage) do nothing`,
+-      [runId, input.now],
++      [runId, input.now, workerId],
+     );
+     return {
+       service: "executor",
+@@ -442,7 +451,7 @@ export async function runExecutorOnce(
+     await client.query(
+       `insert into execution_checkpoint
+          (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
+-       values ($1,$2,'executor',$3,$4,$5)
++       values ($1,$2,$6,$3,$4,$5)
+        on conflict (intent_id, stage) do nothing`,
+       [
+         runId,
+@@ -450,6 +459,7 @@ export async function runExecutorOnce(
+         signed.ok ? signed.signature : null,
+         signed.ok ? "none" : "rejected",
+         input.now,
++        workerId,
+       ],
+     );
+     if (!signed.ok) {
+@@ -530,9 +540,10 @@ async function parkBlocked(
+ }
+ 
+ /**
+- * Resolves a park once its retry condition holds. A signing_halt park clears when control
+- * leaves signing_halt. Any other block clears after its retry time. The row keeps its
+- * reason and stops blocking. A new block opens a new row.
++ * Resolves a signing_halt park once control has left signing_halt and its retry time passed.
++ * Any other block is never cleared by its timer alone: after its retry time the holder asks the
++ * authorizer again, a refusal keeps the episode open with a new retry time, and only an
++ * authorized exit resolves it. The row keeps its reason. A different block opens a new row.
+  */
+ export async function resolveDueParks(pool: pg.Pool, mode: RiskMode, now: Date): Promise<number> {
+   // A past retry time does not clear the block. The recorded condition has to be gone too.
+@@ -1063,13 +1074,25 @@ export async function runEvaluationOnce(pool: pg.Pool): Promise<{
+   assumptionsVersion: string;
+   enrolled: number;
+ }> {
++  // A decision belongs to the frozen comparison only when it is the executor's decision for a
++  // passing, executable candidate whose own recorded stage is post_graduation. Labels written by
++  // another path (a simulated workflow, a CI cohort row, a replay) are not membership.
+   const all = await pool.query<{
+     id: string;
+     stage: string | null;
+     list_version: string | null;
+     policy_version: string | null;
+     readiness: string | null;
+-  }>(`select id, stage, list_version, policy_version, readiness from completion_decision`);
++    candidate_stage: string | null;
++  }>(
++    `select d.id, d.stage, d.list_version, d.policy_version, d.readiness, c.stage as candidate_stage
++     from completion_decision d
++     left join phasec_candidate c
++       on d.id = 'exec:candidate:' || c.id::text
++      and d.mint = c.mint
++      and c.verdict = 'pass'
++      and c.recorded_only = false`,
++  );
+   const decisions = {
+     rows: all.rows.filter((row) =>
+       inFrozenComparison({
+@@ -1077,6 +1100,7 @@ export async function runEvaluationOnce(pool: pg.Pool): Promise<{
+         listVersion: row.list_version,
+         policyVersion: row.policy_version,
+         readiness: row.readiness,
++        candidateStage: row.candidate_stage,
+       }),
+     ),
+   };
+@@ -1169,15 +1193,21 @@ async function signSwap(
+     ],
+   );
+   if (!signed.ok) {
++    // Refused again: the same block keeps its episode and gets a new retry time.
+     await parkBlocked(pool, input.mint, signed.reason, "block_cleared", now);
+     await pool.query("delete from risk_reservation where id = $1", [input.runId]);
+   } else {
+     await pool.query(
+       `insert into execution_checkpoint
+          (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
+-       values ($1,'signed','executor',$2,'none',$3)
++       values ($1,'signed',$4,$2,'none',$3)
+        on conflict (intent_id, stage) do nothing`,
+-      [input.runId, signed.signature, now],
++      [input.runId, signed.signature, now, process.env["WORKER_ID"] ?? "executor"],
++    );
++    // The authorizer re-checked the restriction and allowed the exit, so the block is gone.
++    await pool.query(
++      `update execution_park set resolved_at = $2 where mint = $1 and resolved_at is null`,
++      [input.mint, now],
+     );
+   }
+   return {
+diff --git a/scripts/fomo-deploy-helper b/scripts/fomo-deploy-helper
+index 3bb6b40..4e170ea 100755
+--- a/scripts/fomo-deploy-helper
++++ b/scripts/fomo-deploy-helper
+@@ -33,13 +33,27 @@ root_owned() {
+ # Each command gets a new file with only its allowlist. Bare names are not copied, because an
+ # env file would inherit them from the process. Duplicate keys and signer settings are refused.
+ filtered_env=""
++dump_part=""
++roles_part=""
++# The filtered env holds database passwords and partial backups are not backups: neither outlives the helper.
++cleanup() {
++  rm -f -- ${filtered_env:+"$filtered_env"} ${dump_part:+"$dump_part"} ${roles_part:+"$roles_part"}
++}
++trap cleanup EXIT
+ forbidden_name() {
+   [[ "$1" =~ ^(AUTOBUY_LIVE_CONFIRMED|AUTHORIZER_TOKEN|SIGNER_[A-Z0-9_]*|SIGNING_KEY|WALLET_PRIVATE_KEY)$ ]]
+ }
++# docker compose interpolates the whole protected compose file for every compose command, so a
++# compose command needs every ${VAR:?} the file requires, even for a service it does not touch.
++# Those values only fill the file; containers still get only their own environment: entries.
++compose_keys="POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB INGEST_ROLE_PASSWORD INGEST_DATABASE_URL"
+ allowlist_for() {
+   case "$1" in
+-    backup) printf '%s' "POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB" ;;
+-    promote | migrate | diagnostic-start | preflight | report)
++    backup) printf '%s' "$compose_keys" ;;
++    promote | preflight | report)
++      printf '%s' "$compose_keys DATABASE_URL HELIUS_API_KEY NODE_ENV"
++      ;;
++    migrate | diagnostic-start)
+       printf '%s' "POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB DATABASE_URL HELIUS_API_KEY NODE_ENV"
+       ;;
+     *) printf '%s' "" ;;
+@@ -144,14 +158,29 @@ case "$command" in
+     [[ "$recipient" == age1* ]] || reject "backup recipient is not an age public key"
+     stamp=$(date -u +%Y%m%dT%H%M%SZ)
+     install -d -m 700 -o root -g root /var/lib/fomo/backups
+-    docker compose --project-name "$project" --env-file "$filtered_env" -f "$compose_file" exec -T postgres \
+-      pg_dump -U fomo -d fomo -Fc \
+-      | age --recipient "$recipient" --output "/var/lib/fomo/backups/fomo-${stamp}.dump.age"
+-    docker compose --project-name "$project" --env-file "$filtered_env" -f "$compose_file" exec -T postgres \
+-      pg_dumpall -U fomo --roles-only \
+-      | age --recipient "$recipient" --output "/var/lib/fomo/backups/fomo-roles-${stamp}.sql.age"
+-    chown root:root "/var/lib/fomo/backups/fomo-${stamp}.dump.age" "/var/lib/fomo/backups/fomo-roles-${stamp}.sql.age"
+-    chmod 600 "/var/lib/fomo/backups/fomo-${stamp}.dump.age" "/var/lib/fomo/backups/fomo-roles-${stamp}.sql.age"
++    # Ciphertext is written under a partial name with mode 0600 and only renamed into place after
++    # both dumps succeed. A failed dump leaves no file that looks like a backup. set -e does not
++    # apply inside a subshell on the left of ||, so each pipeline checks its own status.
++    dump_final="/var/lib/fomo/backups/fomo-${stamp}.dump.age"
++    roles_final="/var/lib/fomo/backups/fomo-roles-${stamp}.sql.age"
++    dump_part="${dump_final}.partial"
++    roles_part="${roles_final}.partial"
++    (
++      umask 077
++      docker compose --project-name "$project" --env-file "$filtered_env" -f "$compose_file" exec -T postgres \
++        pg_dump -U fomo -d fomo -Fc \
++        | age --recipient "$recipient" --output "$dump_part" || exit 1
++      docker compose --project-name "$project" --env-file "$filtered_env" -f "$compose_file" exec -T postgres \
++        pg_dumpall -U fomo --roles-only \
++        | age --recipient "$recipient" --output "$roles_part" || exit 1
++    ) || reject "backup failed; no backup was written"
++    [[ -s "$dump_part" && -s "$roles_part" ]] || reject "backup produced an empty file; no backup was written"
++    chown root:root "$dump_part" "$roles_part"
++    chmod 600 "$dump_part" "$roles_part"
++    mv "$dump_part" "$dump_final"
++    mv "$roles_part" "$roles_final"
++    dump_part=""
++    roles_part=""
+     echo "backup written under /var/lib/fomo/backups"
+     ;;
+   promote)
+diff --git a/scripts/test-deploy-helper-env.sh b/scripts/test-deploy-helper-env.sh
+index d4accb5..677bed5 100755
+--- a/scripts/test-deploy-helper-env.sh
++++ b/scripts/test-deploy-helper-env.sh
+@@ -1,17 +1,38 @@
+ #!/usr/bin/env bash
+-# Disposable root harness for the real deploy helper. Docker and age are stubs.
++# Disposable root harness for the real deploy helper. Docker and age are stubs inside the
++# container. Every env file the helper hands to docker compose is saved and, on the host,
++# interpolated against the real infra/docker-compose.yml with docker compose config, so an
++# allowlist that misses a variable the compose file requires fails here instead of on the host.
+ set -euo pipefail
+ 
+ root=$(cd "$(dirname "$0")/.." && pwd)
+ image=node:22.23.4-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d
+ 
+ if [[ "${FOMO_DEPLOY_HARNESS:-}" != "inner" ]]; then
+-  exec docker run --rm --privileged \
++  out=$(mktemp -d)
++  trap 'rm -rf "$out"' EXIT
++  docker run --rm --privileged \
+     -e FOMO_DEPLOY_HARNESS=inner \
+     -v "$root:/src:ro" \
++    -v "$out:/out" \
+     -w /src \
+     "$image" \
+     bash /src/scripts/test-deploy-helper-env.sh
++  shopt -s nullglob
++  compose_envs=("$out"/compose-*.env)
++  [[ ${#compose_envs[@]} -ge 4 ]] || {
++    echo "deploy helper harness: expected compose env files, found ${#compose_envs[@]}" >&2
++    exit 1
++  }
++  for env_file in "${compose_envs[@]}"; do
++    if ! docker compose --project-name fomo-copilot --env-file "$env_file" \
++      -f "$root/infra/docker-compose.yml" config -q; then
++      echo "deploy helper harness: $(basename "$env_file") does not interpolate the compose file" >&2
++      exit 1
++    fi
++  done
++  echo "deploy_helper_compose_interpolation=${#compose_envs[@]}_ok"
++  exit 0
+ fi
+ 
+ fail() {
+@@ -21,6 +42,27 @@ fail() {
+ 
+ mkdir -p /usr/local/bin /usr/local/lib/fomo /etc/fomo /var/lib/fomo /run /tmp/fomo-helper-capture
+ install -m 755 /src/scripts/fomo-deploy-helper /usr/local/lib/fomo/fomo-deploy-helper
++# preflight.sh and cutover-report.sh refuse to run inside a container. Both hand the helper's
++# --env-file to docker compose (preflight-live.mjs composeArgs, cutover-report.sh), so these
++# stand-ins do exactly that part and nothing else.
++mkdir -p /usr/local/lib/fomo/host/scripts
++for host_script in preflight.sh cutover-report.sh; do
++  cat >"/usr/local/lib/fomo/host/scripts/$host_script" <<'EOF'
++#!/bin/bash
++env_file=""
++project=""
++file=""
++while [[ $# -gt 0 ]]; do
++  case "$1" in
++    --env-file) env_file=$2; shift 2 ;;
++    --project) project=$2; shift 2 ;;
++    --file) file=$2; shift 2 ;;
++    *) shift ;;
++  esac
++done
++exec docker compose --project-name "$project" --env-file "$env_file" -f "$file" ps
++EOF
++done
+ cat >/usr/local/bin/docker <<'EOF'
+ #!/bin/bash
+ printf '%s\n' "$*" >>/tmp/fomo-helper-capture/docker-args
+@@ -47,6 +89,14 @@ done
+ if [[ -n "$env_file" ]]; then
+   cp "$env_file" /tmp/fomo-helper-capture/last.env
+   cat "$env_file" >>/tmp/fomo-helper-capture/all.env
++  if [[ "$1" == "compose" && -d /out && -f /tmp/fomo-helper-capture/save-compose ]]; then
++    n=$(find /out -name 'compose-*.env' | wc -l)
++    cp "$env_file" "/out/compose-$(cat /tmp/fomo-helper-capture/save-compose)-$n.env"
++  fi
++fi
++if [[ "$*" == *pg_dump* && -f /tmp/fomo-helper-capture/fail-dump ]]; then
++  printf 'partial'
++  exit 4
+ fi
+ if [[ "$*" == *pg_dumpall* ]]; then
+   [[ "$*" != *--no-role-passwords* ]] || exit 3
+@@ -145,6 +195,8 @@ POSTGRES_USER=fomo
+ POSTGRES_PASSWORD=password1
+ POSTGRES_DB=fomo
+ DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo
++INGEST_ROLE_PASSWORD=ingest1
++INGEST_DATABASE_URL=postgres://fomo_ingest:ingest1@postgres:5432/fomo
+ HELIUS_API_KEY=ci-fake-helius
+ NODE_ENV=test
+ UNRELATED_SECRET=SIGNER_SECRET_MARKER
+@@ -167,5 +219,38 @@ role_mode=$(stat -c '%a %U' /var/lib/fomo/backups/fomo-roles-*.sql.age)
+ grep -q 'pg_dumpall' /tmp/fomo-helper-capture/docker-args
+ grep -q -- '--no-role-passwords' /tmp/fomo-helper-capture/docker-args && fail "role backup dropped passwords"
+ grep -q -- '--recipient age1testrecipient' /tmp/fomo-helper-capture/age-args
++grep -q '^INGEST_DATABASE_URL=' /tmp/fomo-helper-capture/last.env || fail "backup env cannot interpolate the compose file"
++grep -q '^DATABASE_URL=' /tmp/fomo-helper-capture/last.env && fail "backup env carries the app database url"
++grep -q '^HELIUS_API_KEY=' /tmp/fomo-helper-capture/last.env && fail "backup env carries the api key"
++
++# A failed dump leaves no backup-looking file and no partial.
++rm -rf /var/lib/fomo/backups
++touch /tmp/fomo-helper-capture/fail-dump
++set +e
++/usr/local/lib/fomo/fomo-deploy-helper backup >/tmp/fomo-helper-capture/failed-backup.txt 2>&1
++failed_backup=$?
++set -e
++rm -f /tmp/fomo-helper-capture/fail-dump
++[[ "$failed_backup" -ne 0 ]] || fail "failed dump reported success"
++leftover=$(find /var/lib/fomo/backups -type f | wc -l)
++[[ "$leftover" -eq 0 ]] || fail "failed backup left $leftover file(s)"
++
++# Every compose command's env is kept for the host-side compose interpolation check.
++if [[ -d /out ]]; then
++  for cmd in backup preflight report promote; do
++    printf '%s' "$cmd" >/tmp/fomo-helper-capture/save-compose
++    /usr/local/lib/fomo/fomo-deploy-helper "$cmd" >/tmp/fomo-helper-capture/"$cmd".txt 2>&1 || true
++  done
++  rm -f /tmp/fomo-helper-capture/save-compose
++  for cmd in backup preflight report promote; do
++    compgen -G "/out/compose-$cmd-*.env" >/dev/null || {
++      cat /tmp/fomo-helper-capture/"$cmd".txt >&2
++      fail "$cmd did not reach docker compose"
++    }
++  done
++fi
++
++# The filtered env files hold passwords; none outlive the helper.
++compgen -G "/run/fomo-allow-*" >/dev/null && fail "filtered env file left in /run"
+ echo "deploy_helper_env=allowlist"
+ echo "backup_ciphertext=root_0700"
+-- 
+2.47.3
+
