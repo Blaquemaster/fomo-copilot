@@ -4,7 +4,14 @@ import { timingSafeEqual } from "node:crypto";
 import type pg from "pg";
 
 import { ENTRY_DEADLINE_MS, ENTRY_DUE_MS } from "./entryWindow.js";
-import { sizeEntryLamports } from "./entrySizing.js";
+import {
+  REFERENCE_FRESHNESS_MS,
+  REFERENCE_ORDER_SKEW_MS,
+  SOL_MINT,
+  SWAP_SLIPPAGE_BPS,
+  USDC_MINT,
+  sizeEntryLamports,
+} from "./entrySizing.js";
 import { exposureKey, PRIMARY_CLUSTER, PRIMARY_EXECUTION_DOMAIN } from "./exposure.js";
 import { fomoFeeUsd } from "../phasec/quote.js";
 import { LIVE_FEE_RESERVE_LAMPORTS, type FeeFundingRpc } from "./feeFunding.js";
@@ -44,6 +51,105 @@ export interface RiskControl {
   maxFee: number;
 }
 
+/** The entry quotes an authorization is bound to, or why there is no binding. */
+export type EntryQuoteBinding =
+  | { ok: true; lamports: number; minOutFloor: number; referenceId: string; orderId: string }
+  | { ok: false; reason: string };
+
+/** Row shape the binding check reads: an order quote and the reference it was sized from. */
+export interface EntryQuoteRows {
+  order: {
+    id: string;
+    inputMint: string;
+    outputMint: string;
+    inAmount: string;
+    outAmount: string;
+    requestAt: number;
+    responseAt: number;
+    expiresAt: number | null;
+    recordedByExecutor: boolean;
+    usedByOtherIntent: boolean;
+  };
+  reference: {
+    id: string;
+    kind: string;
+    inputMint: string;
+    outputMint: string;
+    inAmount: string;
+    outAmount: string;
+    requestAt: number;
+    responseAt: number;
+    expiresAt: number | null;
+    recordedByExecutor: boolean;
+  } | null;
+  now: number;
+}
+
+/**
+ * Checks an order quote against the reference it names. The reference is taken from the order
+ * row, never from the executor. Freshness counts from request dispatch.
+ */
+export function bindEntryQuotes(rows: EntryQuoteRows | null, mint: string): EntryQuoteBinding {
+  if (!rows) return { ok: false, reason: "order_quote_missing" };
+  const { order, reference, now } = rows;
+  if (!reference || reference.kind !== "reference") {
+    return { ok: false, reason: "reference_quote_missing" };
+  }
+  if (order.recordedByExecutor || reference.recordedByExecutor) {
+    return { ok: false, reason: "executor_supplied_quote" };
+  }
+  if (
+    reference.inputMint !== SOL_MINT ||
+    reference.outputMint !== USDC_MINT ||
+    reference.inAmount !== "1000000000"
+  ) {
+    return { ok: false, reason: "reference_wrong_currency" };
+  }
+  if (order.inputMint !== SOL_MINT || order.outputMint !== mint) {
+    return { ok: false, reason: "order_wrong_mint" };
+  }
+  if (reference.requestAt < now - REFERENCE_FRESHNESS_MS || reference.responseAt > now + 5_000) {
+    return { ok: false, reason: "reference_stale" };
+  }
+  if (order.requestAt < now - REFERENCE_FRESHNESS_MS || order.responseAt > now + 5_000) {
+    return { ok: false, reason: "order_stale" };
+  }
+  if (
+    (reference.expiresAt !== null && reference.expiresAt <= now) ||
+    (order.expiresAt !== null && order.expiresAt <= now)
+  ) {
+    return { ok: false, reason: "quote_expired" };
+  }
+  if (Math.abs(order.responseAt - reference.responseAt) > REFERENCE_ORDER_SKEW_MS) {
+    return { ok: false, reason: "quote_skew" };
+  }
+  if (order.usedByOtherIntent) return { ok: false, reason: "quote_reused" };
+  const lamports = sizeEntryLamports({ usdcAtomsOut: reference.outAmount });
+  if (lamports === null || lamports > BigInt(Number.MAX_SAFE_INTEGER)) {
+    return { ok: false, reason: "reference_quote_missing" };
+  }
+  if (order.inAmount !== lamports.toString()) {
+    return { ok: false, reason: "order_size_mismatch" };
+  }
+  let quotedOut: bigint;
+  try {
+    quotedOut = BigInt(order.outAmount);
+  } catch {
+    return { ok: false, reason: "order_quote_missing" };
+  }
+  if (quotedOut <= 0n || quotedOut > BigInt(Number.MAX_SAFE_INTEGER)) {
+    return { ok: false, reason: "order_quote_missing" };
+  }
+  const floor = (quotedOut * BigInt(10_000 - SWAP_SLIPPAGE_BPS)) / 10_000n;
+  return {
+    ok: true,
+    lamports: Number(lamports),
+    minOutFloor: Number(floor),
+    referenceId: reference.id,
+    orderId: order.id,
+  };
+}
+
 export interface AuthorizationStore {
   control(): Promise<RiskControl | null>;
   /** Frozen eligible-decision time for this intent. The authorizer derives the deadline from it. */
@@ -58,6 +164,8 @@ export interface AuthorizationStore {
       amount: number;
     };
     authorization: DurableAuthorization;
+    /** Entry quotes this authorization is bound to. Recorded with it. */
+    quotes?: { referenceId: string; orderId: string } | null;
   }): Promise<"created" | "exists" | "exposure">;
   consume(
     intentId: string,
@@ -107,11 +215,16 @@ export interface AuthorizationStore {
   /** Qualification for this run, when the admission path recorded one. */
   qualificationFor?(runId: string): Promise<{ mint: string; policy: string } | null>;
   /**
-   * Lamports authorized for a new entry, taken from the latest fresh SOL→USDC reference
-   * quote. Null when that quote is missing, stale, or not USDC. The executor does not
-   * supply this number.
+   * The entry quotes this message was built from, chosen by the authorizer from recorded quote
+   * evidence and checked by bindEntryQuotes. The executor supplies no quote, id or price; the
+   * reference comes from the order row, and neither row can be executor-written.
    */
-  boundEntryLamports?(): Promise<number | null>;
+  boundEntry?(input: {
+    mint: string;
+    intentId: string;
+    inAmount: number;
+    minOut: number;
+  }): Promise<EntryQuoteBinding>;
 }
 
 export function issueAuthorization(
@@ -236,6 +349,7 @@ export async function authorizeIntent(
   if (!reviewed.ok) return reviewed;
   let entryDeadline: number | null = null;
   let entryDue: number | null = null;
+  let entryQuotes: { referenceId: string; orderId: string } | null = null;
   if (input.purpose === "entry") {
     let t0: number | null;
     try {
@@ -248,10 +362,24 @@ export async function authorizeIntent(
     // The frozen schedule enters at T0+180s. Before that the run is scheduled, not signable,
     // whatever the executor's clock says. Nothing is reserved.
     if (entryDue !== null && input.at < entryDue) return { ok: false, reason: "entry_not_due" };
-    if (store.boundEntryLamports) {
-      const lamports = await store.boundEntryLamports();
-      if (lamports === null) return { ok: false, reason: "reference_quote_missing" };
-      if (reviewed.terms.inAmount !== lamports) return { ok: false, reason: "size_mismatch" };
+    if (store.boundEntry) {
+      let bound: EntryQuoteBinding;
+      try {
+        bound = await store.boundEntry({
+          mint: input.mint,
+          intentId: input.intentId,
+          inAmount: reviewed.terms.inAmount,
+          minOut: reviewed.terms.minOut,
+        });
+      } catch {
+        return { ok: false, reason: "control_unreadable" };
+      }
+      if (!bound.ok) return bound;
+      if (reviewed.terms.inAmount !== bound.lamports) return { ok: false, reason: "size_mismatch" };
+      if (reviewed.terms.minOut < bound.minOutFloor) {
+        return { ok: false, reason: "min_out_below_order" };
+      }
+      entryQuotes = { referenceId: bound.referenceId, orderId: bound.orderId };
     }
   }
   const issued = issueAuthorization(control, await store.reservedTotal(input.intentId), {
@@ -269,6 +397,7 @@ export async function authorizeIntent(
       amount: issued.reservationAmount,
     },
     authorization: issued.authorization,
+    quotes: entryQuotes,
   });
   if (saved === "exists") return { ok: false, reason: "single_intent" };
   if (saved === "exposure") return { ok: false, reason: "exposure_open" };
@@ -371,6 +500,8 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
       amount: number;
     };
     authorization: DurableAuthorization;
+    /** Entry quotes this authorization is bound to. Recorded with it. */
+    quotes?: { referenceId: string; orderId: string } | null;
   }): Promise<"created" | "exists" | "exposure"> {
     if (input.reservation.purpose === "entry") {
       const key = exposureKey({
@@ -659,22 +790,92 @@ export function createPostgresAuthorizationStore(
       );
       return Number(result.rows[0]?.total ?? "0");
     },
-    async boundEntryLamports() {
-      const quote = await pool.query<{ out_amount: string }>(
-        `select out_amount from reference_quote
-         where kind = 'reference'
-           and input_mint = 'So11111111111111111111111111111111111111112'
-           and output_mint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
-           and response_at >= clock_timestamp() - interval '15 seconds'
-           and (expires_at is null or expires_at > clock_timestamp())
-         order by response_at desc
-         limit 1`,
+    async boundEntry(input) {
+      const found = await pool.query<{
+        o_id: string;
+        o_input: string;
+        o_output: string;
+        o_in: string;
+        o_out: string;
+        o_request: Date;
+        o_response: Date;
+        o_expires: Date | null;
+        o_exec: boolean;
+        o_used: boolean;
+        r_id: string | null;
+        r_kind: string | null;
+        r_input: string | null;
+        r_output: string | null;
+        r_in: string | null;
+        r_out: string | null;
+        r_request: Date | null;
+        r_response: Date | null;
+        r_expires: Date | null;
+        r_exec: boolean | null;
+        now: Date;
+      }>(
+        `select o.id as o_id, o.input_mint as o_input, o.output_mint as o_output,
+                o.in_amount as o_in, o.out_amount as o_out, o.request_at as o_request,
+                o.response_at as o_response, o.expires_at as o_expires,
+                is_execution_worker(o.recorded_by) as o_exec,
+                exists (
+                  select 1 from risk_authorization a
+                  where a.order_quote_id = o.id and a.intent_id <> $2
+                ) as o_used,
+                r.id as r_id, r.kind as r_kind, r.input_mint as r_input, r.output_mint as r_output,
+                r.in_amount as r_in, r.out_amount as r_out, r.request_at as r_request,
+                r.response_at as r_response, r.expires_at as r_expires,
+                is_execution_worker(r.recorded_by) as r_exec,
+                clock_timestamp() as now
+         from reference_quote o
+         left join reference_quote r on r.id = o.reference_id
+         where o.kind = 'order' and o.output_mint = $1
+         order by o.response_at desc
+         limit 5`,
+        [input.mint, input.intentId],
       );
-      const atoms = quote.rows[0]?.out_amount;
-      if (!atoms) return null;
-      const lamports = sizeEntryLamports({ usdcAtomsOut: atoms });
-      if (lamports === null || lamports > BigInt(Number.MAX_SAFE_INTEGER)) return null;
-      return Number(lamports);
+      let first: EntryQuoteBinding | null = null;
+      for (const row of found.rows) {
+        const bound = bindEntryQuotes(
+          {
+            order: {
+              id: row.o_id,
+              inputMint: row.o_input,
+              outputMint: row.o_output,
+              inAmount: row.o_in,
+              outAmount: row.o_out,
+              requestAt: row.o_request.getTime(),
+              responseAt: row.o_response.getTime(),
+              expiresAt: row.o_expires?.getTime() ?? null,
+              recordedByExecutor: row.o_exec,
+              usedByOtherIntent: row.o_used,
+            },
+            reference:
+              row.r_id && row.r_request && row.r_response
+                ? {
+                    id: row.r_id,
+                    kind: row.r_kind ?? "",
+                    inputMint: row.r_input ?? "",
+                    outputMint: row.r_output ?? "",
+                    inAmount: row.r_in ?? "",
+                    outAmount: row.r_out ?? "",
+                    requestAt: row.r_request.getTime(),
+                    responseAt: row.r_response.getTime(),
+                    expiresAt: row.r_expires?.getTime() ?? null,
+                    recordedByExecutor: row.r_exec ?? true,
+                  }
+                : null,
+            now: row.now.getTime(),
+          },
+          input.mint,
+        );
+        first ??= bound;
+        // The message must match one valid recorded order exactly: its size and its floor.
+        if (bound.ok && bound.lamports === input.inAmount && input.minOut >= bound.minOutFloor) {
+          return bound;
+        }
+      }
+      return first ?? { ok: false, reason: "order_quote_missing" };
     },
     async save(input) {
       const client = await pool.connect();
@@ -761,6 +962,13 @@ export function createPostgresAuthorizationStore(
               fomoFeeUsd(20, "solana_lowest_fee"),
             ]);
           }
+          if (input.quotes) {
+            await client.query(
+              `update risk_authorization set reference_quote_id = $2, order_quote_id = $3
+               where intent_id = $1`,
+              [input.authorization.intentId, input.quotes.referenceId, input.quotes.orderId],
+            );
+          }
           await client.query("commit");
           return "created";
         }
@@ -814,6 +1022,13 @@ export function createPostgresAuthorizationStore(
             fomoFeeUsd(20, "solana_other"),
             fomoFeeUsd(20, "solana_lowest_fee"),
           ]);
+        }
+        if (input.quotes) {
+          await client.query(
+            `update risk_authorization set reference_quote_id = $2, order_quote_id = $3
+             where intent_id = $1`,
+            [input.authorization.intentId, input.quotes.referenceId, input.quotes.orderId],
+          );
         }
         await client.query("commit");
         return "created";

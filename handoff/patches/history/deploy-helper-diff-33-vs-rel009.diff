@@ -1,0 +1,95 @@
+diff --git a/docs/completion/deploy-helper-privileges.txt b/docs/completion/deploy-helper-privileges.txt
+index 1035d18..b8ac5d6 100644
+--- a/docs/completion/deploy-helper-privileges.txt
++++ b/docs/completion/deploy-helper-privileges.txt
+@@ -15,5 +15,15 @@ diagnostic-start
+ diagnostic-stop
+ migrate
+ 
++backup, promote, diagnostic-start and migrate pass /etc/fomo/production.env to containers. The
++helper refuses that file when it is not root-owned, when it sets AUTOBUY_LIVE_CONFIRMED,
++AUTHORIZER_TOKEN, any SIGNER_* variable, SIGNING_KEY or WALLET_PRIVATE_KEY, or when it sets
++AUTOBUY_MODE to anything other than off or dry_run. install-rollback refuses rollback sources
++that are not root-owned.
++
++promote, diagnostic-start and migrate pull ghcr.io/blaquemaster/fomo-copilot/ingestor@<digest>
++from the root-owned authorization manifest. A release with pushed:false needs the separately
++approved publish step first.
++
+ Export sudoers stay separate:
+ fomo-deploy ALL=(root) NOPASSWD: /usr/local/sbin/fomo-export-helper health, /usr/local/sbin/fomo-export-helper create-role, /usr/local/sbin/fomo-export-helper export-bundle, /usr/local/sbin/fomo-export-helper remove-role
+diff --git a/scripts/fomo-deploy-helper b/scripts/fomo-deploy-helper
+index 7029154..a297f75 100755
+--- a/scripts/fomo-deploy-helper
++++ b/scripts/fomo-deploy-helper
+@@ -30,6 +30,20 @@ root_owned() {
+   [[ $((8#$mode & 0022)) -eq 0 ]] || reject "$file is writable by someone other than root"
+ }
+ 
++# --env-file passes every key in the file to the container. Unsetting a variable in this shell
++# does not remove it from the file, so signer or authorizer settings, a live confirmation, or an
++# AUTOBUY_MODE other than off or dry_run there are refused.
++env_file_clean() {
++  root_owned "$env_file"
++  if grep -Eq '^[[:space:]]*(export[[:space:]]+)?(AUTOBUY_LIVE_CONFIRMED|AUTHORIZER_TOKEN|SIGNER_[A-Z_]*|SIGNING_KEY|WALLET_PRIVATE_KEY)[[:space:]]*=' "$env_file"; then
++    reject "$env_file carries a signer or authorizer setting or a live confirmation"
++  fi
++  if grep -Eq '^[[:space:]]*(export[[:space:]]+)?AUTOBUY_MODE[[:space:]]*=' "$env_file" &&
++    ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?AUTOBUY_MODE[[:space:]]*=[[:space:]]*"?(off|dry_run)"?[[:space:]]*$' "$env_file"; then
++    reject "$env_file sets AUTOBUY_MODE to something other than off or dry_run"
++  fi
++}
++
+ if [[ "$(id -u)" -ne 0 ]]; then
+   reject "the helper runs as root through sudo"
+ fi
+@@ -87,7 +101,7 @@ case "$command" in
+     echo "rehearse targets the existing postgres stack"
+     ;;
+   backup)
+-    root_owned "$env_file"
++    env_file_clean
+     stamp=$(date -u +%Y%m%dT%H%M%SZ)
+     install -d -m 750 -o fomo-deploy -g fomo-deploy /home/fomo-deploy/backups
+     docker compose --project-name "$project" --env-file "$env_file" -f "$compose_file" exec -T postgres \
+@@ -98,7 +112,7 @@ case "$command" in
+     echo "backup written under /home/fomo-deploy/backups"
+     ;;
+   promote)
+-    root_owned "$env_file"
++    env_file_clean
+     ref="ghcr.io/blaquemaster/fomo-copilot/ingestor@${manifest_digest}"
+     docker pull "$ref"
+     cat >/etc/fomo/ingestor-image.yml <<EOF
+@@ -117,6 +131,9 @@ EOF
+     ;;
+   install-rollback)
+     install -d -m 755 -o root -g root /usr/local/lib/fomo /etc/fomo
++    root_owned /usr/local/lib/fomo/rollback-src/approved-rollback.sh
++    root_owned /usr/local/lib/fomo/rollback-src/rollback-decision.mjs
++    root_owned /usr/local/lib/fomo/rollback-src/rollback-manifest.json
+     install -m 755 -o root -g root /usr/local/lib/fomo/rollback-src/approved-rollback.sh /usr/local/lib/fomo/approved-rollback.sh
+     install -m 644 -o root -g root /usr/local/lib/fomo/rollback-src/rollback-decision.mjs /usr/local/lib/fomo/rollback-decision.mjs
+     install -m 644 -o root -g root /usr/local/lib/fomo/rollback-src/rollback-manifest.json /etc/fomo/rollback-manifest.json
+@@ -151,9 +168,8 @@ EOF
+     if docker ps --filter "name=^/${diagnostic_name}$" --format '{{.Names}}' | grep -qx "$diagnostic_name"; then
+       reject "diagnostic is already running"
+     fi
+-    root_owned "$env_file"
++    env_file_clean
+     ref="ghcr.io/blaquemaster/fomo-copilot/ingestor@${manifest_digest}"
+-    unset AUTOBUY_LIVE_CONFIRMED SIGNING_KEY WALLET_PRIVATE_KEY
+     docker pull "$ref"
+     docker rm -f "$diagnostic_name" >/dev/null 2>&1 || true
+     docker run -d --name "$diagnostic_name" \
+@@ -180,9 +196,8 @@ EOF
+     ;;
+   migrate)
+     [[ "$postgres_present" == "present" && "$volume_present" == "yes" ]] || reject "the fixed postgres container or volume is not the existing one"
+-    root_owned "$env_file"
++    env_file_clean
+     ref="ghcr.io/blaquemaster/fomo-copilot/ingestor@${manifest_digest}"
+-    unset AUTOBUY_LIVE_CONFIRMED SIGNING_KEY WALLET_PRIVATE_KEY
+     docker pull "$ref"
+     docker rm -f fomo-copilot-migrate >/dev/null 2>&1 || true
+     docker run --rm --name fomo-copilot-migrate \

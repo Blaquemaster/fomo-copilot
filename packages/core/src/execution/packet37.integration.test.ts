@@ -14,13 +14,13 @@ import {
   openEntryRun,
   recordFillInventory,
   reserveExitLeg,
-  runExecutorOnce,
   recordSimulatedOutcome,
   settleSimulatedExit,
   settleSimulatedOutcome,
   settleSimulatedFills,
   type ExecutorClients,
 } from "../workflow/servicePass.js";
+import { recordTestEntryQuotes, runExecutorOnce } from "./entryQuotes.testSupport.js";
 import { accountFromLabel } from "./message.js";
 import {
   authorizeIntent,
@@ -237,8 +237,11 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     for (const role of [AUTH_ROLE, EXEC_ROLE]) {
       await admin.query(`
         do $$ begin
+          if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
+            create role fomo_exec nologin;
+          end if;
           if not exists (select 1 from pg_roles where rolname = '${role}') then
-            create role ${role} login password 'password1';
+            create role ${role} login password 'password1'${role.startsWith("fomo_exec") ? " in role fomo_exec" : ""};
           end if;
         end $$
       `);
@@ -371,6 +374,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     if (previous !== undefined) process.env["EXECUTION_DOMAIN"] = previous;
     expect(configured.executionDomain).toBe("simulated:alpha");
 
+    await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
     const denied = await post(`${authorizer.url}/authorize`, {
       intentId: "no-funds",
       mint: MINTS[0],
@@ -388,6 +392,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       at: new Date(Date.now() - 185_000),
     });
     const opened = await openEntryRun(box.exec, MINTS[0] ?? "");
+    await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
     const issued = await post(`${authorizer.url}/authorize`, {
       intentId: opened.runId,
       mint: MINTS[0],
@@ -452,6 +457,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       const at = new Date(Date.now() - 185_000);
       await admitQualifiedCandidate(box.db, { mint, at });
       const run = await openEntryRun(box.exec, mint);
+      await recordTestEntryQuotes(box.db, { mints: [mint] });
       const result = await post(`${authorizer.url}/authorize`, {
         intentId: run.runId,
         mint,
@@ -594,6 +600,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
     await admitQualifiedCandidate(box.db, { mint: freshMint, at: staleAt });
     const staleRun = await openEntryRun(box.exec, freshMint);
     expect(staleRun.t0.getTime()).toBe(staleAt.getTime());
+    await recordTestEntryQuotes(box.db, { mints: [freshMint] });
     const revived = await authorizeIntent(createPostgresAuthorizationStore(box.auth), {
       intentId: staleRun.runId,
       mint: freshMint,
@@ -612,6 +619,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       feeFunding: unknown,
     });
     closers.push(() => blind.close());
+    await recordTestEntryQuotes(box.db, { mints: [freshMint] });
     const blocked = await post(`${blind.url}/authorize`, {
       intentId: "blind-entry",
       mint: freshMint,
@@ -944,6 +952,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
         .rowCount,
     ).toBe(0);
     // Before its due time the authorizer itself refuses run B, whatever the executor says.
+    await recordTestEntryQuotes(box.db, { mints: [mint] });
     const direct = await post(`${authorizer.url}/authorize`, {
       intentId: runB,
       mint,

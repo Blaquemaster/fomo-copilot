@@ -1,0 +1,848 @@
+From 962c898679fa1e8ddd57015b794f422e18d6eb18 Mon Sep 17 00:00:00 2001
+From: "Grok Bot (for Arvin Morgan)" <grok-bot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 16:40:11 -0500
+Subject: [PATCH] REL-017: pin pg_temp last, revoke TEMP, quote-backed fill
+ service, and remove executor-chosen quantities, holdings, checkpoint outcomes
+ and cash edits
+
+---
+ infra/sql/fomo-product-roles.sql              |  25 +-
+ packages/core/src/db/ingest.ts                | 140 ++++++++--
+ packages/core/src/db/phasec.ts                |   7 +-
+ .../execution/packet37.integration.test.ts    |   9 +-
+ .../src/execution/rel015.integration.test.ts  |  54 ++--
+ .../src/execution/rel016.integration.test.ts  |  40 ++-
+ .../src/execution/rel017.integration.test.ts  | 252 ++++++++++++++++++
+ packages/core/src/workflow/servicePass.ts     |  69 +++++
+ 8 files changed, 531 insertions(+), 65 deletions(-)
+ create mode 100644 packages/core/src/execution/rel017.integration.test.ts
+
+diff --git a/infra/sql/fomo-product-roles.sql b/infra/sql/fomo-product-roles.sql
+index ae8d453..c058ba0 100644
+--- a/infra/sql/fomo-product-roles.sql
++++ b/infra/sql/fomo-product-roles.sql
+@@ -21,6 +21,8 @@ CREATE ROLE fomo_report LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
+   CONNECTION LIMIT 4 PASSWORD :'role_password';
+ 
+ REVOKE CREATE ON SCHEMA public FROM fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
++-- No service needs temporary tables. A temporary table can shadow a real one by name.
++REVOKE TEMPORARY ON DATABASE :"dbname" FROM PUBLIC;
+ GRANT CONNECT ON DATABASE :"dbname" TO fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
+ GRANT USAGE ON SCHEMA public TO fomo_ingest, fomo_screen, fomo_exec, fomo_auth, fomo_report;
+ 
+@@ -109,6 +111,9 @@ GRANT SELECT ON TABLE exit_leg TO fomo_screen;
+ GRANT SELECT ON TABLE risk_reservation TO fomo_screen;
+ GRANT SELECT ON TABLE simulated_outcome TO fomo_screen;
+ GRANT SELECT ON TABLE risk_authorization TO fomo_screen;
++-- The quote service records simulated entry fills from a fresh quote, through a checked function.
++GRANT SELECT ON TABLE cash_entry, execution_checkpoint TO fomo_screen;
++GRANT EXECUTE ON FUNCTION record_simulated_fill(text, double precision, timestamptz, text, text) TO fomo_screen;
+ GRANT USAGE, SELECT ON SEQUENCE phasec_candidate_id_seq, phasec_alert_id_seq TO fomo_screen;
+ REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE raw_events FROM fomo_screen;
+ 
+@@ -126,9 +131,17 @@ REVOKE UPDATE, DELETE, TRUNCATE ON TABLE
+   autobuy_intent, phasec_execution, phasec_quote_attempt, phasec_quote_failure, raw_events
+   FROM fomo_exec;
+ GRANT SELECT, INSERT, UPDATE ON TABLE
+-  workflow_step, completion_decision, cash_entry, owner_position, owner_service,
+-  execution_checkpoint, execution_park, execution_claim
++  workflow_step, completion_decision, owner_service, execution_park, execution_claim
+   TO fomo_exec;
++-- Cash amounts, fills, holdings and checkpoint outcomes are not executor-chosen. The executor
++-- inserts its zero-amount attempt marker and checkpoints, renews checkpoint ownership, and
++-- records the admitted reservation on owner_position. Everything else goes through the
++-- checked functions below.
++GRANT SELECT, INSERT ON TABLE cash_entry, execution_checkpoint TO fomo_exec;
++REVOKE UPDATE ON TABLE cash_entry, execution_checkpoint, owner_position FROM fomo_exec;
++GRANT UPDATE (worker_id, recorded_at) ON TABLE execution_checkpoint TO fomo_exec;
++REVOKE INSERT ON TABLE owner_position FROM fomo_exec;
++GRANT INSERT (mint, reserved, observed_at), UPDATE (reserved, observed_at) ON TABLE owner_position TO fomo_exec;
+ -- The executor inserts a frozen enrollment once. It cannot change timing (t0, entry_due,
+ -- entry_deadline), run identity (id), or frozen-policy fields. Outcome updates stay on
+ -- completion_decision, which the executor already updates.
+@@ -152,14 +165,14 @@ GRANT EXECUTE ON FUNCTION apply_simulated_settlement(text, text, double precisio
+ GRANT EXECUTE ON FUNCTION reserve_exit_leg(text, double precision) TO fomo_exec;
+ GRANT EXECUTE ON FUNCTION reserve_exit_leg(text, double precision, text) TO fomo_exec;
+ GRANT EXECUTE ON FUNCTION book_simulated_holding(text) TO fomo_exec;
+-GRANT EXECUTE ON FUNCTION record_fill_marker(text, text, double precision, text, text) TO fomo_exec;
++REVOKE EXECUTE ON FUNCTION record_fill_marker(text, text, double precision, text, text) FROM fomo_exec;
+ GRANT EXECUTE ON FUNCTION apply_execution_receipt(text) TO fomo_exec;
+ GRANT EXECUTE ON FUNCTION record_partial_marker(text, text) TO fomo_exec;
+ GRANT EXECUTE ON FUNCTION record_checkpoint_fee(text, text) TO fomo_exec;
+ GRANT EXECUTE ON FUNCTION mark_exit_leg_signed(text) TO fomo_exec;
+--- Settlement turns an entry reservation into a simulated holding (purpose only). The executor
+--- still cannot create a reservation or change its amount.
+-GRANT UPDATE (purpose) ON TABLE risk_reservation TO fomo_exec;
++-- Settlement turns an entry reservation into a simulated holding inside book_simulated_holding.
++-- The executor cannot create a reservation, change its amount or change its purpose.
++REVOKE UPDATE ON TABLE risk_reservation FROM fomo_exec;
+ GRANT SELECT ON TABLE
+   risk_control, risk_reservation, risk_authorization, replay_observation, execution_receipt
+   TO fomo_exec;
+diff --git a/packages/core/src/db/ingest.ts b/packages/core/src/db/ingest.ts
+index 89438ab..2f59a8b 100644
+--- a/packages/core/src/db/ingest.ts
++++ b/packages/core/src/db/ingest.ts
+@@ -2123,22 +2123,90 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+       for each row execute function risk_reservation_purpose_guard()
+     `);
+     // Sale proceeds come only from a settled quote outcome (security definer, owner rights).
+-    // The executor still records fills, costs and fees it observed, but never proceeds or a
+-    // negative fee, so the report's cash cannot be raised by an executor-written row.
++    // The executor writes only its zero-amount attempt marker directly. Fills, costs, fees,
++    // corrections and proceeds come from validated security-definer functions, which run as
++    // the owner, so current_user is not fomo_exec there and those writes still land.
+     await client.query(`
+       create or replace function cash_entry_executor_guard() returns trigger
+       language plpgsql as $$
+       begin
+-        -- A direct executor insert chooses the amount. Security-definer functions run as the
+-        -- owner, so current_user is not fomo_exec, and those validated writes still land.
+-        if session_user like 'fomo_exec%' and current_user like 'fomo_exec%'
+-           and new.kind in ('cost', 'proceeds', 'fee', 'correction', 'release') then
+-          raise exception 'cash amounts are not chosen by the executor' using errcode = '42501';
++        if session_user like 'fomo_exec%' and current_user like 'fomo_exec%' then
++          if tg_op = 'UPDATE' then
++            raise exception 'cash rows are not edited by the executor' using errcode = '42501';
++          end if;
++          if not (new.kind = 'attempt' and new.amount = 0) then
++            raise exception 'cash amounts are not chosen by the executor' using errcode = '42501';
++          end if;
+         end if;
+         return new;
+       end
+       $$
+     `);
++    // A simulated entry fill comes from the trusted quote service (fomo_screen), never from the
++    // executor. The quantity must meet the signed minimum output and the quote must be fresh.
++    // The fill time is the database's clock, so the 60-minute hold starts at the persisted fill.
++    await client.query(`
++      create or replace function record_simulated_fill(
++        p_intent text, p_quantity double precision, p_observed timestamptz, p_route text, p_model text
++      ) returns text
++      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
++      declare
++        rec risk_reservation%rowtype;
++        signed_floor double precision;
++      begin
++        select * into rec from risk_reservation where id = p_intent for update;
++        if not found or rec.purpose <> 'entry' then
++          return 'not_an_open_entry';
++        end if;
++        if exists (select 1 from cash_entry where intent_id = p_intent and kind = 'fill') then
++          return 'duplicate';
++        end if;
++        select a.min_out into signed_floor
++        from risk_authorization a
++        where a.intent_id = p_intent and a.signature is not null;
++        if not found then
++          return 'not_signed';
++        end if;
++        if exists (
++          select 1 from execution_checkpoint k
++          where k.intent_id = p_intent
++            and (k.stage in ('submitted', 'ambiguous') or k.outcome = 'ambiguous')
++        ) then
++          return 'uncertain';
++        end if;
++        if p_quantity is null or p_quantity <= 0 or p_quantity < signed_floor then
++          return 'below_signed_minimum';
++        end if;
++        if p_observed is null or p_observed > now() + interval '5 seconds'
++           or p_observed < now() - interval '60 seconds' then
++          return 'stale_quote';
++        end if;
++        insert into cash_entry
++          (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
++        values (
++          p_intent, p_intent, 'simulated-fill:' || p_intent, 'fill', p_quantity,
++          'quantity=simulated route=' || coalesce(p_route, '') || ' model=' || coalesce(p_model, ''),
++          'simulated', now()
++        );
++        insert into owner_position (mint, reserved, observed_at, holding, quantity)
++        values (rec.mint, 0, now(), 'simulated', p_quantity)
++        on conflict (mint) do update
++          set holding = case
++                when owner_position.holding = 'confirmed' then owner_position.holding
++                else excluded.holding
++              end,
++              quantity = case
++                when owner_position.holding = 'confirmed' then owner_position.quantity
++                else excluded.quantity
++              end,
++              observed_at = excluded.observed_at;
++        return 'recorded';
++      end
++      $$
++    `);
++    await client.query(
++      "revoke all on function record_simulated_fill(text, double precision, timestamptz, text, text) from public",
++    );
+     await client.query(`
+       create or replace function book_simulated_holding(p_intent text) returns boolean
+       language plpgsql security definer set search_path = public as $$
+@@ -2294,22 +2362,6 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+       before insert or update on cash_entry
+       for each row execute function cash_entry_executor_guard()
+     `);
+-    await client.query(`
+-      do $$
+-      declare
+-        fn record;
+-      begin
+-        for fn in
+-          select p.oid::regprocedure as sig
+-          from pg_proc p
+-          join pg_namespace n on n.oid = p.pronamespace
+-          where n.nspname = 'public' and p.prosecdef
+-        loop
+-          execute format('revoke all on function %s from public', fn.sig);
+-          execute format('alter function %s set search_path = public', fn.sig);
+-        end loop;
+-      end $$
+-    `);
+     await client.query(`
+       create unique index if not exists risk_reservation_exposure_idx
+       on risk_reservation (execution_domain, cluster, account, mint)
+@@ -2356,7 +2408,14 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+           execute 'grant execute on function reserve_exit_leg(text, double precision) to fomo_exec';
+           execute 'grant execute on function reserve_exit_leg(text, double precision, text) to fomo_exec';
+           execute 'grant execute on function book_simulated_holding(text) to fomo_exec';
+-          execute 'grant execute on function record_fill_marker(text, text, double precision, text, text) to fomo_exec';
++          execute 'revoke execute on function record_fill_marker(text, text, double precision, text, text) from fomo_exec';
++          -- Quantities, holdings, cash amounts and checkpoint outcomes are not executor-chosen.
++          execute 'revoke update on table cash_entry from fomo_exec';
++          execute 'revoke insert, update on table owner_position from fomo_exec';
++          execute 'grant insert (mint, reserved, observed_at), update (reserved, observed_at) on table owner_position to fomo_exec';
++          execute 'revoke update on table execution_checkpoint from fomo_exec';
++          execute 'grant update (worker_id, recorded_at) on table execution_checkpoint to fomo_exec';
++          execute 'revoke update on table risk_reservation from fomo_exec';
+           execute 'grant execute on function apply_execution_receipt(text) to fomo_exec';
+           execute 'grant execute on function record_partial_marker(text, text) to fomo_exec';
+           execute 'grant execute on function record_checkpoint_fee(text, text) to fomo_exec';
+@@ -2368,6 +2427,8 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+           execute 'grant execute on function qualify_run(text, text, text, timestamptz, text, text) to fomo_screen';
+           execute 'grant execute on function create_simulated_outcome(text, text, text, double precision, text, text, text, double precision, double precision, timestamptz, timestamptz, text, text, timestamptz) to fomo_screen';
+           execute 'grant select on table exit_leg, simulated_outcome, risk_authorization, risk_reservation to fomo_screen';
++          execute 'grant select on table cash_entry, execution_checkpoint to fomo_screen';
++          execute 'grant execute on function record_simulated_fill(text, double precision, timestamptz, text, text) to fomo_screen';
+         end if;
+         if exists (select 1 from pg_roles where rolname = 'fomo_export') then
+           execute 'grant select on table execution_park to fomo_export';
+@@ -2407,6 +2468,37 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+          )`,
+       [[...PUMP_PROGRAMS], [...LAUNCHLAB_PROGRAMS], [...METEORA_LAUNCH_PROGRAMS]],
+     );
++    // Every function this migration owns resolves names in pg_catalog, then public, and only
++    // then pg_temp. Without pg_temp last, a caller's temporary table named like a real one is
++    // searched first, and a security-definer or trigger function would read it. Nobody needs
++    // temporary tables, so PUBLIC loses TEMPORARY on this database as well.
++    await client.query(`
++      do $$
++      declare
++        fn record;
++      begin
++        for fn in
++          select p.oid::regprocedure as sig, p.prosecdef as definer
++          from pg_proc p
++          join pg_namespace n on n.oid = p.pronamespace
++          join pg_language l on l.oid = p.prolang
++          where n.nspname = 'public'
++            and p.prokind = 'f'
++            and l.lanname in ('plpgsql', 'sql')
++            and pg_get_userbyid(p.proowner) = current_user
++        loop
++          if fn.definer then
++            execute format('revoke all on function %s from public', fn.sig);
++          end if;
++          execute format('alter function %s set search_path = pg_catalog, public, pg_temp', fn.sig);
++        end loop;
++        begin
++          execute format('revoke temporary on database %I from public', current_database());
++        exception
++          when insufficient_privilege then null;
++        end;
++      end $$
++    `);
+     await client.query("commit");
+   } catch (error) {
+     await client.query("rollback");
+diff --git a/packages/core/src/db/phasec.ts b/packages/core/src/db/phasec.ts
+index cd95a4e..d59b27d 100644
+--- a/packages/core/src/db/phasec.ts
++++ b/packages/core/src/db/phasec.ts
+@@ -2,7 +2,11 @@ import pg from "pg";
+ 
+ import { scheduleObservations, type CandidateLogRow } from "../phasec/outcomes.js";
+ import { POLICY_VERSION } from "../phasec/policy.js";
+-import { fixtureExitQuoteProvider, runQuoteOnce } from "../workflow/servicePass.js";
++import {
++  fixtureExitQuoteProvider,
++  runFillQuoteOnce,
++  runQuoteOnce,
++} from "../workflow/servicePass.js";
+ import { enrollmentId } from "../phasec/review3.js";
+ import type {
+   PassCoin,
+@@ -509,6 +513,7 @@ export class PhaseCRepository implements PhaseCStore {
+   }
+ 
+   async recordQuotedExits(at: Date): Promise<void> {
++    await runFillQuoteOnce(this.pool, fixtureExitQuoteProvider(), at);
+     await runQuoteOnce(this.pool, fixtureExitQuoteProvider(), at, {
+       domain: "simulated:primary",
+       chain: "solana",
+diff --git a/packages/core/src/execution/packet37.integration.test.ts b/packages/core/src/execution/packet37.integration.test.ts
+index eed98a8..a995927 100644
+--- a/packages/core/src/execution/packet37.integration.test.ts
++++ b/packages/core/src/execution/packet37.integration.test.ts
+@@ -374,7 +374,8 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+     expect(clocks.rows).toHaveLength(1);
+     expect(clocks.rows[0]?.t0.getTime()).toBe(opened.t0.getTime());
+ 
+-    await recordFillInventory(box.exec, {
++    // The fill stands in for the quote service (owner fixture). The executor cannot record one.
++    await recordFillInventory(box.db, {
+       mint: MINTS[0] ?? "",
+       runId: opened.runId,
+       chainEventId: "fill-open",
+@@ -413,7 +414,8 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+       });
+       expect(result.ok).toBe(true);
+       await signWith(run.runId, buyMessage(wallet, mint));
+-      await recordFillInventory(box.exec, {
++      // The fill stands in for the quote service (owner fixture). The executor cannot record one.
++      await recordFillInventory(box.db, {
+         mint,
+         runId: run.runId,
+         chainEventId: `fill-${event}`,
+@@ -892,7 +894,8 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+     expect(
+       (await box.db.query("select 1 from phasec_candidate where mint = $1", [mint])).rowCount,
+     ).toBe(1);
+-    await recordFillInventory(box.exec, {
++    // The fill stands in for the quote service (owner fixture). The executor cannot record one.
++    await recordFillInventory(box.db, {
+       mint,
+       runId: runB,
+       chainEventId: "fill-b",
+diff --git a/packages/core/src/execution/rel015.integration.test.ts b/packages/core/src/execution/rel015.integration.test.ts
+index cb672f3..0393f23 100644
+--- a/packages/core/src/execution/rel015.integration.test.ts
++++ b/packages/core/src/execution/rel015.integration.test.ts
+@@ -10,8 +10,10 @@ import { createPool, migrate } from "../index.js";
+ import { decodeBase58, encodeBase58 } from "../ingest/base58.js";
+ import {
+   admitQualifiedCandidate,
++  fixtureExitQuoteProvider,
+   openEntryRun,
+   recordFillInventory,
++  runFillQuoteOnce,
+   settleSimulatedExit,
+   settleSimulatedFills,
+ } from "../workflow/servicePass.js";
+@@ -173,24 +175,37 @@ describe.skipIf(!databaseUrl)("rel015 settlement evidence and fee commitments",
+     expect(
+       (await post(`${authorizer.url}/consume`, { intentId: run.runId, txHash: issued.txHash })).ok,
+     ).toBe(true);
+-    await box.exec.query(
+-      `insert into cash_entry (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
+-       values ($1,$1,'forged-fill','fill',0,'quantity=10','simulated',now())`,
+-      [run.runId],
+-    );
+-    await recordFillInventory(box.exec, {
+-      mint,
+-      runId: run.runId,
+-      chainEventId: "forged-inventory",
+-      quantity: 10,
+-      kind: "simulated",
+-      now: new Date(),
+-    });
++    // The executor can no longer write a fill, inventory or a purpose change at all.
++    await expect(
++      box.exec.query(
++        `insert into cash_entry (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
++         values ($1,$1,'forged-fill','fill',0,'quantity=10','simulated',now())`,
++        [run.runId],
++      ),
++    ).rejects.toThrow(/not chosen by the executor/);
++    await expect(
++      recordFillInventory(box.exec, {
++        mint,
++        runId: run.runId,
++        chainEventId: "forged-inventory",
++        quantity: 10,
++        kind: "simulated",
++        now: new Date(),
++      }),
++    ).rejects.toThrow(/permission denied/);
++    await expect(
++      box.exec.query("update owner_position set quantity = 10 where mint = $1", [mint]),
++    ).rejects.toThrow(/permission denied/);
+     await expect(
+       box.exec.query("update risk_reservation set purpose = 'simulated_holding' where id = $1", [
+         run.runId,
+       ]),
+-    ).rejects.toThrow(/signed entry/);
++    ).rejects.toThrow(/permission denied/);
++    // The quote service does not fill an entry that was never signed.
++    expect(await runFillQuoteOnce(box.db, fixtureExitQuoteProvider(), new Date())).toEqual({
++      filled: 0,
++      refused: 0,
++    });
+     expect(await settleSimulatedFills(box.exec, new Date())).toBe(0);
+     await expect(
+       settleSimulatedExit(box.exec, {
+@@ -260,13 +275,10 @@ describe.skipIf(!databaseUrl)("rel015 settlement evidence and fee commitments",
+     const second = await open(MINTS[1] ?? "");
+     expect(second.ok).toBe(false);
+     // Once the first is a simulated holding, its fee is no longer outstanding.
+-    await recordFillInventory(box.exec, {
+-      mint: MINTS[0] ?? "",
+-      runId: first.runId,
+-      chainEventId: "fill-first",
+-      quantity: 10,
+-      kind: "simulated",
+-      now: new Date(),
++    // The quote service records the fill of the signed entry from a fresh fixture quote.
++    expect(await runFillQuoteOnce(box.db, fixtureExitQuoteProvider(), new Date())).toEqual({
++      filled: 1,
++      refused: 0,
+     });
+     expect(await settleSimulatedFills(box.exec, new Date())).toBe(1);
+     const third = await open(MINTS[2] ?? "");
+diff --git a/packages/core/src/execution/rel016.integration.test.ts b/packages/core/src/execution/rel016.integration.test.ts
+index 9a0656f..9fb53e8 100644
+--- a/packages/core/src/execution/rel016.integration.test.ts
++++ b/packages/core/src/execution/rel016.integration.test.ts
+@@ -16,6 +16,7 @@ import {
+   recordSimulatedOutcome,
+   reserveExitLeg,
+   runExecutorOnce,
++  runFillQuoteOnce,
+   runQuoteOnce,
+   settleSimulatedFills,
+   settleSimulatedOutcome,
+@@ -590,19 +591,31 @@ describe.skipIf(!databaseUrl)(
+       expect(signed.state).toBe("submission_boundary_held");
+       expect(signed.submit).toBe(false);
+       delete process.env["WORKER_ID"];
+-      await recordFillInventory(box.exec, {
+-        mint,
+-        runId,
+-        chainEventId: "fill-flow",
+-        quantity: 10,
+-        kind: "simulated",
+-        now: new Date(),
++      // The fill comes from the quote service. The executor cannot record one.
++      await expect(
++        recordFillInventory(box.exec, {
++          mint,
++          runId,
++          chainEventId: "fill-flow",
++          quantity: 10,
++          kind: "simulated",
++          now: new Date(),
++        }),
++      ).rejects.toThrow(/permission denied/);
++      expect(await runFillQuoteOnce(screen, fixtureExitQuoteProvider(), new Date())).toEqual({
++        filled: 1,
++        refused: 0,
++      });
++      expect(await runFillQuoteOnce(screen, fixtureExitQuoteProvider(), new Date())).toEqual({
++        filled: 0,
++        refused: 0,
+       });
+       expect(await settleSimulatedFills(box.exec, new Date())).toBe(1);
+       const earlyExit = await runExecutorOnce(box.exec, { now: new Date(), clients });
+       expect(earlyExit.mint).not.toBe(mint);
+       const fillAt = await box.db.query<{ at: Date }>(
+-        "select recorded_at as at from cash_entry where chain_event_id = 'fill-flow' and kind = 'fill'",
++        "select recorded_at as at from cash_entry where chain_event_id = $1 and kind = 'fill'",
++        [`simulated-fill:${runId}`],
+       );
+       const due = new Date((fillAt.rows[0]?.at.getTime() ?? 0) + 60 * 60_000 + 1_000);
+       const exited = await runExecutorOnce(box.exec, { now: due, clients });
+@@ -629,11 +642,18 @@ describe.skipIf(!databaseUrl)(
+         ),
+       ).rejects.toThrow(/permission denied/);
+       const outcomeId = `outcome:${leg.rows[0]?.id}`;
+-      expect(await settleSimulatedOutcome(box.exec, outcomeId)).toBe(true);
++      // Two executor connections settle the same outcome at once: one books, both report settled.
++      expect(
++        await Promise.all([
++          settleSimulatedOutcome(box.exec, outcomeId),
++          settleSimulatedOutcome(box.exec, outcomeId),
++        ]),
++      ).toEqual([true, true]);
+       const cash = await box.db.query<{ n: string }>(
+         "select count(*)::text as n from cash_entry where kind = 'proceeds' and intent_id = $1",
+         [runId],
+       );
++      expect(cash.rows[0]?.n).toBe("1");
+       expect(await settleSimulatedOutcome(box.exec, outcomeId)).toBe(true);
+       const again = await box.db.query<{ n: string }>(
+         "select count(*)::text as n from cash_entry where kind = 'proceeds' and intent_id = $1",
+@@ -655,7 +675,7 @@ describe.skipIf(!databaseUrl)(
+            and (
+              not exists (
+                select 1 from unnest(coalesce(p.proconfig, array[]::text[])) cfg
+-               where cfg = 'search_path=public'
++               where cfg = 'search_path=pg_catalog, public, pg_temp'
+              )
+              or exists (
+                select 1 from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) acl
+diff --git a/packages/core/src/execution/rel017.integration.test.ts b/packages/core/src/execution/rel017.integration.test.ts
+new file mode 100644
+index 0000000..30be355
+--- /dev/null
++++ b/packages/core/src/execution/rel017.integration.test.ts
+@@ -0,0 +1,252 @@
++import { readFileSync } from "node:fs";
++import path from "node:path";
++import { fileURLToPath } from "node:url";
++
++import { afterAll, describe, expect, it } from "vitest";
++import type pg from "pg";
++
++import { createPool, migrate } from "../index.js";
++import { fixtureExitQuoteProvider, runFillQuoteOnce } from "../workflow/servicePass.js";
++
++const databaseUrl = process.env["PHASEC_TEST_DATABASE_URL"];
++const EXEC_ROLE = "fomo_exec_r17";
++const SCREEN_ROLE = "fomo_screen_r17";
++
++function roleStatements(role: "fomo_exec" | "fomo_screen"): string[] {
++  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
++  const file = readFileSync(path.join(root, "infra/sql/fomo-product-roles.sql"), "utf8");
++  return file
++    .replace(/^--.*$/gm, "")
++    .split(";")
++    .map((statement) => statement.trim())
++    .filter((statement) => new RegExp(`\\b(TO|FROM) ${role}$`).test(statement));
++}
++
++describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fill", () => {
++  const admin = createPool(databaseUrl ?? "");
++  const pools: pg.Pool[] = [];
++  const databases: string[] = [];
++
++  afterAll(async () => {
++    for (const p of pools) await p.end();
++    for (const name of databases) {
++      const url = new URL(databaseUrl ?? "");
++      url.pathname = `/${name}`;
++      const db = createPool(url.toString());
++      await db.query(`drop owned by ${EXEC_ROLE}, ${SCREEN_ROLE}`).catch(() => undefined);
++      await db.end();
++    }
++    await admin.query(`drop role if exists ${EXEC_ROLE}`).catch(() => undefined);
++    await admin.query(`drop role if exists ${SCREEN_ROLE}`).catch(() => undefined);
++    await admin.end();
++  });
++
++  async function fresh(name: string): Promise<{ db: pg.Pool; exec: pg.Pool; screen: pg.Pool }> {
++    for (const role of [EXEC_ROLE, SCREEN_ROLE]) {
++      await admin.query(`
++        do $$ begin
++          if not exists (select 1 from pg_roles where rolname = '${role}') then
++            create role ${role} login password 'password1';
++          end if;
++        end $$
++      `);
++    }
++    await admin.query(`drop database if exists ${name}`);
++    await admin.query(`create database ${name}`);
++    databases.push(name);
++    const url = new URL(databaseUrl ?? "");
++    url.pathname = `/${name}`;
++    const db = createPool(url.toString());
++    pools.push(db);
++    await migrate(db);
++    await db.query(`grant connect on database ${name} to ${EXEC_ROLE}, ${SCREEN_ROLE}`);
++    await db.query(`grant usage on schema public to ${EXEC_ROLE}, ${SCREEN_ROLE}`);
++    for (const [role, renamed] of [
++      ["fomo_exec", EXEC_ROLE],
++      ["fomo_screen", SCREEN_ROLE],
++    ] as const) {
++      for (const statement of roleStatements(role)) {
++        await db.query(statement.replaceAll(role, renamed));
++      }
++    }
++    const login = (role: string): pg.Pool => {
++      const u = new URL(url.toString());
++      u.username = role;
++      u.password = "password1";
++      const pool = createPool(u.toString());
++      pools.push(pool);
++      return pool;
++    };
++    return { db, exec: login(EXEC_ROLE), screen: login(SCREEN_ROLE) };
++  }
++
++  async function entry(
++    db: pg.Pool,
++    input: { id: string; mint: string; signed: boolean; minOut: number },
++  ): Promise<void> {
++    await db.query(
++      `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
++       values ($1, $2, 'entry', 5, now(), 'acct')`,
++      [input.id, input.mint],
++    );
++    await db.query(
++      `insert into risk_authorization
++         (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, min_out,
++          output_mint, destination, alt_pins, programs, expires_at, created_at, signer_status,
++          signature, consumed_at)
++       values ($1, $1, $2, 'acct', '[]', 5, 0.01, $3, $4, 'd', '[]', '[]',
++               now() + interval '1 hour', now(), $5, $6, now())`,
++      [
++        input.id,
++        `hash-${input.id}`,
++        input.minOut,
++        input.mint,
++        input.signed ? "signed" : "pending",
++        input.signed ? `sig-${input.id}` : null,
++      ],
++    );
++  }
++
++  it("gives no role temporary tables and pins every function's search path with pg_temp last", async () => {
++    const box = await fresh("fomo_r17_shadow");
++    await expect(box.exec.query("create temp table simulated_outcome (id text)")).rejects.toThrow(
++      /permission denied/,
++    );
++    await expect(box.screen.query("create temp table cash_entry (id text)")).rejects.toThrow(
++      /permission denied/,
++    );
++    const loose = async (): Promise<string[]> =>
++      (
++        await box.db.query<{ name: string }>(
++          `select p.oid::regprocedure::text as name
++           from pg_proc p
++           join pg_namespace n on n.oid = p.pronamespace
++           join pg_language l on l.oid = p.prolang
++           where n.nspname = 'public' and p.prokind = 'f' and l.lanname in ('plpgsql', 'sql')
++             and not exists (
++               select 1 from unnest(coalesce(p.proconfig, array[]::text[])) cfg
++               where cfg = 'search_path=pg_catalog, public, pg_temp'
++             )`,
++        )
++      ).rows.map((row) => row.name);
++    expect(await loose()).toEqual([]);
++    // An upgrade (a second migrator run) keeps it.
++    await migrate(box.db);
++    expect(await loose()).toEqual([]);
++  });
++
++  it("refuses executor-chosen quantities, holdings, cash rows, checkpoint outcomes and purposes", async () => {
++    const box = await fresh("fomo_r17_forge");
++    await box.db.query(
++      `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
++       values ('pos-h', 'HoldMint', 'simulated_holding', 5, now(), 'acct')`,
++    );
++    await box.db.query(
++      `insert into owner_position (mint, reserved, observed_at, holding, quantity)
++       values ('HoldMint', 0, now(), 'simulated', 10)`,
++    );
++    await box.db.query(
++      `insert into cash_entry (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
++       values ('pos-h', 'pos-h', 'fill-h', 'fill', 10, 'quantity=simulated', 'simulated', now())`,
++    );
++    await entry(box.db, { id: "ent-u", mint: "UncMint", signed: true, minOut: 1 });
++    await box.db.query(
++      `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
++       values ('ent-u', 'ambiguous', 'w1', 'ambiguous', now())`,
++    );
++    const denied = /permission denied|not chosen by the executor|not edited by the executor/;
++    for (const sql of [
++      "update owner_position set quantity = 1000000 where mint = 'HoldMint'",
++      "update owner_position set holding = 'confirmed' where mint = 'HoldMint'",
++      `insert into owner_position (mint, reserved, observed_at, holding, quantity)
++       values ('FreeMint', 0, now(), 'simulated', 500)`,
++      `insert into cash_entry (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at)
++       values ('pos-h', 'pos-h', 'fill-x', 'fill', 777, 'quantity=simulated', 'simulated', now())`,
++      `insert into cash_entry (run_id, intent_id, kind, amount, note, recorded_at)
++       values ('pos-h', 'pos-h', 'attempt', 5, 'x', now())`,
++      "update cash_entry set recorded_at = now() - interval '3 hours' where intent_id = 'pos-h'",
++      "update execution_checkpoint set stage = 'filled' where intent_id = 'ent-u'",
++      "update execution_checkpoint set outcome = 'filled' where intent_id = 'ent-u'",
++      "select record_fill_marker('ent-u', 'fill-u', 999, 'simulated', 'UncMint')",
++      "select record_fill_marker('pos-h', 'chain-ev', 42, 'confirmed', 'OtherMint')",
++      "select record_simulated_fill('ent-u', 999, now(), 'r', 'm')",
++      "update risk_reservation set purpose = 'simulated_holding' where id = 'ent-u'",
++    ]) {
++      await expect(box.exec.query(sql), sql).rejects.toThrow(denied);
++    }
++    // What the executor still does: its zero-amount attempt marker, checkpoint ownership and
++    // the admitted reservation on a position row.
++    await box.exec.query(
++      `insert into cash_entry (run_id, intent_id, kind, amount, note, recorded_at)
++       values ('pos-h', 'pos-h', 'attempt', 0, 'held', now())`,
++    );
++    await box.exec.query(
++      "update execution_checkpoint set worker_id = 'w2' where intent_id = 'ent-u'",
++    );
++    await box.exec.query(
++      "insert into owner_position (mint, reserved, observed_at) values ('NewMint', 5, now())",
++    );
++    expect(await box.exec.query("select book_simulated_holding('ent-u') as ok")).toMatchObject({
++      rows: [{ ok: false }],
++    });
++    const state = await box.db.query<{ mint: string; holding: string; quantity: number }>(
++      "select mint, holding, quantity::float as quantity from owner_position order by mint",
++    );
++    expect(state.rows).toEqual([
++      { mint: "HoldMint", holding: "simulated", quantity: 10 },
++      { mint: "NewMint", holding: "none", quantity: 0 },
++    ]);
++    const fills = await box.db.query<{ n: string }>(
++      "select count(*)::text as n from cash_entry where kind = 'fill'",
++    );
++    expect(fills.rows[0]?.n).toBe("1");
++  });
++
++  it("records a fill only from a fresh quote that meets the signed minimum of a signed, certain entry", async () => {
++    const box = await fresh("fomo_r17_fill");
++    await entry(box.db, { id: "ent-a", mint: "MintA", signed: true, minOut: 100 });
++    await entry(box.db, { id: "ent-b", mint: "MintB", signed: false, minOut: 100 });
++    await entry(box.db, { id: "ent-c", mint: "MintC", signed: true, minOut: 100 });
++    await box.db.query(
++      `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
++       values ('ent-c', 'submitted', 'w1', null, now())`,
++    );
++    const fill = async (intent: string, quantity: number, observed: string): Promise<string> =>
++      (
++        await box.screen.query<{ state: string }>(
++          `select record_simulated_fill($1, $2, ${observed}, 'fixture', 'fixture-v1') as state`,
++          [intent, quantity],
++        )
++      ).rows[0]?.state ?? "";
++    expect(await fill("ent-a", 50, "now()")).toBe("below_signed_minimum");
++    expect(await fill("ent-a", 120, "now() - interval '5 minutes'")).toBe("stale_quote");
++    expect(await fill("ent-a", 120, "now() + interval '5 minutes'")).toBe("stale_quote");
++    expect(await fill("ent-b", 120, "now()")).toBe("not_signed");
++    expect(await fill("ent-c", 120, "now()")).toBe("uncertain");
++    expect(await fill("missing", 120, "now()")).toBe("not_an_open_entry");
++    expect(await fill("ent-a", 120, "now()")).toBe("recorded");
++    expect(await fill("ent-a", 130, "now()")).toBe("duplicate");
++    const recorded = await box.db.query<{ amount: number; fresh: boolean; quantity: number }>(
++      `select c.amount::float as amount, abs(extract(epoch from now() - c.recorded_at)) < 30 as fresh,
++              p.quantity::float as quantity
++       from cash_entry c join owner_position p on p.mint = 'MintA'
++       where c.intent_id = 'ent-a' and c.kind = 'fill'`,
++    );
++    expect(recorded.rows).toEqual([{ amount: 120, fresh: true, quantity: 120 }]);
++    // The service path: only the signed, certain entry without a fill gets one.
++    await box.db.query("delete from cash_entry where intent_id = 'ent-a'");
++    await box.db.query("delete from owner_position where mint = 'MintA'");
++    expect(await runFillQuoteOnce(box.screen, fixtureExitQuoteProvider(), new Date())).toEqual({
++      filled: 1,
++      refused: 0,
++    });
++    expect(await runFillQuoteOnce(box.screen, fixtureExitQuoteProvider(), new Date())).toEqual({
++      filled: 0,
++      refused: 0,
++    });
++    const quantity = await box.db.query<{ quantity: number }>(
++      "select quantity::float as quantity from owner_position where mint = 'MintA'",
++    );
++    expect(quantity.rows[0]?.quantity).toBe(100);
++  });
++});
+diff --git a/packages/core/src/workflow/servicePass.ts b/packages/core/src/workflow/servicePass.ts
+index 6d46f89..45ddffa 100644
+--- a/packages/core/src/workflow/servicePass.ts
++++ b/packages/core/src/workflow/servicePass.ts
+@@ -1355,9 +1355,19 @@ export interface ExitQuoteRequest {
+   now: Date;
+ }
+ 
++export interface EntryFillRequest {
++  mint: string;
++  intentId: string;
++  /** The signed minimum output. A quote below it is not a fill. */
++  minOut: number;
++  now: Date;
++}
++
+ /** The quote service asks this. A fixture answers without a network call. */
+ export interface ExitQuoteProvider {
+   quote(input: ExitQuoteRequest): Promise<SimulatedQuote | null>;
++  /** A fresh buy quote for a signed entry. Its output quantity becomes the simulated fill. */
++  fill?(input: EntryFillRequest): Promise<SimulatedQuote | null>;
+ }
+ 
+ /** Fixed paper quote: one unit of proceeds per token, no fee, usable for one minute. */
+@@ -1374,9 +1384,68 @@ export function fixtureExitQuoteProvider(): ExitQuoteProvider {
+         modelVersion: "fixture-v1",
+       });
+     },
++    fill(input) {
++      return Promise.resolve({
++        quantity: input.minOut,
++        proceeds: 0,
++        fee: 0,
++        observedAt: input.now,
++        expiresAt: new Date(input.now.getTime() + 60_000),
++        route: "fixture",
++        modelVersion: "fixture-v1",
++      });
++    },
+   };
+ }
+ 
++/**
++ * Records the simulated fill of each signed, certain entry from a fresh quote. The quote
++ * service runs this as fomo_screen through record_simulated_fill, which checks the signature,
++ * the signed minimum output, the quote's age and that the submission is not uncertain.
++ * The executor cannot record a fill.
++ */
++export async function runFillQuoteOnce(
++  pool: pg.Pool,
++  provider: ExitQuoteProvider,
++  now: Date,
++): Promise<{ filled: number; refused: number }> {
++  if (!provider.fill) return { filled: 0, refused: 0 };
++  const entries = await pool.query<{ id: string; mint: string; min_out: number }>(
++    `select r.id, r.mint, a.min_out::float as min_out
++     from risk_reservation r
++     join risk_authorization a on a.intent_id = r.id and a.signature is not null
++     where r.purpose = 'entry'
++       and not exists (select 1 from cash_entry c where c.intent_id = r.id and c.kind = 'fill')
++       and not exists (
++         select 1 from execution_checkpoint k
++         where k.intent_id = r.id
++           and (k.stage in ('submitted', 'ambiguous') or k.outcome = 'ambiguous')
++       )
++     order by r.created_at`,
++  );
++  let filled = 0;
++  let refused = 0;
++  for (const entry of entries.rows) {
++    const quote = await provider.fill({
++      mint: entry.mint,
++      intentId: entry.id,
++      minOut: entry.min_out,
++      now,
++    });
++    if (!quote) {
++      refused += 1;
++      continue;
++    }
++    const result = await pool.query<{ state: string }>(
++      "select record_simulated_fill($1, $2, $3, $4, $5) as state",
++      [entry.id, quote.quantity, quote.observedAt, quote.route, quote.modelVersion],
++    );
++    if (result.rows[0]?.state === "recorded") filled += 1;
++    else refused += 1;
++  }
++  return { filled, refused };
++}
++
+ /**
+  * A deterministic quote fixture. Stale or missing quotes do not become outcomes.
+  * The executor cannot call this: it has no insert right on simulated_outcome.
+-- 
+2.47.3
+

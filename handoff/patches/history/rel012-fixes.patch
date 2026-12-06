@@ -1,0 +1,1954 @@
+From b85d7ee62fd90612e1da917946e81405ef46d2f0 Mon Sep 17 00:00:00 2001
+From: "Arvin Morgan (via Grok Bot)" <noreply@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:34:36 -0500
+Subject: [PATCH] Correct the Packet 35 defects found against the REL-011
+ artifact.
+
+R1: a definitive signer refusal now invalidates the authorization through a new
+/refuse endpoint, so a new attempt under the same intent re-reserves after the
+risk checks. A lost or failed signing response is unknown, not a refusal: the
+executor keeps the reservation and claim and retries the same request; the
+signer replays an already-consumed grant (identical deterministic signature)
+and records it through /signature. At the entry deadline an unknown attempt is
+resolved by a replay-only request, then an atomic /cancel that races
+consumption; only a won cancellation expires and releases the reservation. An
+unconsumed grant that lapsed by time may be replaced. The recovered-attempt
+reservation is inserted with INSERT privilege only (fomo_auth has no UPDATE).
+
+Lease: authorize, sign, refusal parking and finalize are fenced by the claim
+generation; renewing the lease is the fence check. A late worker neither
+finalizes nor parks. A parked exit releases processing ownership and keeps its
+reservation.
+
+P1: an entry paused inside its frozen window is not re-selected while entries
+stay paused, so it cannot hold the head of the queue; after its deadline it is
+selected and expired. A signed or possibly submitted entry past its deadline
+moves to reconciliation and leaves the entry queue.
+
+ITT: evaluation reads one row per frozen enrollment, joined to the executor
+decision with the enrollment's own id; a second decision cannot double-count
+and an enrollment without a decision is a member with an unresolved outcome.
+
+H4: the bootstrap takes the age public recipient, refuses secret material, a
+malformed or multi-line recipient, a private identity on the machine, and a
+missing or non-running age before any change, verifies age by encrypting to
+the recipient, installs /etc/fomo/backup-recipient root:root 0644, no longer
+creates /home/fomo-deploy/backups, and adds env_reset for the helper. The
+helper requires a root-owned, non-writable, non-symlink recipient and backup
+directory, and ignores rehearsal overrides and SOURCE_ONLY when executed.
+scripts/test-deploy-bootstrap.sh runs the real bootstrap and the real helper
+through sudo in a disposable container and is wired into compose gates.
+---
+ apps/ingestor/src/serviceLoop.ts              |  15 +
+ infra/release-pins.json                       |   4 +-
+ packages/core/src/evaluation/primary.ts       |   6 +-
+ packages/core/src/execution/authorizer.ts     | 223 ++++++++--
+ .../src/execution/rel010.integration.test.ts  |  12 +-
+ .../src/execution/rel011.integration.test.ts  |  25 +-
+ .../src/execution/rel012.integration.test.ts  | 410 ++++++++++++++++++
+ packages/core/src/execution/signer.test.ts    |  38 +-
+ packages/core/src/execution/signer.ts         |  66 ++-
+ packages/core/src/workflow/servicePass.ts     | 290 ++++++++++---
+ scripts/ci-compose-gates.sh                   |  18 +-
+ scripts/fomo-deploy-helper                    |  22 +-
+ scripts/setup-deploy-user.sh                  |  48 +-
+ scripts/test-deploy-bootstrap.sh              | 178 ++++++++
+ scripts/test-deploy-prerequisites.sh          |  10 +-
+ 15 files changed, 1232 insertions(+), 133 deletions(-)
+ create mode 100644 packages/core/src/execution/rel012.integration.test.ts
+ create mode 100755 scripts/test-deploy-bootstrap.sh
+
+diff --git a/apps/ingestor/src/serviceLoop.ts b/apps/ingestor/src/serviceLoop.ts
+index 414cb50..28cae0c 100644
+--- a/apps/ingestor/src/serviceLoop.ts
++++ b/apps/ingestor/src/serviceLoop.ts
+@@ -186,8 +186,23 @@ function executorClients(): ExecutorClients | null {
+         },
+         body: JSON.stringify(input),
+       });
++      // Anything but a definitive answer leaves the signing outcome unknown; the executor keeps
++      // the reservation and retries the same request instead of treating it as a refusal.
++      if (!response.ok) throw new Error(`signer status ${response.status}`);
+       return (await response.json()) as SignResult;
+     },
++    cancel: async (intentId) => {
++      const response = await fetch(`${authorizerUrl}/cancel`, {
++        method: "POST",
++        headers: {
++          authorization: `Bearer ${authorizerToken}`,
++          "content-type": "application/json",
++        },
++        body: JSON.stringify({ intentId }),
++      });
++      if (!response.ok) throw new Error(`authorizer status ${response.status}`);
++      return (await response.json()) as { ok: boolean };
++    },
+   };
+ }
+ 
+diff --git a/infra/release-pins.json b/infra/release-pins.json
+index 9399f65..fae2540 100644
+--- a/infra/release-pins.json
++++ b/infra/release-pins.json
+@@ -14,10 +14,10 @@
+     "scripts/pre-merge-deploy-check.sh": "4256d713fbdc6cff593ed15088e9c2159bbae4529115a01ba133399cc67fba7b",
+     "scripts/halt-on-schema-drift.sh": "a4496a016214f3f44382cb48a1b4ab4dbf0beae2f92d47a0f800d8d1fdbc76c9",
+     "scripts/verify-published-image.sh": "0fd2174b1a7674da48733a025923a3fd75bbef221c2c2bbd833060364ace1ae9",
+-    "scripts/setup-deploy-user.sh": "21bbb93ab0491b967aa2020a2bab5d1c1a300806243678b4dfe3276e4e22cb5a",
++    "scripts/setup-deploy-user.sh": "17d76ecb0a132489677da7315615a8aa6c5d19867ea92bba35961555c71fc24c",
+     "scripts/setup-export-user.sh": "f942cfb752a927d2645eb3da0596a07f4a45479685fcdb8c9bd0ccee31b33259",
+     "scripts/fomo-export-helper": "fb17c500de8219df3c50e30db8933025feabab082e869971da9512c7824218d7",
+-    "scripts/fomo-deploy-helper": "3c6a51ed5d209dfb89915f63cb52cab3bbfea9ff10ec7efff2f4b4dcd90ddcd0",
++    "scripts/fomo-deploy-helper": "236c0d6effb408e37d8cdf4bd81bfc74109a66915b152d5a1ddca52d017124b1",
+     "scripts/cutover-report.sh": "857f3483bec8bcb8bdd963d7d3379d011a306d285a73dbedc68429e4015e1f38",
+     "scripts/copy-tested-oci.sh": "ab2ba48b4a3defcf59acc63cd0f7f69c1094017d2e105818017ceecbe300a456",
+     "scripts/verify-release-handoff.sh": "2d1a77ae974a1057dea71d4b08282ba2c81dfdffb302c8f05fcc2f5e09d2986f",
+diff --git a/packages/core/src/evaluation/primary.ts b/packages/core/src/evaluation/primary.ts
+index 1f8afbb..a943e3f 100644
+--- a/packages/core/src/evaluation/primary.ts
++++ b/packages/core/src/evaluation/primary.ts
+@@ -82,7 +82,11 @@ export function inFrozenComparison(row: {
+     row.policyVersion === "2026-11-28.3";
+   if (!member) return false;
+   if (row.candidateStage !== null && row.candidateStage !== "post_graduation") return false;
+-  return row.readiness === "ready" || row.readiness === "enrolled_unfilled";
++  // Intention to treat: an enrollment with no executor decision yet (for example one recorded
++  // during a signing halt) is still a member; its outcome stays unresolved.
++  return (
++    row.readiness === null || row.readiness === "ready" || row.readiness === "enrolled_unfilled"
++  );
+ }
+ 
+ /** An unexecuted entry with no fee is zero. A fee is a loss. Uncertain execution stays unresolved. */
+diff --git a/packages/core/src/execution/authorizer.ts b/packages/core/src/execution/authorizer.ts
+index daac302..30797b4 100644
+--- a/packages/core/src/execution/authorizer.ts
++++ b/packages/core/src/execution/authorizer.ts
+@@ -35,7 +35,8 @@ export interface RiskControl {
+ 
+ export interface AuthorizationStore {
+   control(): Promise<RiskControl | null>;
+-  reservedTotal(): Promise<number>;
++  /** Total reserved cash, excluding the named intent's own reservation when given. */
++  reservedTotal(excludeIntentId?: string): Promise<number>;
+   save(input: {
+     reservation: {
+       id: string;
+@@ -51,6 +52,16 @@ export interface AuthorizationStore {
+     at: number,
+     currentBlockHeight?: number | null,
+   ): Promise<DurableAuthorization | null>;
++  /**
++   * Returns an authorization that was already consumed for this exact message and never
++   * invalidated, so a signer whose response was lost re-signs the same message (Ed25519 is
++   * deterministic, so the signature is identical). It never consumes anything.
++   */
++  replay(intentId: string, txHash: string): Promise<DurableAuthorization | null>;
++  /** Atomic competitor of consume: invalidates only an unconsumed, unsigned authorization. */
++  cancel(intentId: string): Promise<boolean>;
++  /** Records the signature the signer produced for a consumed authorization. */
++  recordSignature(intentId: string, txHash: string, signature: string): Promise<boolean>;
+   refuse(intentId: string): Promise<boolean>;
+   noteSigner(input: {
+     intentId: string;
+@@ -162,7 +173,7 @@ export async function authorizeIntent(
+     input.slot ?? 0,
+   );
+   if (!reviewed.ok) return reviewed;
+-  const issued = issueAuthorization(control, await store.reservedTotal(), {
++  const issued = issueAuthorization(control, await store.reservedTotal(input.intentId), {
+     ...input,
+     terms: reviewed.terms,
+   });
+@@ -186,8 +197,15 @@ export async function authorizeIntent(
+ 
+ export async function consumeAuthorization(
+   store: AuthorizationStore,
+-  input: { intentId: string; txHash: string; at: number },
+-): Promise<{ ok: true; authorization: DurableAuthorization } | { ok: false; reason: string }> {
++  input: { intentId: string; txHash: string; at: number; replay?: boolean },
++): Promise<
++  { ok: true; authorization: DurableAuthorization; replayed?: true } | { ok: false; reason: string }
++> {
++  if (input.replay) {
++    const replayed = await store.replay(input.intentId, input.txHash);
++    if (!replayed) return { ok: false, reason: "not_signed" };
++    return { ok: true, authorization: replayed, replayed: true };
++  }
+   const row = await store.consume(input.intentId, input.txHash, input.at);
+   if (!row) return { ok: false, reason: "authorization_not_usable" };
+   return { ok: true, authorization: row };
+@@ -206,6 +224,7 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
+   private controlRow: RiskControl | null;
+   private reserved = 0;
+   private rows = new Map<string, MemoryGrant>();
++  private held = new Map<string, number>();
+ 
+   constructor(control: RiskControl | null) {
+     this.controlRow = control;
+@@ -219,8 +238,15 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
+     return Promise.resolve(this.controlRow);
+   }
+ 
+-  reservedTotal(): Promise<number> {
+-    return Promise.resolve(this.reserved);
++  reservedTotal(excludeIntentId?: string): Promise<number> {
++    const own = excludeIntentId === undefined ? 0 : (this.held.get(excludeIntentId) ?? 0);
++    return Promise.resolve(this.reserved - own);
++  }
++
++  /** Test hook mirroring a reservation released by the executor (e.g. a terminal refusal). */
++  releaseReservation(intentId: string): void {
++    this.reserved -= this.held.get(intentId) ?? 0;
++    this.held.delete(intentId);
+   }
+ 
+   save(input: {
+@@ -229,13 +255,24 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
+   }): Promise<"created" | "exists"> {
+     const existing = this.rows.get(input.authorization.intentId);
+     if (existing) {
+-      const recoverable =
++      const now = input.authorization.expiresAt - AUTHORIZATION_TTL_MS;
++      const refused =
+         existing.invalidated &&
+         existing.signer === "refused" &&
+         existing.signature === null &&
+         !existing.consumed;
++      // An unconsumed grant that expired by time (no block height recorded) never signed.
++      const lapsed =
++        !existing.invalidated &&
++        !existing.consumed &&
++        existing.signature === null &&
++        existing.lastValidBlockHeight === null &&
++        existing.expiresAt <= now;
++      const recoverable = refused || lapsed;
+       if (!recoverable) return Promise.resolve("exists");
+-      this.reserved += input.reservation.amount - existing.reservationAmount;
++      this.reserved +=
++        input.reservation.amount - (this.held.get(input.authorization.intentId) ?? 0);
++      this.held.set(input.authorization.intentId, input.reservation.amount);
+       this.rows.set(input.authorization.intentId, {
+         ...input.authorization,
+         consumed: false,
+@@ -257,9 +294,36 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
+       reservationAmount: input.reservation.amount,
+     });
+     this.reserved += input.reservation.amount;
++    this.held.set(input.authorization.intentId, input.reservation.amount);
+     return Promise.resolve("created");
+   }
+ 
++  replay(intentId: string, txHash: string): Promise<DurableAuthorization | null> {
++    const row = this.rows.get(intentId);
++    if (!row || !row.consumed || row.invalidated || row.txHash !== txHash)
++      return Promise.resolve(null);
++    return Promise.resolve({ ...row });
++  }
++
++  cancel(intentId: string): Promise<boolean> {
++    const row = this.rows.get(intentId);
++    if (!row || row.consumed || row.invalidated || row.signature !== null)
++      return Promise.resolve(false);
++    row.invalidated = true;
++    row.signer = "none";
++    return Promise.resolve(true);
++  }
++
++  recordSignature(intentId: string, txHash: string, signature: string): Promise<boolean> {
++    const row = this.rows.get(intentId);
++    if (!row || !row.consumed || row.invalidated || row.txHash !== txHash)
++      return Promise.resolve(false);
++    if (row.signature !== null && row.signature !== signature) return Promise.resolve(false);
++    row.signature = signature;
++    row.signer = "signed";
++    return Promise.resolve(true);
++  }
++
+   consume(
+     intentId: string,
+     txHash: string,
+@@ -305,6 +369,40 @@ export class MemoryAuthorizationStore implements AuthorizationStore {
+   }
+ }
+ 
++interface AuthorizationRow {
++  intent_id: string;
++  reservation_id: string;
++  tx_hash: string;
++  wallet: string;
++  assets: string;
++  max_spend: number;
++  max_fees: number;
++  min_out: number;
++  output_mint: string;
++  destination: string;
++  alt_pins: string;
++  programs: string;
++  expires_at: Date;
++}
++
++function fromAuthorizationRow(row: AuthorizationRow): DurableAuthorization {
++  return {
++    intentId: row.intent_id,
++    reservationId: row.reservation_id,
++    txHash: row.tx_hash,
++    wallet: row.wallet,
++    assets: row.assets.length === 0 ? [] : row.assets.split(","),
++    maxSpend: Number(row.max_spend),
++    maxFees: Number(row.max_fees),
++    minOut: Number(row.min_out),
++    outputMint: row.output_mint,
++    destination: row.destination,
++    altPins: row.alt_pins.length === 0 ? [] : row.alt_pins.split(","),
++    programs: row.programs.length === 0 ? [] : row.programs.split(","),
++    expiresAt: row.expires_at.getTime(),
++  };
++}
++
+ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationStore {
+   return {
+     async control() {
+@@ -328,9 +426,10 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
+         return { mode: "signing_halt", bankroll: 0, exitReserve: 0, maxFee: 0 };
+       }
+     },
+-    async reservedTotal() {
++    async reservedTotal(excludeIntentId) {
+       const result = await pool.query<{ total: string }>(
+-        "select coalesce(sum(amount), 0)::text as total from risk_reservation",
++        "select coalesce(sum(amount), 0)::text as total from risk_reservation where $1::text is null or id <> $1",
++        [excludeIntentId ?? null],
+       );
+       return Number(result.rows[0]?.total ?? "0");
+     },
+@@ -358,25 +457,40 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
+           signature: string | null;
+           signer_status: string | null;
+           consumed_at: Date | null;
++          lapsed: boolean;
+         }>(
+-          `select invalidated_at, signature, signer_status, consumed_at
++          `select invalidated_at, signature, signer_status, consumed_at,
++             (last_valid_block_height is null and expires_at <= now()) as lapsed
+            from risk_authorization where intent_id = $1 for update`,
+           [input.authorization.intentId],
+         );
+         const prior = existing.rows[0];
+         if (prior) {
++          // A durable signer refusal, or an unconsumed grant that lapsed unsigned, may be
++          // replaced under the same intent; the row lock serializes this against consume.
+           const recoverable =
+-            prior.invalidated_at !== null &&
+             prior.signature === null &&
+-            prior.signer_status === "refused" &&
+-            prior.consumed_at === null;
++            prior.consumed_at === null &&
++            ((prior.invalidated_at !== null && prior.signer_status === "refused") ||
++              (prior.invalidated_at === null && prior.lapsed));
+           if (!recoverable) {
+             await client.query("rollback");
+             return "exists";
+           }
++          // A refused attempt may already have released its reservation; a recovered
++          // attempt re-reserves under the same intent, so it can never run unreserved.
++          // fomo_auth holds INSERT (not UPDATE) on risk_reservation, and an intent's
++          // reservation amount is fixed by its purpose, so an existing row is kept as is.
+           await client.query(
+-            `update risk_reservation set amount = $2, purpose = $3 where id = $1`,
+-            [input.reservation.id, input.reservation.amount, input.reservation.purpose],
++            `insert into risk_reservation (id, mint, purpose, amount, created_at)
++             values ($1,$2,$3,$4,now())
++             on conflict (id) do nothing`,
++            [
++              input.reservation.id,
++              input.reservation.mint,
++              input.reservation.purpose,
++              input.reservation.amount,
++            ],
+           );
+           await client.query(
+             `update risk_authorization set
+@@ -456,22 +570,39 @@ export function createPostgresAuthorizationStore(pool: pg.Pool): AuthorizationSt
+         [intentId, txHash, at, currentBlockHeight],
+       );
+       const row = result.rows[0];
+-      if (!row) return null;
+-      return {
+-        intentId: row.intent_id,
+-        reservationId: row.reservation_id,
+-        txHash: row.tx_hash,
+-        wallet: row.wallet,
+-        assets: row.assets.length === 0 ? [] : row.assets.split(","),
+-        maxSpend: Number(row.max_spend),
+-        maxFees: Number(row.max_fees),
+-        minOut: Number(row.min_out),
+-        outputMint: row.output_mint,
+-        destination: row.destination,
+-        altPins: row.alt_pins.length === 0 ? [] : row.alt_pins.split(","),
+-        programs: row.programs.length === 0 ? [] : row.programs.split(","),
+-        expiresAt: row.expires_at.getTime(),
+-      };
++      return row ? fromAuthorizationRow(row) : null;
++    },
++    async replay(intentId, txHash) {
++      const result = await pool.query<AuthorizationRow>(
++        `select intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees,
++           min_out, output_mint, destination, alt_pins, programs, expires_at
++         from risk_authorization
++         where intent_id = $1 and tx_hash = $2 and consumed_at is not null and invalidated_at is null`,
++        [intentId, txHash],
++      );
++      const row = result.rows[0];
++      return row ? fromAuthorizationRow(row) : null;
++    },
++    async cancel(intentId) {
++      const result = await pool.query(
++        `update risk_authorization
++         set invalidated_at = now(), signer_status = 'cancelled'
++         where intent_id = $1 and consumed_at is null and invalidated_at is null and signature is null
++         returning intent_id`,
++        [intentId],
++      );
++      return (result.rowCount ?? 0) > 0;
++    },
++    async recordSignature(intentId, txHash, signature) {
++      const result = await pool.query(
++        `update risk_authorization
++         set signature = $3, signer_status = 'signed'
++         where intent_id = $1 and tx_hash = $2 and consumed_at is not null
++           and invalidated_at is null and (signature is null or signature = $3)
++         returning intent_id`,
++        [intentId, txHash, signature],
++      );
++      return (result.rowCount ?? 0) > 0;
+     },
+     async refuse(intentId) {
+       const result = await pool.query(
+@@ -545,7 +676,8 @@ async function handleAuthorizer(
+     return;
+   }
+   const url = new URL(request.url ?? "/", "http://127.0.0.1");
+-  if (request.method !== "POST" || (url.pathname !== "/authorize" && url.pathname !== "/consume")) {
++  const routes = ["/authorize", "/consume", "/refuse", "/cancel", "/signature"];
++  if (request.method !== "POST" || !routes.includes(url.pathname)) {
+     json(response, 404, { ok: false, reason: "not_found" });
+     return;
+   }
+@@ -562,6 +694,8 @@ async function handleAuthorizer(
+     wallet?: string;
+     txHash?: string;
+     reservationUsd?: number;
++    replay?: boolean;
++    signature?: string;
+   };
+   try {
+     parsed = JSON.parse(body) as typeof parsed;
+@@ -581,10 +715,33 @@ async function handleAuthorizer(
+         intentId: parsed.intentId,
+         txHash: parsed.txHash,
+         at: now(),
++        replay: parsed.replay === true,
+       }),
+     );
+     return;
+   }
++  if (url.pathname === "/refuse" || url.pathname === "/cancel") {
++    if (!parsed.intentId) {
++      json(response, 400, { ok: false, reason: "body" });
++      return;
++    }
++    const won =
++      url.pathname === "/refuse"
++        ? await store.refuse(parsed.intentId)
++        : await store.cancel(parsed.intentId);
++    json(response, 200, { ok: won });
++    return;
++  }
++  if (url.pathname === "/signature") {
++    if (!parsed.intentId || !parsed.txHash || !parsed.signature) {
++      json(response, 400, { ok: false, reason: "body" });
++      return;
++    }
++    json(response, 200, {
++      ok: await store.recordSignature(parsed.intentId, parsed.txHash, parsed.signature),
++    });
++    return;
++  }
+   if (
+     !parsed.intentId ||
+     !parsed.mint ||
+diff --git a/packages/core/src/execution/rel010.integration.test.ts b/packages/core/src/execution/rel010.integration.test.ts
+index 12e5650..b5034ee 100644
+--- a/packages/core/src/execution/rel010.integration.test.ts
++++ b/packages/core/src/execution/rel010.integration.test.ts
+@@ -142,10 +142,20 @@ describe.skipIf(!databaseUrl)("REL-010 corrections", () => {
+       "update execution_park set retry_at = $2 where mint = $1 and resolved_at is null",
+       [blockedExitMint, at(0)],
+     );
++    // A parked exit releases processing ownership (its reservation stays), so once the retry
++    // time passes another worker may ask again. Still refused: no signature, same episode.
+     process.env["WORKER_ID"] = "worker-b";
+     await runExecutorOnce(db, { now: at(70_000), clients: executor });
+     delete process.env["WORKER_ID"];
+-    expect(signCalls.filter((id) => id === `exit:${blockedExitMint}`)).toHaveLength(1);
++    expect(signCalls.filter((id) => id === `exit:${blockedExitMint}`)).toHaveLength(2);
++    expect(
++      (
++        await db.query(
++          "select 1 from execution_checkpoint where intent_id = $1 and stage = 'signed'",
++          [`exit:${blockedExitMint}`],
++        )
++      ).rowCount,
++    ).toBe(0);
+     const episodes = await db.query<{ reason: string; resolved: boolean }>(
+       `select reason, resolved_at is not null as resolved from execution_park
+        where mint = $1 order by recorded_at`,
+diff --git a/packages/core/src/execution/rel011.integration.test.ts b/packages/core/src/execution/rel011.integration.test.ts
+index 42e6843..92d0125 100644
+--- a/packages/core/src/execution/rel011.integration.test.ts
++++ b/packages/core/src/execution/rel011.integration.test.ts
+@@ -116,8 +116,9 @@ describe.skipIf(!databaseUrl)("REL-011 corrections", () => {
+       { reason: "reserved_for_exit", retry_when: "block_cleared", resolved: false },
+     ]);
+ 
+-    // A second worker does not take the exit worker A holds and is not blocked by it:
+-    // it executes a ready entry in the same pass.
++    // A parked exit released processing ownership but kept its reservation, so once the
++    // block is gone and the retry is due, whichever worker passes first signs it exactly once,
++    // and the other worker keeps making progress on a ready entry.
+     const entry = await db.query<{ id: string }>(
+       `insert into phasec_candidate
+         (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
+@@ -130,20 +131,18 @@ describe.skipIf(!databaseUrl)("REL-011 corrections", () => {
+     const b = await asWorker("worker-b", () =>
+       runExecutorOnce(db, { now: at(122_000), clients: executor }),
+     );
+-    expect(b.mint).toBe(entryMint);
+-    expect(calls.sign).toEqual([{ intentId: entryRun, worker: "worker-b" }]);
+-    expect(calls.authorize.filter((id) => id === exitRun)).toHaveLength(2);
++    expect(b.mint).toBe(exitMint);
++    expect(calls.sign).toEqual([{ intentId: exitRun, worker: "worker-b" }]);
++    expect(await episodes()).toEqual([
++      { reason: "reserved_for_exit", retry_when: "block_cleared", resolved: true },
++    ]);
+ 
+-    // The block is gone: worker A's next due retry signs the exit once and closes the episode.
+     const a = await asWorker("worker-a", () =>
+       runExecutorOnce(db, { now: at(122_500), clients: executor }),
+     );
+-    expect(a.mint).toBe(exitMint);
++    expect(a.mint).toBe(entryMint);
+     expect(calls.sign.filter((call) => call.intentId === exitRun)).toEqual([
+-      { intentId: exitRun, worker: "worker-a" },
+-    ]);
+-    expect(await episodes()).toEqual([
+-      { reason: "reserved_for_exit", retry_when: "block_cleared", resolved: true },
++      { intentId: exitRun, worker: "worker-b" },
+     ]);
+     const signed = await db.query<{ intent_id: string; worker_id: string }>(
+       `select intent_id, worker_id from execution_checkpoint
+@@ -151,8 +150,8 @@ describe.skipIf(!databaseUrl)("REL-011 corrections", () => {
+     );
+     expect(signed.rows).toEqual(
+       [
+-        { intent_id: exitRun, worker_id: "worker-a" },
+-        { intent_id: entryRun, worker_id: "worker-b" },
++        { intent_id: exitRun, worker_id: "worker-b" },
++        { intent_id: entryRun, worker_id: "worker-a" },
+       ].sort((x, y) => x.intent_id.localeCompare(y.intent_id)),
+     );
+     for (const worker of ["worker-a", "worker-b", "worker-a", "worker-b"]) {
+diff --git a/packages/core/src/execution/rel012.integration.test.ts b/packages/core/src/execution/rel012.integration.test.ts
+new file mode 100644
+index 0000000..d8832f1
+--- /dev/null
++++ b/packages/core/src/execution/rel012.integration.test.ts
+@@ -0,0 +1,410 @@
++import { createPublicKey, generateKeyPairSync } from "node:crypto";
++
++import { afterAll, describe, expect, it } from "vitest";
++import type pg from "pg";
++
++import { createPool, migrate } from "../index.js";
++import { encodeBase58 } from "../ingest/base58.js";
++import {
++  recordFillInventory,
++  runEvaluationOnce,
++  runExecutorOnce,
++  type ExecutorClients,
++} from "../workflow/servicePass.js";
++import { createPostgresAuthorizationStore, startAuthorizer } from "./authorizer.js";
++import { startIsolatedSigner } from "./signer.js";
++
++const databaseUrl = process.env["PHASEC_TEST_DATABASE_URL"];
++const MINTS = [
++  "F5qb4aVp8uf3bqXdnqduMou1cpwSoHZPoWyUf1kHHpGf",
++  "4wxEz6jyNFrzMa5P6UaNLsX8ew6bHyEowHW6SvcK6HZ1",
++  "GSpJ2VBBbQQTbaw7fp1uXdEKphxrGD98bYmP1ZYfuN69",
++  "6ZVFYAuNoY2KKyNE3EBj65jTwVGTHqDqTvCx6VhaCQrm",
++];
++// The executor remembers finished mints per process, so each case uses its own mints.
++const LOST = [
++  "EXaEg8ANt3hfeu2dPsCwdmY5cqFgtf5Wb5aUqFXKx4eX",
++  "2K3EuKbAvwc9WYSVnSQDc59gwgTfmFNbpoQLJCcFrZXu",
++  "9oJeQZrqUSYtZV1FfJo4MzrJZmEBN1tf7cApk5DGfnHM",
++  "Gqy69XwcKstusWT7ayr2FegvWrjGUAZrkMQsPh8JwhnA",
++];
++
++function walletKey(): {
++  privateKey: ReturnType<typeof generateKeyPairSync>["privateKey"];
++  wallet: string;
++} {
++  const pair = generateKeyPairSync("ed25519");
++  const der = createPublicKey(pair.privateKey).export({ type: "spki", format: "der" });
++  return {
++    privateKey: pair.privateKey,
++    wallet: encodeBase58(new Uint8Array(der.subarray(der.length - 32))),
++  };
++}
++
++async function asWorker<T>(worker: string, run: () => Promise<T>): Promise<T> {
++  process.env["WORKER_ID"] = worker;
++  try {
++    return await run();
++  } finally {
++    delete process.env["WORKER_ID"];
++  }
++}
++
++type Stack = {
++  wallet: string;
++  signerUrl: string;
++  wrongSignerUrl: string;
++  authorizerUrl: string;
++  close: () => Promise<void>;
++};
++
++async function stack(db: pg.Pool): Promise<Stack> {
++  const { privateKey, wallet } = walletKey();
++  const resolver = { load: () => Promise.resolve(null) };
++  const authorizer = await startAuthorizer({
++    token: "at",
++    store: createPostgresAuthorizationStore(db),
++  });
++  const signer = await startIsolatedSigner({
++    token: "st",
++    authorizerUrl: authorizer.url,
++    authorizerToken: "at",
++    privateKey,
++    signerWallet: wallet,
++    resolver,
++  });
++  const wrong = await startIsolatedSigner({
++    token: "st",
++    authorizerUrl: authorizer.url,
++    authorizerToken: "at",
++    privateKey,
++    signerWallet: walletKey().wallet,
++    resolver,
++  });
++  return {
++    wallet,
++    signerUrl: signer.url,
++    wrongSignerUrl: wrong.url,
++    authorizerUrl: authorizer.url,
++    close: async () => {
++      await signer.close();
++      await wrong.close();
++      await authorizer.close();
++    },
++  };
++}
++
++async function post(url: string, token: string, body: unknown): Promise<unknown> {
++  const response = await fetch(url, {
++    method: "POST",
++    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
++    body: JSON.stringify(body),
++  });
++  return response.json();
++}
++
++function clients(
++  s: Stack,
++  options: {
++    signerUrl?: string;
++    drop?: boolean;
++    capture?: (input: { intentId: string; txMessageBase64: string }) => void;
++    signGate?: Promise<void>;
++    seen?: string[];
++  } = {},
++): ExecutorClients {
++  return {
++    signerWallet: s.wallet,
++    authorize: async (input) =>
++      (await post(`${s.authorizerUrl}/authorize`, "at", input)) as
++        { ok: true; txHash: string } | { ok: false; reason: string },
++    sign: async (input) => {
++      if (options.capture) {
++        options.capture(input);
++        throw new Error("request lost before the signer");
++      }
++      const body = (await post(`${options.signerUrl ?? s.signerUrl}/sign`, "st", input)) as {
++        ok: boolean;
++        signature: string | null;
++        reason: string;
++        submit: false;
++      };
++      if (body.signature) options.seen?.push(body.signature);
++      if (options.signGate) await options.signGate;
++      if (options.drop) throw new Error("signer response lost");
++      return body;
++    },
++    cancel: async (intentId) =>
++      (await post(`${s.authorizerUrl}/cancel`, "at", { intentId })) as { ok: boolean },
++  };
++}
++
++async function candidate(db: pg.Pool, mint: string, at: Date): Promise<string> {
++  const inserted = await db.query<{ id: string }>(
++    `insert into phasec_candidate
++      (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
++     values ($1,$2,'post_graduation','wallet','pass','synthetic',false,false,$1)
++     returning id::text`,
++    [at, mint],
++  );
++  return `exec:candidate:${inserted.rows[0]?.id ?? ""}`;
++}
++
++async function hold(db: pg.Pool, mint: string): Promise<void> {
++  await recordFillInventory(db, {
++    mint,
++    runId: `held-${mint}`,
++    chainEventId: `held-sig-${mint}`,
++    quantity: 10,
++    kind: "confirmed",
++    now: new Date(),
++  });
++}
++
++describe.skipIf(!databaseUrl)("REL-012 corrections (packet 35)", () => {
++  const admin = createPool(databaseUrl ?? "");
++  const pools: pg.Pool[] = [];
++
++  afterAll(async () => {
++    for (const p of pools) await p.end();
++    await admin.end();
++  });
++
++  async function fresh(name: string): Promise<pg.Pool> {
++    await admin.query(
++      `select pg_terminate_backend(pid) from pg_stat_activity where datname = $1 and pid <> pg_backend_pid()`,
++      [name],
++    );
++    await admin.query(`drop database if exists ${name}`);
++    await admin.query(`create database ${name}`);
++    const url = new URL(databaseUrl ?? "");
++    url.pathname = `/${name}`;
++    const db = createPool(url.toString());
++    pools.push(db);
++    await migrate(db);
++    await db.query(
++      "update risk_control set mode = 'open', bankroll = 1000, max_fee = 1 where id = 1",
++    );
++    return db;
++  }
++
++  it("does not let a paused entry hold the head of the queue, and expires each at its own deadline", async () => {
++    const db = await fresh("fomo_rel012_pause");
++    const s = await stack(db);
++    try {
++      const t0 = new Date("2026-12-05T14:00:00.000Z");
++      const at = (sec: number): Date => new Date(t0.getTime() + sec * 1000);
++      const first = await candidate(db, MINTS[0] ?? "", t0);
++      const second = await candidate(db, MINTS[1] ?? "", at(5));
++      await db.query("update risk_control set mode = 'exits_only' where id = 1");
++      const passes = [];
++      for (let i = 0; i < 4; i += 1) {
++        passes.push((await runExecutorOnce(db, { now: at(10 + i), clients: clients(s) })).mint);
++      }
++      expect(passes).toEqual([MINTS[0], MINTS[1], null, null]);
++      const states = await db.query<{ id: string; execution_state: string }>(
++        "select id, execution_state from completion_decision where id = any($1) order by id",
++        [[first, second]],
++      );
++      expect(states.rows.map((r) => r.execution_state)).toEqual([
++        "unfilled_paused",
++        "unfilled_paused",
++      ]);
++      // After each frozen deadline the paused entry is selected again and becomes terminal.
++      expect((await runExecutorOnce(db, { now: at(241), clients: clients(s) })).state).toBe(
++        "expired_unfilled",
++      );
++      expect((await runExecutorOnce(db, { now: at(242), clients: clients(s) })).mint).toBeNull();
++      expect((await runExecutorOnce(db, { now: at(246), clients: clients(s) })).state).toBe(
++        "expired_unfilled",
++      );
++      const auths = await db.query("select 1 from risk_authorization");
++      expect(auths.rowCount).toBe(0);
++    } finally {
++      await s.close();
++    }
++  });
++
++  it("scores intention to treat from the frozen enrollment, once per enrollment", async () => {
++    const db = await fresh("fomo_rel012_itt");
++    const s = await stack(db);
++    try {
++      const t0 = new Date("2026-12-05T14:00:00.000Z");
++      const at = (sec: number): Date => new Date(t0.getTime() + sec * 1000);
++      await candidate(db, MINTS[0] ?? "", t0);
++      await runExecutorOnce(db, { now: at(5), clients: clients(s) });
++      expect((await runEvaluationOnce(db)).enrolled).toBe(1);
++      // Enrolled during a signing halt with no executor decision yet: still a member.
++      await db.query("update risk_control set mode = 'signing_halt' where id = 1");
++      await candidate(db, MINTS[1] ?? "", at(1));
++      await runExecutorOnce(db, { now: at(6), clients: clients(s) });
++      expect((await runEvaluationOnce(db)).enrolled).toBe(2);
++      // A second decision pointing at an existing enrollment does not double-count it.
++      await db.query(
++        `insert into completion_decision
++           (id, mint, event_ids, list_version, readiness, recorded_at, stage, enrollment_id, arm, execution_state, policy_version)
++         select 'dup-' || id, mint, '', 'v3', 'ready', now(), 'post_graduation', id, 'wallet', 'unresolved', '2026-11-28.3'
++         from frozen_enrollment limit 1`,
++      );
++      expect((await runEvaluationOnce(db)).enrolled).toBe(2);
++      // An enrollment that was not enrolled never counts.
++      await db.query("update frozen_enrollment set enrolled = false where mint = $1", [MINTS[1]]);
++      expect((await runEvaluationOnce(db)).enrolled).toBe(1);
++    } finally {
++      await s.close();
++    }
++  });
++
++  it("recovers from a definitive signer refusal under the same intent", async () => {
++    const db = await fresh("fomo_rel012_refusal");
++    const s = await stack(db);
++    try {
++      const mint = MINTS[0] ?? "";
++      await hold(db, mint);
++      const refused = await asWorker("worker-a", () =>
++        runExecutorOnce(db, {
++          now: new Date(),
++          clients: clients(s, { signerUrl: s.wrongSignerUrl }),
++        }),
++      );
++      expect(refused.state).toBe("wallet_mismatch");
++      const durable = await db.query<{ signer_status: string; invalidated: boolean }>(
++        "select signer_status, invalidated_at is not null as invalidated from risk_authorization where intent_id = $1",
++        [`exit:${mint}`],
++      );
++      expect(durable.rows).toEqual([{ signer_status: "refused", invalidated: true }]);
++      await db.query("update execution_park set retry_at = now() - interval '1 second'");
++      const recovered = await asWorker("worker-a", () =>
++        runExecutorOnce(db, { now: new Date(), clients: clients(s) }),
++      );
++      expect(recovered.state).toBe("submission_boundary_held");
++      const signed = await db.query(
++        "select 1 from execution_checkpoint where intent_id = $1 and stage = 'signed'",
++        [`exit:${mint}`],
++      );
++      expect(signed.rowCount).toBe(1);
++    } finally {
++      await s.close();
++    }
++  });
++
++  it("replays a lost signing response, and lets a deadline cancellation race consumption", async () => {
++    const db = await fresh("fomo_rel012_lost");
++    const s = await stack(db);
++    try {
++      const t0 = new Date(Date.now() - 1000);
++      const at = (sec: number): Date => new Date(t0.getTime() + sec * 1000);
++      // Lost response inside the window: the retry records the same signature, keeps the reservation.
++      const run = await candidate(db, LOST[0] ?? "", t0);
++      const seen: string[] = [];
++      expect(
++        (await runExecutorOnce(db, { now: at(10), clients: clients(s, { drop: true, seen }) }))
++          .state,
++      ).toBe("signer_unknown");
++      expect((await db.query("select 1 from risk_reservation where id = $1", [run])).rowCount).toBe(
++        1,
++      );
++      expect((await runExecutorOnce(db, { now: at(20), clients: clients(s) })).state).toBe(
++        "submission_boundary_held",
++      );
++      const recorded = await db.query<{ chain_event_id: string }>(
++        "select chain_event_id from execution_checkpoint where intent_id = $1 and stage = 'signed'",
++        [run],
++      );
++      expect(recorded.rows.map((r) => r.chain_event_id)).toEqual(seen);
++
++      // Cancellation wins: the request never reached the signer; at the deadline nothing signed.
++      let stale: { intentId: string; txMessageBase64: string } | undefined;
++      const cancelled = await candidate(db, LOST[1] ?? "", t0);
++      await runExecutorOnce(db, {
++        now: at(11),
++        clients: clients(s, { capture: (input) => (stale = input) }),
++      });
++      expect((await runExecutorOnce(db, { now: at(250), clients: clients(s) })).state).toBe(
++        "expired_unfilled",
++      );
++      const late = (await post(`${s.signerUrl}/sign`, "st", stale)) as {
++        ok: boolean;
++        reason: string;
++      };
++      expect(late).toMatchObject({ ok: false, reason: "authorization_not_usable" });
++      expect(
++        (await db.query("select 1 from risk_reservation where id = $1", [cancelled])).rowCount,
++      ).toBe(0);
++
++      // Consumption wins: the stale request signs first; the deadline pass reconciles it.
++      let stale2: { intentId: string; txMessageBase64: string } | undefined;
++      const consumed = await candidate(db, LOST[2] ?? "", t0);
++      await runExecutorOnce(db, {
++        now: at(12),
++        clients: clients(s, { capture: (input) => (stale2 = input) }),
++      });
++      const won = (await post(`${s.signerUrl}/sign`, "st", stale2)) as {
++        ok: boolean;
++        signature: string;
++      };
++      expect(won.ok).toBe(true);
++      expect((await runExecutorOnce(db, { now: at(251), clients: clients(s) })).state).toBe(
++        "reconcile",
++      );
++      const kept = await db.query<{ chain_event_id: string }>(
++        "select chain_event_id from execution_checkpoint where intent_id = $1 and stage = 'signed'",
++        [consumed],
++      );
++      expect(kept.rows.map((r) => r.chain_event_id)).toEqual([won.signature]);
++      expect(
++        (await db.query("select 1 from risk_reservation where id = $1", [consumed])).rowCount,
++      ).toBe(1);
++      // The reconciled entry no longer heads the queue.
++      await candidate(db, LOST[3] ?? "", at(1));
++      expect((await runExecutorOnce(db, { now: at(13), clients: clients(s) })).mint).toBe(LOST[3]);
++    } finally {
++      await s.close();
++    }
++  });
++
++  it("fences a late worker after its exit lease was reclaimed during signing", async () => {
++    const db = await fresh("fomo_rel012_lease");
++    const s = await stack(db);
++    try {
++      const mint = MINTS[0] ?? "";
++      const other = MINTS[1] ?? "";
++      await hold(db, mint);
++      let release: () => void = () => undefined;
++      const gate = new Promise<void>((resolve) => (release = resolve));
++      const seen: string[] = [];
++      process.env["WORKER_ID"] = "worker-a";
++      const late = runExecutorOnce(db, {
++        now: new Date(),
++        clients: clients(s, { signGate: gate, seen }),
++      });
++      delete process.env["WORKER_ID"];
++      for (let i = 0; i < 50 && seen.length === 0; i += 1) {
++        await new Promise((resolve) => setTimeout(resolve, 20));
++      }
++      await hold(db, other);
++      await db.query(
++        "update execution_claim set leased_until = now() - interval '1 second' where intent_id = $1",
++        [`exit:${mint}`],
++      );
++      const b = await asWorker("worker-b", () =>
++        runExecutorOnce(db, { now: new Date(), clients: clients(s) }),
++      );
++      expect(b.state).toBe("submission_boundary_held");
++      release();
++      expect((await late).state).toBe("lost_fence");
++      const signed = await db.query<{ worker_id: string; chain_event_id: string }>(
++        "select worker_id, chain_event_id from execution_checkpoint where intent_id = $1 and stage = 'signed'",
++        [`exit:${mint}`],
++      );
++      expect(signed.rows).toEqual([{ worker_id: "worker-b", chain_event_id: seen[0] }]);
++      // The other position still progresses.
++      const c = await asWorker("worker-b", () =>
++        runExecutorOnce(db, { now: new Date(), clients: clients(s) }),
++      );
++      expect(c.mint).toBe(other);
++    } finally {
++      await s.close();
++    }
++  });
++});
+diff --git a/packages/core/src/execution/signer.test.ts b/packages/core/src/execution/signer.test.ts
+index eb92299..8b78b89 100644
+--- a/packages/core/src/execution/signer.test.ts
++++ b/packages/core/src/execution/signer.test.ts
+@@ -86,13 +86,43 @@ describe("isolated signer", () => {
+       headers: { authorization: "Bearer sign-token", "content-type": "application/json" },
+       body,
+     });
+-    const second = (await again.json()) as { ok: boolean; reason: string; submit: boolean };
++    const second = (await again.json()) as {
++      ok: boolean;
++      reason: string;
++      submit: boolean;
++      signature: string | null;
++    };
++    // A repeated request for the consumed message (a lost response) replays the identical
++    // deterministic signature; it never creates a competing one.
+     expect(second).toEqual({
+-      ok: false,
+-      signature: null,
+-      reason: "authorization_not_usable",
++      ok: true,
++      signature: first.signature,
++      reason: "submission_boundary_held",
+       submit: false,
+     });
++    const other = await fetch(`${signer.url}/sign`, {
++      method: "POST",
++      headers: { authorization: "Bearer sign-token", "content-type": "application/json" },
++      body: JSON.stringify({
++        intentId: "intent-1",
++        txMessageBase64: Buffer.from(
++          buildDryRunSwap({
++            wallet: raw,
++            inputMint: decodeBase58("So11111111111111111111111111111111111111112"),
++            outputMint: decodeBase58("9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK"),
++            inputTokenProgram: tokenProgram,
++            outputTokenProgram: tokenProgram,
++            inAmount: 2_000_000,
++            quotedOut: 2_000_000,
++            slippageBps: 50,
++            side: "buy",
++          }),
++        ).toString("base64"),
++      }),
++    });
++    expect(((await other.json()) as { ok: boolean; reason: string }).reason).toBe(
++      "authorization_not_usable",
++    );
+     await signer.close();
+     await authorizer.close();
+   });
+diff --git a/packages/core/src/execution/signer.ts b/packages/core/src/execution/signer.ts
+index da4adf1..f5746b6 100644
+--- a/packages/core/src/execution/signer.ts
++++ b/packages/core/src/execution/signer.ts
+@@ -19,7 +19,14 @@ export async function signAuthorizedMessage(input: {
+   consume: (
+     intentId: string,
+     txHash: string,
++    replay?: boolean,
+   ) => Promise<{ ok: true; authorization: DurableAuthorization } | { ok: false; reason: string }>;
++  /** Durably invalidates the authorization after a definitive refusal with no signature. */
++  refuse?: (intentId: string) => Promise<unknown>;
++  /** Records the produced signature against the consumed authorization. */
++  recordSignature?: (intentId: string, txHash: string, signature: string) => Promise<unknown>;
++  /** Only re-sign an authorization that was already consumed; never consume a new one. */
++  replayOnly?: boolean;
+   privateKey: KeyObject;
+   signerWallet: string;
+   resolver: LookupTableResolver;
+@@ -31,11 +38,25 @@ export async function signAuthorizedMessage(input: {
+   } catch {
+     return refused("body");
+   }
++  const definitive = async (reason: string): Promise<SignResult> => {
++    // Nothing was signed, so the authorization is invalidated and the executor may start a
++    // new attempt under the same intent after repeating its risk checks.
++    if (!input.replayOnly) await input.refuse?.(input.intentId).catch(() => undefined);
++    return refused(reason);
++  };
+   const reviewed = await reviewSwapMessage(txMessage, input.resolver, input.slot ?? 0);
+-  if (!reviewed.ok) return refused(reviewed.reason);
+-  if (reviewed.terms.wallet !== input.signerWallet) return refused("wallet_mismatch");
+-  const consumed = await input.consume(input.intentId, reviewed.terms.txHash);
+-  if (!consumed.ok) return refused(consumed.reason);
++  if (!reviewed.ok) return definitive(reviewed.reason);
++  if (reviewed.terms.wallet !== input.signerWallet) return definitive("wallet_mismatch");
++  let consumed = input.replayOnly
++    ? await input.consume(input.intentId, reviewed.terms.txHash, true)
++    : await input.consume(input.intentId, reviewed.terms.txHash);
++  if (!consumed.ok && !input.replayOnly && consumed.reason === "authorization_not_usable") {
++    // A previous response may have been lost after this exact message was consumed:
++    // re-signing it yields the identical deterministic signature, never a competing one.
++    const replayed = await input.consume(input.intentId, reviewed.terms.txHash, true);
++    if (replayed.ok) consumed = replayed;
++  }
++  if (!consumed.ok) return refused(input.replayOnly ? "not_signed" : consumed.reason);
+   const authorization = consumed.authorization;
+   if (
+     authorization.txHash !== reviewed.terms.txHash ||
+@@ -51,6 +72,9 @@ export async function signAuthorizedMessage(input: {
+   }
+   maySubmitToNetwork();
+   const signature = sign(null, txMessage, input.privateKey).toString("base64url");
++  await input
++    .recordSignature?.(input.intentId, reviewed.terms.txHash, signature)
++    .catch(() => undefined);
+   return { ok: true, signature, reason: "submission_boundary_held", submit: false };
+ }
+ 
+@@ -116,7 +140,7 @@ async function handleSign(
+     json(response, 400, refused("body"));
+     return;
+   }
+-  let parsed: { intentId?: string; txMessageBase64?: string };
++  let parsed: { intentId?: string; txMessageBase64?: string; replayOnly?: boolean };
+   try {
+     parsed = JSON.parse(body) as typeof parsed;
+   } catch {
+@@ -134,19 +158,27 @@ async function handleSign(
+     signerWallet: input.signerWallet,
+     resolver: input.resolver,
+     slot: input.slot,
+-    consume: async (intentId, txHash) => {
+-      const authorizer = await fetch(`${input.authorizerUrl}/consume`, {
+-        method: "POST",
+-        headers: {
+-          authorization: `Bearer ${input.authorizerToken}`,
+-          "content-type": "application/json",
+-        },
+-        body: JSON.stringify({ intentId, txHash }),
+-      });
+-      return (await authorizer.json()) as
+-        { ok: true; authorization: DurableAuthorization } | { ok: false; reason: string };
+-    },
++    replayOnly: parsed.replayOnly === true,
++    consume: async (intentId, txHash, replay) =>
++      (await post(
++        "/consume",
++        replay ? { intentId, txHash, replay: true } : { intentId, txHash },
++      )) as { ok: true; authorization: DurableAuthorization } | { ok: false; reason: string },
++    refuse: (intentId) => post("/refuse", { intentId }),
++    recordSignature: (intentId, txHash, signature) =>
++      post("/signature", { intentId, txHash, signature }),
+   });
++  async function post(path: string, payload: unknown): Promise<unknown> {
++    const authorizer = await fetch(`${input.authorizerUrl}${path}`, {
++      method: "POST",
++      headers: {
++        authorization: `Bearer ${input.authorizerToken}`,
++        "content-type": "application/json",
++      },
++      body: JSON.stringify(payload),
++    });
++    return authorizer.json();
++  }
+   json(response, 200, result);
+ }
+ 
+diff --git a/packages/core/src/workflow/servicePass.ts b/packages/core/src/workflow/servicePass.ts
+index bcabea2..4687edb 100644
+--- a/packages/core/src/workflow/servicePass.ts
++++ b/packages/core/src/workflow/servicePass.ts
+@@ -58,7 +58,22 @@ export interface ExecutorClients {
+     wallet: string;
+     reservationUsd: number;
+   }) => Promise<{ ok: true; txHash: string } | { ok: false; reason: string }>;
+-  sign: (input: { intentId: string; txMessageBase64: string }) => Promise<SignResult>;
++  /**
++   * Signs the authorized message. A thrown error means the outcome is unknown: the caller keeps
++   * the reservation and retries the same request. `replayOnly` never consumes a new grant.
++   */
++  sign: (input: {
++    intentId: string;
++    txMessageBase64: string;
++    replayOnly?: boolean;
++  }) => Promise<SignResult>;
++  /** Atomic competitor of consumption: invalidates an unconsumed, unsigned authorization. */
++  cancel?: (intentId: string) => Promise<{ ok: boolean }>;
++}
++
++/** An authorization already exists for this intent: retry the same signing request. */
++function attemptExists(authorized: { ok: boolean; reason?: string }): boolean {
++  return authorized.ok || authorized.reason === "single_intent";
+ }
+ 
+ async function writeLeg(
+@@ -205,9 +220,19 @@ export async function runExecutorOnce(
+          )
+        )
+        and not (c.mint = any($3::text[]))
++       and not (
++         $2 in ('entries_paused', 'exits_only')
++         and exists (
++           select 1 from completion_decision d
++           join frozen_enrollment e on e.id = d.id
++           where d.id = 'exec:candidate:' || c.id::text
++             and d.execution_state = 'unfilled_paused'
++             and e.entry_deadline >= $4
++         )
++       )
+      order by pass_at asc
+      limit 1`,
+-    [workerId, mode, [...finishedMints]],
++    [workerId, mode, [...finishedMints], input.now],
+   );
+   const row = found.rows[0];
+   if (!row || finishedMints.has(row.mint)) {
+@@ -408,11 +433,18 @@ export async function runExecutorOnce(
+        where intent_id = $1 and stage in ('signed', 'submitted', 'ambiguous')`,
+       [runId],
+     );
+-    if ((executable.rowCount ?? 0) > 0) {
++    const reconcile = async (): Promise<ServiceReport> => {
+       await pool.query(
+         `update completion_decision set execution_state = 'unresolved' where id = $1`,
+         [runId],
+       );
++      // Signed or possibly submitted: reconciliation owns it now, so it no longer takes the
++      // head of the entry queue on every pass.
++      await pool.query(
++        `update workflow_step set state = 'held', detail = 'reconcile_after_deadline', recorded_at = $2
++         where run_id = $1 and step = 'execution' and state = 'claimed'`,
++        [runId, input.now],
++      );
+       return {
+         service: "executor",
+         state: "reconcile",
+@@ -421,6 +453,71 @@ export async function runExecutorOnce(
+         submit: false,
+         latencyMs: null,
+       };
++    };
++    if ((executable.rowCount ?? 0) > 0) return reconcile();
++    const attempted = await pool.query(
++      `select 1 from execution_checkpoint where intent_id = $1 and stage = 'authorized'
++       and not exists (
++         select 1 from execution_checkpoint f where f.intent_id = $1 and f.stage = 'failed'
++       )`,
++      [runId],
++    );
++    if ((attempted.rowCount ?? 0) > 0) {
++      // A signing request was sent and its outcome is unknown. Before expiring, ask the signer
++      // to replay an already consumed grant; only a won cancellation proves nothing was signed.
++      const recordSigned = async (signature: string): Promise<ServiceReport> => {
++        await pool.query(
++          `insert into execution_checkpoint
++             (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
++           values ($1,'signed',$2,$3,'none',$4)
++           on conflict (intent_id, stage) do nothing`,
++          [runId, workerId, signature, input.now],
++        );
++        await pool.query(
++          `insert into completion_decision
++             (id, mint, event_ids, list_version, execution_id, readiness, recorded_at, stage, enrollment_id, arm, execution_state, policy_version)
++           values ($1,$2,$3,$4,$1,'ready',$5,$6,$1,'wallet','unresolved',$7)
++           on conflict (id) do update set execution_state = 'unresolved', execution_id = excluded.execution_id`,
++          [
++            runId,
++            row.mint,
++            `${row.signature}:0`,
++            FROZEN_LIST_VERSION,
++            input.now,
++            candidateStage,
++            POLICY_VERSION,
++          ],
++        );
++        return reconcile();
++      };
++      const signer = input.clients;
++      const replay = async (): Promise<SignResult | null> => {
++        try {
++          return await signer.sign({ intentId: runId, txMessageBase64, replayOnly: true });
++        } catch {
++          return null;
++        }
++      };
++      const first = await replay();
++      if (first === null) return reconcile();
++      if (first.ok && first.signature) return recordSigned(first.signature);
++      if (!input.clients.cancel) return reconcile();
++      let cancelled: { ok: boolean } | null;
++      try {
++        cancelled = await input.clients.cancel(runId);
++      } catch {
++        cancelled = null;
++      }
++      if (cancelled === null) return reconcile();
++      if (!cancelled.ok) {
++        // Consumption won the race, or the grant was already invalidated.
++        const second = await replay();
++        if (second === null) return reconcile();
++        if (second.ok && second.signature) return recordSigned(second.signature);
++      }
++    } else {
++      // No signing request was ever sent; retire any unconsumed grant before expiring.
++      await input.clients.cancel?.(runId).catch(() => undefined);
+     }
+     await pool.query(
+       `insert into completion_decision
+@@ -469,7 +566,7 @@ export async function runExecutorOnce(
+     };
+   }
+   const decisionAt = Date.now();
+-  const authorized =
++  const entryAuthorized =
+     admission?.admitted && stage.open
+       ? await input.clients.authorize({
+           intentId: runId,
+@@ -480,9 +577,36 @@ export async function runExecutorOnce(
+           reservationUsd: 5,
+         })
+       : { ok: false as const, reason: "not_admitted" };
+-  const signed = authorized.ok
+-    ? await input.clients.sign({ intentId: runId, txMessageBase64 })
+-    : { ok: false as const, signature: null, reason: authorized.reason, submit: false as const };
++  let signed: SignResult;
++  if (attemptExists(entryAuthorized)) {
++    // The attempt identity is durable before the signing request leaves.
++    await pool.query(
++      `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
++       values ($1,'authorized',$2,'none',$3)
++       on conflict (intent_id, stage) do nothing`,
++      [runId, workerId, input.now],
++    );
++    try {
++      signed = await input.clients.sign({ intentId: runId, txMessageBase64 });
++    } catch {
++      // Unknown outcome: keep the reservation and the claim, retry the same request next pass.
++      return {
++        service: "executor",
++        state: "signer_unknown",
++        mint: row.mint,
++        policyVersion: POLICY_VERSION,
++        submit: false,
++        latencyMs: null,
++      };
++    }
++  } else {
++    signed = {
++      ok: false,
++      signature: null,
++      reason: entryAuthorized.ok ? "not_admitted" : entryAuthorized.reason,
++      submit: false,
++    };
++  }
+   if (signed.submit !== false || placed.sent !== false) {
+     throw new Error("submission boundary refused");
+   }
+@@ -654,7 +778,7 @@ async function readControlMode(pool: pg.Pool): Promise<RiskMode> {
+ }
+ 
+ async function parkBlocked(
+-  pool: pg.Pool,
++  pool: pg.Pool | pg.PoolClient,
+   mint: string,
+   reason: string,
+   retryWhen: string,
+@@ -1217,8 +1341,10 @@ export async function runEvaluationOnce(pool: pg.Pool): Promise<{
+   assumptionsVersion: string;
+   enrolled: number;
+ }> {
+-  // A decision belongs to the frozen comparison only when it is the executor's decision for a
+-  // passing, executable candidate whose own recorded stage is post_graduation. Labels written by
++  // Membership is the frozen enrollment and its arm: one row per enrollment, so a second
++  // decision that points at an existing enrollment cannot double-count it, and an enrollment
++  // with no decision yet still counts (unresolved). The executor's decision has the
++  // enrollment's id; the candidate relationship is only a consistency check. Labels written by
+   // another path (a simulated workflow, a CI cohort row, a replay) are not membership.
+   const all = await pool.query<{
+     id: string;
+@@ -1232,14 +1358,16 @@ export async function runEvaluationOnce(pool: pg.Pool): Promise<{
+     enrolled: boolean | null;
+     execution_state: string | null;
+   }>(
+-    `select d.id, e.stage, e.list_version, e.policy_version, d.readiness,
++    `select e.id, e.stage, e.list_version, e.policy_version, d.readiness,
+             c.stage as candidate_stage, e.id as enrollment_id, e.arm, e.enrolled,
+             d.execution_state
+-     from completion_decision d
+-     join frozen_enrollment e on e.id = d.enrollment_id
++     from frozen_enrollment e
++     left join completion_decision d
++       on d.id = e.id
++      and d.enrollment_id = e.id
+      left join phasec_candidate c
+-       on d.id = 'exec:candidate:' || c.id::text
+-      and d.mint = c.mint`,
++       on e.id = 'exec:candidate:' || c.id::text
++      and e.mint = c.mint`,
+   );
+   const decisions = {
+     rows: all.rows.filter((row) =>
+@@ -1398,6 +1526,24 @@ async function signSwap(
+       latencyMs: null,
+     };
+   }
++  const lostFence: ServiceReport = {
++    service: "executor",
++    state: "lost_fence",
++    mint: input.mint,
++    policyVersion: POLICY_VERSION,
++    submit: false,
++    latencyMs: null,
++  };
++  // Every state change and every authorize or sign request needs the current generation.
++  // Renewing the lease on DB time is itself the fence check.
++  const fenced = async (): Promise<boolean> => {
++    const renewed = await pool.query(
++      `update execution_claim set leased_until = now() + interval '120 seconds'
++       where intent_id = $1 and worker_id = $2 and generation = $3 and signature is null`,
++      [input.runId, workerId, input.generation],
++    );
++    return (renewed.rowCount ?? 0) > 0;
++  };
+   const decisionAt = Date.now();
+   const authorized = await clients.authorize({
+     intentId: input.runId,
+@@ -1407,45 +1553,89 @@ async function signSwap(
+     wallet: clients.signerWallet,
+     reservationUsd: input.reservationUsd,
+   });
+-  const signed = authorized.ok
+-    ? await clients.sign({ intentId: input.runId, txMessageBase64 })
+-    : { ok: false as const, signature: null, reason: authorized.reason, submit: false as const };
++  let signed: SignResult;
++  if (attemptExists(authorized)) {
++    if (!(await fenced())) return lostFence;
++    try {
++      signed = await clients.sign({ intentId: input.runId, txMessageBase64 });
++    } catch {
++      // Unknown outcome: the claim and its lease stay; the same request is retried, and a
++      // successor that reclaims after expiry replays the identical deterministic signature.
++      return {
++        service: "executor",
++        state: "signer_unknown",
++        mint: input.mint,
++        policyVersion: POLICY_VERSION,
++        submit: false,
++        latencyMs: null,
++      };
++    }
++  } else {
++    signed = {
++      ok: false,
++      signature: null,
++      reason: authorized.ok ? "not_admitted" : authorized.reason,
++      submit: false,
++    };
++  }
+   if (signed.submit !== false) throw new Error("submission boundary refused");
+   const latencyMs = Math.max(0, Date.now() - decisionAt);
+-  await pool.query(
+-    `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+-     values ($1,'execution',$2,$3,$4,$5)
+-     on conflict (run_id, step) do update set state = excluded.state, detail = excluded.detail, recorded_at = excluded.recorded_at`,
+-    [
+-      input.runId,
+-      input.mint,
+-      signed.ok ? "authorized" : "refused",
+-      `${signed.reason}:decision_to_sign_ms=${latencyMs}`,
+-      now,
+-    ],
+-  );
+-  if (!signed.ok) {
+-    // Refused again: the same block keeps its episode and gets a new retry time.
+-    await parkBlocked(pool, input.mint, signed.reason, "block_cleared", now);
+-    await pool.query("delete from risk_reservation where id = $1", [input.runId]);
+-  } else {
+-    await pool.query(
+-      `update execution_claim set signature = $2
+-       where intent_id = $1 and signature is null`,
+-      [input.runId, signed.signature],
+-    );
+-    await pool.query(
+-      `insert into execution_checkpoint
+-         (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
+-       values ($1,'signed',$4,$2,'none',$3)
+-       on conflict (intent_id, stage) do nothing`,
+-      [input.runId, signed.signature, now, process.env["WORKER_ID"] ?? "executor"],
++  const client = await pool.connect();
++  try {
++    await client.query("begin");
++    const own = await client.query(
++      signed.ok
++        ? `update execution_claim set signature = $4
++           where intent_id = $1 and worker_id = $2 and generation = $3
++             and (signature is null or signature = $4)`
++        : `update execution_claim set leased_until = now()
++           where intent_id = $1 and worker_id = $2 and generation = $3 and signature is null`,
++      signed.ok
++        ? [input.runId, workerId, input.generation, signed.signature]
++        : [input.runId, workerId, input.generation],
+     );
+-    // The authorizer re-checked the restriction and allowed the exit, so the block is gone.
+-    await pool.query(
+-      `update execution_park set resolved_at = $2 where mint = $1 and resolved_at is null`,
+-      [input.mint, now],
++    if ((own.rowCount ?? 0) === 0) {
++      // A successor holds the claim: this late worker neither finalizes nor parks.
++      await client.query("rollback");
++      return lostFence;
++    }
++    await client.query(
++      `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
++       values ($1,'execution',$2,$3,$4,$5)
++       on conflict (run_id, step) do update set state = excluded.state, detail = excluded.detail, recorded_at = excluded.recorded_at`,
++      [
++        input.runId,
++        input.mint,
++        signed.ok ? "authorized" : "refused",
++        `${signed.reason}:decision_to_sign_ms=${latencyMs}`,
++        now,
++      ],
+     );
++    if (!signed.ok) {
++      // Refused again: the same block keeps its episode and gets a new retry time. Processing
++      // ownership was released above; nothing about the position's inventory changes.
++      await parkBlocked(client, input.mint, signed.reason, "block_cleared", now);
++      await client.query("delete from risk_reservation where id = $1", [input.runId]);
++    } else {
++      await client.query(
++        `insert into execution_checkpoint
++           (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
++         values ($1,'signed',$4,$2,'none',$3)
++         on conflict (intent_id, stage) do nothing`,
++        [input.runId, signed.signature, now, workerId],
++      );
++      // The authorizer re-checked the restriction and allowed the exit, so the block is gone.
++      await client.query(
++        `update execution_park set resolved_at = $2 where mint = $1 and resolved_at is null`,
++        [input.mint, now],
++      );
++    }
++    await client.query("commit");
++  } catch (error) {
++    await client.query("rollback");
++    throw error;
++  } finally {
++    client.release();
+   }
+   return {
+     service: "executor",
+diff --git a/scripts/ci-compose-gates.sh b/scripts/ci-compose-gates.sh
+index b871bc8..be29b6d 100755
+--- a/scripts/ci-compose-gates.sh
++++ b/scripts/ci-compose-gates.sh
+@@ -1099,6 +1099,7 @@ echo "$unbound" | grep -q "not bound"
+ echo "deploy helper env harness"
+ bash scripts/test-deploy-helper-env.sh
+ bash scripts/test-deploy-prerequisites.sh
++bash scripts/test-deploy-bootstrap.sh
+ rm -f "$tampered"
+ docker pull "127.0.0.1:5000/fomo-ingestor@${recorded_digest}"
+ echo "digest-pinned pull matches ${recorded_digest}"
+@@ -1137,12 +1138,23 @@ echo "one-time deploy user"
+ deploy_dir=$(mktemp -d)
+ deploy_key="$deploy_dir/id_ed25519"
+ ssh-keygen -t ed25519 -f "$deploy_key" -N '' -q
++# The backup identity is generated here, off the machine being bootstrapped; only its public
++# recipient is handed to the bootstrap.
++if ! command -v age >/dev/null 2>&1; then
++  sudo apt-get update -qq
++  sudo apt-get install -y -qq age
++fi
++age-keygen -o "$deploy_dir/backup-identity.txt" 2>/dev/null
++age-keygen -y "$deploy_dir/backup-identity.txt" >"$deploy_dir/backup-recipient.pub"
+ root_before=""
+ if sudo test -f /root/.ssh/authorized_keys; then
+   root_before=$(sudo sha256sum /root/.ssh/authorized_keys | awk '{print $1}')
+ fi
+-sudo bash scripts/setup-deploy-user.sh "${deploy_key}.pub"
+-sudo bash scripts/setup-deploy-user.sh "${deploy_key}.pub"
++sudo bash scripts/setup-deploy-user.sh "${deploy_key}.pub" "$deploy_dir/backup-recipient.pub"
++sudo bash scripts/setup-deploy-user.sh "${deploy_key}.pub" "$deploy_dir/backup-recipient.pub"
++test "$(stat -c '%U:%G %a' /etc/fomo/backup-recipient)" = "root:root 644"
++sudo test -e /etc/fomo/backup-identity && exit 1
++test "$(sudo stat -c '%U:%G %a' /var/lib/fomo/backups)" = "root:root 700"
+ id fomo-deploy | grep -q 'fomo-deploy'
+ if id -nG fomo-deploy | tr ' ' '\n' | grep -qx docker; then
+   echo "deploy user must not be in the docker group" >&2
+@@ -1207,7 +1219,7 @@ sudo -u fomo-deploy test -r /usr/local/sbin/fomo-export-helper && exit 1
+ sudo -u fomo-deploy test -r /etc/fomo/export-role.password && exit 1
+ bash scripts/test-export-helper.sh
+ set +e
+-bash scripts/setup-deploy-user.sh "${deploy_key}.pub" >/tmp/fomo-deploy-unprivileged.txt 2>&1
++bash scripts/setup-deploy-user.sh "${deploy_key}.pub" "$deploy_dir/backup-recipient.pub" >/tmp/fomo-deploy-unprivileged.txt 2>&1
+ unprivileged=$?
+ set -e
+ test "$unprivileged" -ne 0
+diff --git a/scripts/fomo-deploy-helper b/scripts/fomo-deploy-helper
+index d95b5a0..3f463ec 100755
+--- a/scripts/fomo-deploy-helper
++++ b/scripts/fomo-deploy-helper
+@@ -3,6 +3,15 @@
+ # It does not accept compose files, mounts, env files, or arbitrary commands.
+ set -euo pipefail
+ 
++# `return` only succeeds in a sourced file. Executed (as root through sudo), the rehearsal
++# overrides are never honored and the helper always runs its checked main body.
++if (return 0 2>/dev/null); then
++  helper_sourced=yes
++else
++  helper_sourced=no
++  unset FOMO_ETC FOMO_BACKUP_DIR FOMO_BACKUP_OWNER FOMO_DEPLOY_HELPER_SOURCE_ONLY
++fi
++
+ unset DOCKER_HOST DOCKER_CONTEXT COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES
+ export DOCKER_CONTEXT=default
+ export COMPOSE_PROJECT_NAME=fomo-copilot
+@@ -33,7 +42,7 @@ backup_identity_ok() {
+     echo "age does not run" >&2
+     return 1
+   fi
+-  if [[ ! -f "$recipient_file" ]]; then
++  if [[ -L "$recipient_file" || ! -f "$recipient_file" ]]; then
+     echo "backup recipient is missing" >&2
+     return 1
+   fi
+@@ -47,6 +56,13 @@ backup_identity_ok() {
+     echo "backup recipient is not an age public key" >&2
+     return 1
+   fi
++  local recipient_owner recipient_mode
++  recipient_owner=$(stat -c '%U' "$recipient_file")
++  recipient_mode=$(stat -c '%a' "$recipient_file")
++  if [[ "$recipient_owner" != "${FOMO_BACKUP_OWNER:-root}" ]] || (( 8#$recipient_mode & 0022 )); then
++    echo "backup recipient is not root-owned and protected" >&2
++    return 1
++  fi
+   if [[ -e "$etc/backup-identity" ]]; then
+     echo "private decryption key must stay off the droplet" >&2
+     return 1
+@@ -57,7 +73,7 @@ backup_identity_ok() {
+ backup_dir_ok() {
+   local dir="${FOMO_BACKUP_DIR:-/var/lib/fomo/backups}"
+   local owner_expected="${FOMO_BACKUP_OWNER:-root}"
+-  if [[ ! -d "$dir" ]]; then
++  if [[ -L "$dir" || ! -d "$dir" ]]; then
+     echo "backup directory is missing" >&2
+     return 1
+   fi
+@@ -154,7 +170,7 @@ write_allowlist_env() {
+   done <"$env_file"
+ }
+ 
+-if [[ "${FOMO_DEPLOY_HELPER_SOURCE_ONLY:-}" != "1" && "${BASH_SOURCE[0]}" == "$0" ]]; then
++if [[ "$helper_sourced" == no ]]; then
+ if [[ "$(id -u)" -ne 0 ]]; then
+   reject "the helper runs as root through sudo"
+ fi
+diff --git a/scripts/setup-deploy-user.sh b/scripts/setup-deploy-user.sh
+index 74a69b6..9c356ca 100755
+--- a/scripts/setup-deploy-user.sh
++++ b/scripts/setup-deploy-user.sh
+@@ -8,9 +8,13 @@
+ #   /usr/local/lib/fomo/fomo-deploy-helper installed root:root mode 755
+ #   rollback sources, preflight, and cutover report copied to root-owned paths
+ #   /etc/fomo/docker-compose.yml and deploy-authorization.json installed root:root mode 644
+-#   sudoers allows only that helper
+-#   /home/fomo-deploy/backups created
++#   sudoers allows only that helper, with env_reset
+ #   /var/lib/fomo/backups created root:root mode 0700
++#   /etc/fomo/backup-recipient installed root:root mode 644 from the supplied age public key,
++#     after age is verified by encrypting a probe to that recipient
++# Refused before any change: a missing or non-running age, a recipient that is not exactly one
++# age public key, any AGE-SECRET-KEY material, or a private identity at /etc/fomo/backup-identity.
++# The private decryption key never comes to this machine. No deploy-user backup directory exists.
+ # Unchanged: root's account, root's authorized_keys, other users, the docker socket mode.
+ # The export helper is installed by scripts/setup-export-user.sh, not by this script.
+ set -euo pipefail
+@@ -21,14 +25,38 @@ if [[ "$(id -u)" -ne 0 ]]; then
+ fi
+ 
+ key_src=${1:-}
+-if [[ -z "$key_src" || ! -f "$key_src" ]]; then
+-  echo "usage: sudo bash scripts/setup-deploy-user.sh /path/to/existing-key.pub" >&2
++recipient_src=${2:-}
++if [[ -z "$key_src" || ! -f "$key_src" || -z "$recipient_src" || ! -f "$recipient_src" ]]; then
++  echo "usage: sudo bash scripts/setup-deploy-user.sh /path/to/existing-key.pub /path/to/backup-recipient.pub" >&2
+   exit 1
+ fi
+ if ! grep -Eq '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-|sk-ssh-) ' "$key_src"; then
+   echo "authorized_keys source is not a public key" >&2
+   exit 1
+ fi
++# Backup prerequisites are verified before anything on the machine changes.
++if grep -q 'AGE-SECRET-KEY' "$recipient_src"; then
++  echo "backup recipient must be a public key; the private key stays off the droplet" >&2
++  exit 1
++fi
++if [[ "$(grep -cv '^[[:space:]]*$' "$recipient_src")" -ne 1 ]] ||
++  ! grep -Eqx '[[:space:]]*age1[02-9ac-hj-np-z]{58}[[:space:]]*' "$recipient_src"; then
++  echo "backup recipient is not exactly one age public key" >&2
++  exit 1
++fi
++if [[ -e /etc/fomo/backup-identity ]]; then
++  echo "private decryption key must stay off the droplet: remove /etc/fomo/backup-identity" >&2
++  exit 1
++fi
++if ! command -v age >/dev/null 2>&1 || ! age --version >/dev/null 2>&1; then
++  echo "age is not installed or does not run; install age before the bootstrap" >&2
++  exit 1
++fi
++recipient=$(tr -d '[:space:]' <"$recipient_src")
++if ! printf 'fomo-backup-recipient-probe' | age --recipient "$recipient" >/dev/null 2>&1; then
++  echo "age cannot encrypt to the backup recipient" >&2
++  exit 1
++fi
+ 
+ root_keys=""
+ if [[ -f /root/.ssh/authorized_keys ]]; then
+@@ -50,8 +78,10 @@ passwd -l fomo-deploy >/dev/null
+ 
+ install -d -m 700 -o fomo-deploy -g fomo-deploy /home/fomo-deploy/.ssh
+ install -m 600 -o fomo-deploy -g fomo-deploy "$key_src" /home/fomo-deploy/.ssh/authorized_keys
+-install -d -m 750 -o fomo-deploy -g fomo-deploy /home/fomo-deploy/backups
++install -d -m 755 -o root -g root /var/lib/fomo
+ install -d -m 700 -o root -g root /var/lib/fomo/backups
++chown root:root /var/lib/fomo/backups
++chmod 700 /var/lib/fomo/backups
+ 
+ install -d -m 755 /etc/ssh/sshd_config.d
+ cat >/etc/ssh/sshd_config.d/fomo-deploy.conf <<'EOF'
+@@ -102,10 +132,14 @@ if [[ ! -f /etc/fomo/deploy-authorization.json ]]; then
+ }
+ EOF
+ fi
++printf '%s\n' "$recipient" >/etc/fomo/backup-recipient.new
++install -m 644 -o root -g root /etc/fomo/backup-recipient.new /etc/fomo/backup-recipient
++rm -f /etc/fomo/backup-recipient.new
+ chown root:root /etc/fomo/deploy-authorization.json /etc/fomo/docker-compose.yml /etc/fomo/rollback-manifest.json
+ chmod 644 /etc/fomo/deploy-authorization.json /etc/fomo/docker-compose.yml /etc/fomo/rollback-manifest.json
+ 
+ cat >/etc/sudoers.d/fomo-deploy <<'EOF'
++Defaults!/usr/local/lib/fomo/fomo-deploy-helper env_reset
+ fomo-deploy ALL=(root) NOPASSWD: /usr/local/lib/fomo/fomo-deploy-helper
+ EOF
+ chmod 440 /etc/sudoers.d/fomo-deploy
+@@ -134,6 +168,10 @@ fi
+ echo "change helper /usr/local/lib/fomo/fomo-deploy-helper root:root mode 755"
+ echo "change sudoers only /usr/local/lib/fomo/fomo-deploy-helper"
+ echo "change backup dir /var/lib/fomo/backups root:root mode 700"
++echo "change backup recipient /etc/fomo/backup-recipient root:root mode 644 (age verified)"
++if [[ -d /home/fomo-deploy/backups ]]; then
++  echo "unchanged legacy /home/fomo-deploy/backups (not used; backups are root-only)"
++fi
+ echo "change protected config /etc/fomo/docker-compose.yml"
+ echo "change authorization manifest /etc/fomo/deploy-authorization.json"
+ echo "unchanged root account"
+diff --git a/scripts/test-deploy-bootstrap.sh b/scripts/test-deploy-bootstrap.sh
+new file mode 100755
+index 0000000..d440e23
+--- /dev/null
++++ b/scripts/test-deploy-bootstrap.sh
+@@ -0,0 +1,178 @@
++#!/usr/bin/env bash
++# Disposable bootstrap harness: runs the real scripts/setup-deploy-user.sh and then the real
++# installed helper through sudo as fomo-deploy, inside a throwaway container. Docker is a stub
++# that records calls; age and sudo are the real Debian packages. The age identity is generated in
++# a separate throwaway container and only its public recipient enters the bootstrap container.
++# Asserts that every missing or unsafe backup prerequisite stops the bootstrap before it changes
++# anything, and stops promote, diagnostic-start, and migrate before any image pull or service
++# replacement.
++set -euo pipefail
++
++root=$(cd "$(dirname "$0")/.." && pwd)
++image=node:22.23.4-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d
++
++if [[ "${FOMO_BOOTSTRAP_HARNESS:-}" != "inner" ]]; then
++  out=$(mktemp -d)
++  trap 'rm -rf "$out"' EXIT
++  chmod 777 "$out"
++  # Operator side: the private identity is created and discarded here; only the recipient leaves.
++  docker run --rm -v "$out:/out" "$image" bash -c '
++    set -euo pipefail
++    apt-get update -qq >/dev/null && apt-get install -y -qq age >/dev/null
++    age-keygen 2>/dev/null | age-keygen -y >/out/backup-recipient.pub
++    chmod 644 /out/backup-recipient.pub'
++  grep -q 'AGE-SECRET-KEY' "$out/backup-recipient.pub" && {
++    echo "bootstrap harness: operator recipient carries a secret" >&2
++    exit 1
++  }
++  docker run --rm \
++    -e FOMO_BOOTSTRAP_HARNESS=inner \
++    -v "$root:/src:ro" \
++    -v "$out/backup-recipient.pub:/operator/backup-recipient.pub:ro" \
++    "$image" \
++    bash /src/scripts/test-deploy-bootstrap.sh
++  exit 0
++fi
++
++fail() {
++  echo "bootstrap harness: $1" >&2
++  exit 1
++}
++apt-get update -qq >/dev/null
++apt-get install -y -qq sudo age passwd >/dev/null
++work=$(mktemp -d)
++cp -r /src/scripts /src/infra "$work/"
++mkdir -p "$work/keys"
++printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHarnessOnlyNotARealKeyxxxxxxxxxxxxxxxxxxxx harness\n' >"$work/keys/deploy.pub"
++recipient=/operator/backup-recipient.pub
++grep -Eqx 'age1[02-9ac-hj-np-z]{58}' "$recipient" || fail "operator recipient is not an age public key"
++bootstrap() { bash "$work/scripts/setup-deploy-user.sh" "$@"; }
++untouched() {
++  ! id fomo-deploy >/dev/null 2>&1 && [[ ! -e /etc/sudoers.d/fomo-deploy && ! -e /etc/fomo/backup-recipient ]]
++}
++
++# Bootstrap refusals: each stops before any change.
++printf 'AGE-SECRET-KEY-1HARNESSONLY\n' >"$work/keys/secret.txt"
++printf 'age1testrecipient\n' >"$work/keys/malformed.pub"
++cat "$recipient" "$recipient" >"$work/keys/two.pub"
++for bad in secret.txt malformed.pub two.pub; do
++  if bootstrap "$work/keys/deploy.pub" "$work/keys/$bad" >"$work/b-$bad.txt" 2>&1; then
++    fail "bootstrap accepted $bad"
++  fi
++  untouched || fail "bootstrap changed the machine before refusing $bad"
++  echo "bootstrap_refused=$bad"
++done
++if bootstrap "$work/keys/deploy.pub" >"$work/b-noarg.txt" 2>&1; then fail "bootstrap ran without a recipient"; fi
++untouched || fail "bootstrap changed the machine without a recipient"
++echo "bootstrap_refused=no_recipient"
++mv /usr/bin/age /usr/bin/age.hidden
++if bootstrap "$work/keys/deploy.pub" "$recipient" >"$work/b-noage.txt" 2>&1; then fail "bootstrap ran without age"; fi
++mv /usr/bin/age.hidden /usr/bin/age
++untouched || fail "bootstrap changed the machine without age"
++grep -q 'age is not installed' "$work/b-noage.txt" || fail "missing age was not named"
++echo "bootstrap_refused=age_missing"
++printf '#!/bin/sh\nexit 1\n' >/usr/local/bin/age && chmod 755 /usr/local/bin/age
++if bootstrap "$work/keys/deploy.pub" "$recipient" >"$work/b-brokenage.txt" 2>&1; then fail "bootstrap ran with a broken age"; fi
++rm -f /usr/local/bin/age
++untouched || fail "bootstrap changed the machine with a broken age"
++echo "bootstrap_refused=age_broken"
++mkdir -p /etc/fomo && printf 'AGE-SECRET-KEY-1HARNESSONLY\n' >/etc/fomo/backup-identity
++if bootstrap "$work/keys/deploy.pub" "$recipient" >"$work/b-identity.txt" 2>&1; then fail "bootstrap ran with a private identity present"; fi
++rm -f /etc/fomo/backup-identity
++untouched || fail "bootstrap changed the machine with a private identity present"
++echo "bootstrap_refused=private_identity_present"
++
++# Approved bootstrap, twice (idempotent).
++bootstrap "$work/keys/deploy.pub" "$recipient" >"$work/b-ok1.txt" 2>&1 || { cat "$work/b-ok1.txt" >&2; fail "approved bootstrap failed"; }
++bootstrap "$work/keys/deploy.pub" "$recipient" >"$work/b-ok2.txt" 2>&1 || { cat "$work/b-ok2.txt" >&2; fail "repeated bootstrap failed"; }
++[[ "$(stat -c '%U:%G %a' /etc/fomo/backup-recipient)" == "root:root 644" ]] || fail "recipient is not root:root 644"
++cmp -s <(tr -d '[:space:]' <"$recipient") <(tr -d '[:space:]' </etc/fomo/backup-recipient) || fail "installed recipient differs"
++[[ "$(stat -c '%U:%G %a' /var/lib/fomo/backups)" == "root:root 700" ]] || fail "backup dir is not root:root 700"
++[[ ! -e /home/fomo-deploy/backups ]] || fail "a deploy-user backup directory was created"
++grep -qx 'Defaults!/usr/local/lib/fomo/fomo-deploy-helper env_reset' /etc/sudoers.d/fomo-deploy || fail "sudoers lacks env_reset"
++if grep -rqsE 'AGE-SECRET-KEY-1[0-9A-Z]{58}' /etc /var/lib/fomo /usr/local/lib/fomo /home/fomo-deploy; then fail "a private key is on the machine"; fi
++echo "bootstrap_installed=recipient_root_644,backups_root_700,no_deploy_backups,env_reset,no_private_key"
++
++# Stub docker records every call; a pull or compose up is a service replacement step.
++cat >/usr/local/bin/docker <<'EOF'
++#!/bin/bash
++printf '%s\n' "$*" >>/var/log/fomo-docker-stub.log
++case "$1" in
++  context) echo default ;;
++  ps) echo cid ;;
++esac
++exit 0
++EOF
++chmod 755 /usr/local/bin/docker
++cat >/etc/fomo/production.env <<'EOF'
++POSTGRES_USER=fomo
++POSTGRES_PASSWORD=harness-only
++POSTGRES_DB=fomo
++INGEST_ROLE_PASSWORD=harness-only
++INGEST_DATABASE_URL=postgres://fomo_ingest:harness-only@postgres:5432/fomo
++DATABASE_URL=postgres://fomo:harness-only@postgres:5432/fomo
++NODE_ENV=production
++EOF
++chmod 600 /etc/fomo/production.env
++cat >/etc/fomo/deploy-authorization.json <<'EOF'
++{"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","composeProject":"fomo-copilot"}
++EOF
++chmod 644 /etc/fomo/deploy-authorization.json
++as_deploy() { su -s /bin/bash fomo-deploy -c "$1"; }
++helper=/usr/local/lib/fomo/fomo-deploy-helper
++replaced() { grep -Eq '^(pull|compose .* up|compose .* run|run )' /var/log/fomo-docker-stub.log 2>/dev/null; }
++
++: >/var/log/fomo-docker-stub.log
++as_deploy "sudo -n $helper promote" >"$work/p-ok.txt" 2>&1 || { cat "$work/p-ok.txt" >&2; fail "approved promote failed"; }
++grep -q '^pull ghcr.io/blaquemaster/fomo-copilot/ingestor@sha256:a' /var/log/fomo-docker-stub.log || fail "approved promote did not pull"
++echo "promote_with_prerequisites=pulled"
++
++restore() {
++  [[ -f /usr/bin/age.hidden ]] && mv /usr/bin/age.hidden /usr/bin/age
++  tr -d '[:space:]' <"$recipient" >/etc/fomo/backup-recipient
++  echo >>/etc/fomo/backup-recipient
++  chown root:root /etc/fomo/backup-recipient && chmod 644 /etc/fomo/backup-recipient
++  rm -f /etc/fomo/backup-identity
++  rm -rf /var/lib/fomo/backups /var/lib/fomo/real-backups
++  install -d -m 700 -o root -g root /var/lib/fomo/backups
++  : >/var/log/fomo-docker-stub.log
++}
++case_stops() {
++  local name=$1 command=$2 invocation=${3:-}
++  [[ -n "$invocation" ]] || invocation="sudo -n $helper $command"
++  if as_deploy "$invocation" >"$work/n-$name-$command.txt" 2>&1; then
++    fail "$command ran with $name"
++  fi
++  if replaced; then fail "$command replaced a service with $name"; fi
++  echo "stopped_before_replacement=$command:$name"
++}
++for command in promote diagnostic-start migrate; do
++  restore; mv /usr/bin/age /usr/bin/age.hidden; case_stops age_missing "$command"
++  restore; rm -f /etc/fomo/backup-recipient; case_stops recipient_missing "$command"
++  restore; printf 'AGE-SECRET-KEY-1HARNESSONLY\n' >/etc/fomo/backup-recipient; case_stops recipient_secret "$command"
++  restore; printf 'AGE-SECRET-KEY-1HARNESSONLY\n' >/etc/fomo/backup-identity; case_stops private_identity_present "$command"
++  restore; rm -rf /var/lib/fomo/backups; case_stops backup_dir_missing "$command"
++done
++restore; chmod 666 /etc/fomo/backup-recipient; case_stops recipient_world_writable promote
++restore; chown fomo-deploy /etc/fomo/backup-recipient; case_stops recipient_deploy_owned promote
++restore; chmod 755 /var/lib/fomo/backups; case_stops backup_dir_mode_755 promote
++restore; chown fomo-deploy /var/lib/fomo/backups; case_stops backup_dir_deploy_owned promote
++restore; rm -rf /var/lib/fomo/backups; install -d -m 700 -o root -g root /var/lib/fomo/real-backups
++ln -s /var/lib/fomo/real-backups /var/lib/fomo/backups; case_stops backup_dir_symlink promote
++restore; chown fomo-deploy /var/lib/fomo/backups
++case_stops env_override_by_sudo promote "sudo -n FOMO_BACKUP_OWNER=fomo-deploy $helper promote"
++restore; chown fomo-deploy /var/lib/fomo/backups
++case_stops source_only_by_sudo promote "FOMO_DEPLOY_HELPER_SOURCE_ONLY=1 FOMO_BACKUP_OWNER=fomo-deploy sudo -n -E $helper promote"
++# Defence in depth: even if the environment reached the executed helper (a sudo misconfiguration),
++# the overrides are ignored and the helper is not a silent no-op.
++restore; chown fomo-deploy /var/lib/fomo/backups
++if FOMO_DEPLOY_HELPER_SOURCE_ONLY=1 FOMO_BACKUP_OWNER=fomo-deploy FOMO_BACKUP_DIR=/var/lib/fomo/backups \
++  "$helper" promote >"$work/n-env-root.txt" 2>&1; then
++  fail "executed helper honored rehearsal overrides"
++fi
++replaced && fail "executed helper replaced a service with overrides set"
++grep -q 'backup prerequisites failed' "$work/n-env-root.txt" || fail "executed helper did not check prerequisites with overrides set"
++echo "stopped_before_replacement=promote:overrides_ignored_when_executed"
++restore
++as_deploy "sudo -n $helper promote" >"$work/p-ok2.txt" 2>&1 || fail "approved promote failed after restore"
++echo "deploy_bootstrap=rehearsed"
+diff --git a/scripts/test-deploy-prerequisites.sh b/scripts/test-deploy-prerequisites.sh
+index 4c992e0..465580f 100644
+--- a/scripts/test-deploy-prerequisites.sh
++++ b/scripts/test-deploy-prerequisites.sh
+@@ -47,25 +47,33 @@ run_check() {
+ }
+ 
+ printf '%s\n' 'AGE-SECRET-KEY-1test' >"$work/etc/backup-recipient"
++chmod 644 "$work/etc/backup-recipient"
+ if run_check >/tmp/fomo-prereq-secret.txt 2>&1; then
+   fail "a secret key was accepted as the recipient"
+ fi
+ grep -q 'public key' /tmp/fomo-prereq-secret.txt
+ 
+ printf '%s\n' 'age1testrecipient' >"$work/etc/backup-recipient"
++chmod 644 "$work/etc/backup-recipient"
+ touch "$work/etc/backup-identity"
+ if run_check >/tmp/fomo-prereq-identity.txt 2>&1; then
+   fail "a private decryption key was accepted on the machine"
+ fi
+ grep -q 'off the droplet' /tmp/fomo-prereq-identity.txt
+ rm -f "$work/etc/backup-identity"
++chmod 666 "$work/etc/backup-recipient"
++if run_check >/tmp/fomo-prereq-writable.txt 2>&1; then
++  fail "a recipient writable by others was accepted"
++fi
++grep -q 'root-owned and protected' /tmp/fomo-prereq-writable.txt
++chmod 644 "$work/etc/backup-recipient"
+ run_check >/tmp/fomo-prereq-ok.txt 2>&1 || {
+   cat /tmp/fomo-prereq-ok.txt >&2
+   fail "an approved public recipient was rejected"
+ }
+ 
+ rmdir "$work/backups"
+-if PATH="$work/bin:$PATH" FOMO_ETC="$work/etc" FOMO_BACKUP_DIR="$work/backups" \
++if PATH="$work/bin:$PATH" FOMO_ETC="$work/etc" FOMO_BACKUP_DIR="$work/backups" FOMO_BACKUP_OWNER="$(id -un)" \
+   FOMO_DEPLOY_HELPER_SOURCE_ONLY=1 \
+   bash -c 'source "$0"; backup_identity_ok && echo reached && backup_dir_ok' "$helper" \
+   >/tmp/fomo-prereq-missing.txt 2>&1; then
+-- 
+2.47.3
+

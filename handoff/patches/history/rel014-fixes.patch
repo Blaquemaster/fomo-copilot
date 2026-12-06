@@ -1,0 +1,338 @@
+From a402795ad281d45fab144813b0f667293671c2b4 Mon Sep 17 00:00:00 2001
+From: Grok Bot <grok-bot@local>
+Date: Sat, 5 Dec 2026 12:26:19 -0500
+Subject: [PATCH] Keep exposure gating across the upgrade and run-scope halt
+ opportunities; wire fee funding into the executor service
+
+- Backfill risk_reservation.account from its authorization's wallet on migrate, and let an
+  unknown legacy account still gate the mint, so a pre-upgrade uncertain entry blocks a new run.
+- Guard reservation purpose changes: only entry -> simulated_holding, so an open exposure
+  cannot be re-purposed out of the gate.
+- Halt-mode opportunity bookkeeping is keyed by run, so a later run of a mint seen during an
+  earlier halt records its own opportunity and enrollment.
+- The executor service builds the fee-funding reader from SOLANA_RPC_URL; unset stays unknown.
+---
+ apps/ingestor/src/serviceLoop.ts              |   8 +-
+ packages/core/src/db/ingest.ts                |  29 +++
+ packages/core/src/execution/authorizer.ts     |   2 +-
+ .../src/execution/rel014.integration.test.ts  | 169 ++++++++++++++++++
+ packages/core/src/index.ts                    |   7 +
+ packages/core/src/workflow/servicePass.ts     |   9 +-
+ 6 files changed, 219 insertions(+), 5 deletions(-)
+ create mode 100644 packages/core/src/execution/rel014.integration.test.ts
+
+diff --git a/apps/ingestor/src/serviceLoop.ts b/apps/ingestor/src/serviceLoop.ts
+index 28cae0c..e42a493 100644
+--- a/apps/ingestor/src/serviceLoop.ts
++++ b/apps/ingestor/src/serviceLoop.ts
+@@ -1,5 +1,6 @@
+ import {
+   createPool,
++  jsonRpcFeeFunding,
+   runCreatorOnce,
+   runEvaluationOnce,
+   recoverDurable,
+@@ -43,6 +44,11 @@ if (kind === "executor" && clients === null) {
+   process.exit(1);
+ }
+ 
++// The execution boundary reads fee funding from this RPC. Unset means unknown, which is not ready.
++const feeRpcUrl = process.env["SOLANA_RPC_URL"];
++const feeFunding =
++  kind === "executor" && feeRpcUrl ? jsonRpcFeeFunding({ endpoint: feeRpcUrl }) : undefined;
++
+ const pool = createPool(databaseUrl);
+ const abort = new AbortController();
+ process.once("SIGINT", () => abort.abort());
+@@ -87,7 +93,7 @@ try {
+       if (kind === "executor") await recoverDurable(pool, new Date());
+       const report =
+         kind === "executor"
+-          ? await runExecutorOnce(pool, { now: new Date(), clients })
++          ? await runExecutorOnce(pool, { now: new Date(), clients, feeFunding })
+           : kind === "reconcile"
+             ? await runReconcileOnce(pool, new Date())
+             : kind === "history"
+diff --git a/packages/core/src/db/ingest.ts b/packages/core/src/db/ingest.ts
+index bf25c30..6d9028c 100644
+--- a/packages/core/src/db/ingest.ts
++++ b/packages/core/src/db/ingest.ts
+@@ -1318,6 +1318,35 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+     await client.query(
+       "alter table risk_reservation add column if not exists account text not null default ''",
+     );
++    // Reservations written before the exposure columns existed carry account ''. Their
++    // authorization names the wallet; without it a legacy uncertain entry would not gate a
++    // new run of the same mint.
++    await client.query(`
++      update risk_reservation r set account = a.wallet
++      from risk_authorization a
++      where r.account = '' and a.reservation_id = r.id and coalesce(a.wallet, '') <> ''
++    `);
++    // The executor may settle an entry into a simulated holding and nothing else; any other
++    // purpose change would drop an open exposure out of the gate.
++    await client.query(`
++      create or replace function risk_reservation_purpose_guard() returns trigger
++      language plpgsql as $$
++      begin
++        if new.purpose is distinct from old.purpose
++           and not (old.purpose = 'entry' and new.purpose = 'simulated_holding') then
++          raise exception 'risk_reservation purpose % -> % is not allowed', old.purpose, new.purpose
++            using errcode = '42501';
++        end if;
++        return new;
++      end
++      $$
++    `);
++    await client.query("drop trigger if exists risk_reservation_purpose_guard on risk_reservation");
++    await client.query(`
++      create trigger risk_reservation_purpose_guard
++      before update of purpose on risk_reservation
++      for each row execute function risk_reservation_purpose_guard()
++    `);
+     await client.query(`
+       create unique index if not exists risk_reservation_exposure_idx
+       on risk_reservation (execution_domain, cluster, account, mint)
+diff --git a/packages/core/src/execution/authorizer.ts b/packages/core/src/execution/authorizer.ts
+index 3fd5036..a32ed40 100644
+--- a/packages/core/src/execution/authorizer.ts
++++ b/packages/core/src/execution/authorizer.ts
+@@ -643,7 +643,7 @@ export function createPostgresAuthorizationStore(
+         if (input.reservation.purpose === "entry") {
+           const open = await client.query(
+             `select id from risk_reservation
+-             where execution_domain = $1 and cluster = $2 and account = $3 and mint = $4
++             where execution_domain = $1 and cluster = $2 and account in ($3, '') and mint = $4
+                and purpose in ('entry', 'simulated_holding')
+                and id <> $5`,
+             [
+diff --git a/packages/core/src/execution/rel014.integration.test.ts b/packages/core/src/execution/rel014.integration.test.ts
+new file mode 100644
+index 0000000..d96a1bf
+--- /dev/null
++++ b/packages/core/src/execution/rel014.integration.test.ts
+@@ -0,0 +1,169 @@
++import { afterAll, describe, expect, it } from "vitest";
++import type pg from "pg";
++
++import { createPool, migrate } from "../index.js";
++import { runExecutorOnce, type ExecutorClients } from "../workflow/servicePass.js";
++import { createPostgresAuthorizationStore, type DurableAuthorization } from "./authorizer.js";
++
++// REL-014: legacy reservations keep gating exposure after the upgrade, and an open exposure
++// cannot be re-purposed out of the gate.
++const databaseUrl = process.env["PHASEC_TEST_DATABASE_URL"];
++const WALLET = "99Fj2XCzfnUfeVwUJsirvcuNpiMw7HKe54nu4zsPye9j";
++const MINT = "F5qb4aVp8uf3bqXdnqduMou1cpwSoHZPoWyUf1kHHpGf";
++const OTHER = "4wxEz6jyNFrzMa5P6UaNLsX8ew6bHyEowHW6SvcK6HZ1";
++
++function grant(intentId: string, mint: string): DurableAuthorization {
++  return {
++    intentId,
++    reservationId: intentId,
++    txHash: `tx-${intentId}`,
++    wallet: WALLET,
++    assets: ["So11111111111111111111111111111111111111112", mint],
++    maxSpend: 5,
++    maxFees: 0.01,
++    minOut: 1,
++    outputMint: mint,
++    destination: WALLET,
++    altPins: [],
++    programs: [],
++    expiresAt: Date.now() + 30_000,
++    entryDeadline: Date.now() + 200_000,
++    signature: null,
++  };
++}
++
++describe.skipIf(!databaseUrl)("rel014 exposure integrity", () => {
++  const admin = createPool(databaseUrl ?? "");
++  const pools: pg.Pool[] = [];
++
++  afterAll(async () => {
++    for (const p of pools) await p.end();
++    await admin.end();
++  });
++
++  async function fresh(name: string): Promise<pg.Pool> {
++    await admin.query(
++      `select pg_terminate_backend(pid) from pg_stat_activity where datname = $1 and pid <> pg_backend_pid()`,
++      [name],
++    );
++    await admin.query(`drop database if exists ${name}`);
++    await admin.query(`create database ${name}`);
++    const url = new URL(databaseUrl ?? "");
++    url.pathname = `/${name}`;
++    const db = createPool(url.toString());
++    pools.push(db);
++    await migrate(db);
++    return db;
++  }
++
++  it("keeps a pre-upgrade uncertain entry reservation gating a new run of the same mint", async () => {
++    const db = await fresh("fomo_rel014_legacy");
++    // A reservation and consumed grant written before the exposure columns existed.
++    await db.query(
++      `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
++       values ('exec:candidate:1', $1, 'entry', 5, now(), ''), ('exec:candidate:2', $2, 'entry', 5, now(), '')`,
++      [MINT, OTHER],
++    );
++    await db.query(
++      `insert into risk_authorization
++         (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, min_out,
++          output_mint, destination, alt_pins, programs, expires_at, created_at, consumed_at)
++       values ('exec:candidate:1', 'exec:candidate:1', 'tx-1', $1, '', 5, 0.01, 1, $2, $1, '', '',
++         now() + interval '30 seconds', now(), now())`,
++      [WALLET, MINT],
++    );
++    await migrate(db);
++    const accounts = await db.query<{ id: string; account: string }>(
++      "select id, account from risk_reservation order by id",
++    );
++    expect(accounts.rows).toEqual([
++      { id: "exec:candidate:1", account: WALLET },
++      { id: "exec:candidate:2", account: "" },
++    ]);
++    const store = createPostgresAuthorizationStore(db);
++    // Backfilled from its authorization.
++    expect(
++      await store.save({
++        reservation: { id: "exec:candidate:3", mint: MINT, purpose: "entry", amount: 5 },
++        authorization: grant("exec:candidate:3", MINT),
++      }),
++    ).toBe("exposure");
++    // No authorization to name the account: an unknown account still gates (single wallet).
++    expect(
++      await store.save({
++        reservation: { id: "exec:candidate:4", mint: OTHER, purpose: "entry", amount: 5 },
++        authorization: grant("exec:candidate:4", OTHER),
++      }),
++    ).toBe("exposure");
++    const authorizations = await db.query<{ n: string }>(
++      "select count(*)::text as n from risk_authorization",
++    );
++    expect(authorizations.rows[0]?.n).toBe("1");
++  });
++
++  it("allows only entry to simulated_holding as a reservation purpose change", async () => {
++    const db = await fresh("fomo_rel014_purpose");
++    await db.query(
++      `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
++       values ('exec:candidate:1', $1, 'entry', 5, now(), $2)`,
++      [MINT, WALLET],
++    );
++    for (const purpose of ["exit", "reconciliation"]) {
++      await expect(
++        db.query("update risk_reservation set purpose = $1 where id = 'exec:candidate:1'", [
++          purpose,
++        ]),
++      ).rejects.toThrow(/not allowed/);
++    }
++    await db.query(
++      "update risk_reservation set purpose = 'simulated_holding' where id = 'exec:candidate:1'",
++    );
++    await expect(
++      db.query("update risk_reservation set purpose = 'entry' where id = 'exec:candidate:1'"),
++    ).rejects.toThrow(/not allowed/);
++    await db.query("update risk_reservation set amount = amount where id = 'exec:candidate:1'");
++    const row = await db.query<{ purpose: string }>(
++      "select purpose from risk_reservation where id = 'exec:candidate:1'",
++    );
++    expect(row.rows[0]?.purpose).toBe("simulated_holding");
++  });
++
++  it("records a later run's halt opportunity and enrollment for a mint seen in an earlier halt", async () => {
++    const db = await fresh("fomo_rel014_halt");
++    await db.query("update risk_control set mode = 'signing_halt' where id = 1");
++    // Halt never reaches the signer or the authorizer.
++    const clients = {
++      signerWallet: WALLET,
++      authorize: () => Promise.reject(new Error("no authorize during a halt")),
++      sign: () => Promise.reject(new Error("no sign during a halt")),
++      cancel: () => Promise.reject(new Error("no cancel during a halt")),
++    } as unknown as ExecutorClients;
++    const insert = async (at: Date): Promise<string> => {
++      const row = await db.query<{ id: string }>(
++        `insert into phasec_candidate
++           (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
++         values ($1, $2, 'post_graduation', 'wallet', 'pass', 'rel014', false, false, $1)
++         returning id::text`,
++        [at, MINT],
++      );
++      return `exec:candidate:${row.rows[0]?.id ?? ""}`;
++    };
++    const runA = await insert(new Date(Date.now() - 600_000));
++    expect((await runExecutorOnce(db, { now: new Date(), clients })).state).toBe("signing_halt");
++    await db.query("delete from phasec_candidate where mint = $1", [MINT]);
++    const runB = await insert(new Date());
++    expect((await runExecutorOnce(db, { now: new Date(), clients })).state).toBe("signing_halt");
++    expect((await runExecutorOnce(db, { now: new Date(), clients })).state).toBe("idle");
++    const enrolled = await db.query<{ id: string }>(
++      "select id from frozen_enrollment where mint = $1 order by id",
++      [MINT],
++    );
++    expect(enrolled.rows.map((row) => row.id)).toEqual([runA, runB].sort());
++    const opportunities = await db.query<{ run_id: string }>(
++      "select run_id from workflow_step where step = 'opportunity' order by run_id",
++    );
++    expect(opportunities.rows.map((row) => row.run_id)).toEqual(
++      [`opportunity:${runA}`, `opportunity:${runB}`].sort(),
++    );
++  });
++});
+diff --git a/packages/core/src/index.ts b/packages/core/src/index.ts
+index edd3ccc..ce9a765 100644
+--- a/packages/core/src/index.ts
++++ b/packages/core/src/index.ts
+@@ -288,6 +288,13 @@ export {
+ } from "./execution/message.js";
+ export { claimWork, recoverExecution } from "./execution/recovery.js";
+ export { TEST_SIGNER_WALLET } from "./execution/testWallet.js";
++export {
++  executionBoundary,
++  jsonRpcFeeFunding,
++  readFeeFunding,
++  type FeeFunding,
++  type FeeFundingRpc,
++} from "./execution/feeFunding.js";
+ export { rpcLookupResolver, type LookupTableResolver } from "./execution/envelope.js";
+ export { buildDryRunSwap, reviewSwapMessage, type SwapTerms } from "./execution/swapReview.js";
+ export { collectCreatorRecords, creatorSnapshots } from "./creator/collect.js";
+diff --git a/packages/core/src/workflow/servicePass.ts b/packages/core/src/workflow/servicePass.ts
+index d3767dd..7bd9e0f 100644
+--- a/packages/core/src/workflow/servicePass.ts
++++ b/packages/core/src/workflow/servicePass.ts
+@@ -230,7 +230,7 @@ export async function runExecutorOnce(
+          where r.mint = c.mint
+            and r.execution_domain = $3
+            and r.cluster = $4
+-           and r.account = $5
++           and r.account in ($5, '')
+            and r.purpose in ('entry', 'simulated_holding')
+            and r.id <> 'exec:candidate:' || c.id::text
+        )
+@@ -245,7 +245,9 @@ export async function runExecutorOnce(
+          $2 <> 'signing_halt'
+          or not exists (
+            select 1 from workflow_step w
+-           where w.mint = c.mint and w.step = 'opportunity' and w.detail = 'signing_halt'
++           where w.run_id = 'opportunity:exec:candidate:' || c.id::text
++             and w.step = 'opportunity'
++             and w.detail = 'signing_halt'
+          )
+        )
+        and not exists (
+@@ -294,7 +296,8 @@ export async function runExecutorOnce(
+       `insert into workflow_step (run_id, step, mint, state, detail, recorded_at)
+        values ($1,'opportunity',$2,'recorded','signing_halt',$3)
+        on conflict (run_id, step) do update set state = excluded.state, detail = excluded.detail, recorded_at = excluded.recorded_at`,
+-      [`opportunity:${row.mint}`, row.mint, input.now],
++      // Run-scoped: a later run of the same mint during a halt records its own opportunity.
++      [`opportunity:exec:candidate:${row.signature}`, row.mint, input.now],
+     );
+     return {
+       service: "executor",
+-- 
+2.47.3
+

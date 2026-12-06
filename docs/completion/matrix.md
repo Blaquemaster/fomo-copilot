@@ -64,7 +64,7 @@ Settled by Arvin on 28 November 2026. The build rule is to make the best decisio
 
 - Requirement: store chain time, observation time, and decision time separately. Store provenance, recovery status, parser version, wallet-list version, and run identity. A later backfill must not look as if an earlier decision could see it.
 - Status: build-complete.
-- Evidence: Compose service `executor` runs `serviceLoop.js executor` under profile `completion`. CI runs it as `fomo_exec` and checks the stored times.
+- Evidence: Compose service `executor` runs `serviceLoop.js executor` under profile `completion`. CI runs it as the worker login `fomo_exec_w1` (a member of the NOLOGIN `fomo_exec` group) and checks the stored times.
 - What exists: `decisionTimes` stores chain time, observation time, and decision time separately, plus parser version `solana-2026-11-28`. `eventVisibleToDecision` marks a later backfill as not visible. The workflow stores both.
 - Remaining work: none for that check. Older ingest rows do not all carry the three times yet.
 - Dependency: ACC-001.

@@ -1,0 +1,401 @@
+diff --git a/docs/completion/deploy-helper-privileges.txt b/docs/completion/deploy-helper-privileges.txt
+new file mode 100644
+index 0000000..b8ac5d6
+--- /dev/null
++++ b/docs/completion/deploy-helper-privileges.txt
+@@ -0,0 +1,29 @@
++Constrained deploy helper, distinct from the export-only fomo-export-helper.
++
++sudoers:
++fomo-deploy ALL=(root) NOPASSWD: /usr/local/lib/fomo/fomo-deploy-helper
++
++The helper accepts exactly one argument, and only these commands:
++rehearse
++backup
++promote
++install-rollback
++preflight
++report
++diagnostic-status
++diagnostic-start
++diagnostic-stop
++migrate
++
++backup, promote, diagnostic-start and migrate pass /etc/fomo/production.env to containers. The
++helper refuses that file when it is not root-owned, when it sets AUTOBUY_LIVE_CONFIRMED,
++AUTHORIZER_TOKEN, any SIGNER_* variable, SIGNING_KEY or WALLET_PRIVATE_KEY, or when it sets
++AUTOBUY_MODE to anything other than off or dry_run. install-rollback refuses rollback sources
++that are not root-owned.
++
++promote, diagnostic-start and migrate pull ghcr.io/blaquemaster/fomo-copilot/ingestor@<digest>
++from the root-owned authorization manifest. A release with pushed:false needs the separately
++approved publish step first.
++
++Export sudoers stay separate:
++fomo-deploy ALL=(root) NOPASSWD: /usr/local/sbin/fomo-export-helper health, /usr/local/sbin/fomo-export-helper create-role, /usr/local/sbin/fomo-export-helper export-bundle, /usr/local/sbin/fomo-export-helper remove-role
+diff --git a/scripts/fomo-deploy-helper b/scripts/fomo-deploy-helper
+new file mode 100755
+index 0000000..a297f75
+--- /dev/null
++++ b/scripts/fomo-deploy-helper
+@@ -0,0 +1,216 @@
++#!/usr/bin/env bash
++# Root-owned deployment helper. The deploy account may sudo only this file.
++# It does not accept compose files, mounts, env files, or arbitrary commands.
++set -euo pipefail
++
++unset DOCKER_HOST DOCKER_CONTEXT COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES
++export DOCKER_CONTEXT=default
++export COMPOSE_PROJECT_NAME=fomo-copilot
++
++compose_file=/etc/fomo/docker-compose.yml
++env_file=/etc/fomo/production.env
++manifest=/etc/fomo/deploy-authorization.json
++project=fomo-copilot
++volume=fomo-copilot_pgdata
++postgres_service=postgres
++ingestor_service=ingestor
++
++reject() {
++  echo "sequence stopped: $1" >&2
++  exit 1
++}
++
++root_owned() {
++  local file=$1
++  [[ -f "$file" ]] || reject "missing $file"
++  local owner mode
++  owner=$(stat -c '%U' "$file")
++  mode=$(stat -c '%a' "$file")
++  [[ "$owner" == "root" ]] || reject "$file is not root-owned"
++  [[ $((8#$mode & 0022)) -eq 0 ]] || reject "$file is writable by someone other than root"
++}
++
++# --env-file passes every key in the file to the container. Unsetting a variable in this shell
++# does not remove it from the file, so signer or authorizer settings, a live confirmation, or an
++# AUTOBUY_MODE other than off or dry_run there are refused.
++env_file_clean() {
++  root_owned "$env_file"
++  if grep -Eq '^[[:space:]]*(export[[:space:]]+)?(AUTOBUY_LIVE_CONFIRMED|AUTHORIZER_TOKEN|SIGNER_[A-Z_]*|SIGNING_KEY|WALLET_PRIVATE_KEY)[[:space:]]*=' "$env_file"; then
++    reject "$env_file carries a signer or authorizer setting or a live confirmation"
++  fi
++  if grep -Eq '^[[:space:]]*(export[[:space:]]+)?AUTOBUY_MODE[[:space:]]*=' "$env_file" &&
++    ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?AUTOBUY_MODE[[:space:]]*=[[:space:]]*"?(off|dry_run)"?[[:space:]]*$' "$env_file"; then
++    reject "$env_file sets AUTOBUY_MODE to something other than off or dry_run"
++  fi
++}
++
++if [[ "$(id -u)" -ne 0 ]]; then
++  reject "the helper runs as root through sudo"
++fi
++if [[ $# -ne 1 ]]; then
++  reject "exactly one fixed command is accepted"
++fi
++
++command=$1
++case "$command" in
++  rehearse | backup | promote | install-rollback | preflight | report | diagnostic-status | diagnostic-start | diagnostic-stop | migrate) ;;
++  *) reject "command is not one of the privileged operations" ;;
++esac
++
++root_owned "$manifest"
++root_owned "$compose_file"
++root_owned /usr/local/lib/fomo/fomo-deploy-helper
++
++manifest_project=$(node --input-type=module -e "import {readFileSync} from 'node:fs'; const doc = JSON.parse(readFileSync(process.argv[1], 'utf8')); process.stdout.write(String(doc.composeProject ?? ''))" "$manifest")
++manifest_digest=$(node --input-type=module -e "import {readFileSync} from 'node:fs'; const doc = JSON.parse(readFileSync(process.argv[1], 'utf8')); process.stdout.write(String(doc.digest ?? ''))" "$manifest")
++[[ "$manifest_project" == "$project" ]] || reject "authorization manifest names a different compose project"
++[[ "$manifest_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || reject "authorization digest is not a sha256 digest"
++grep -q '^name: fomo-copilot$' "$compose_file" || reject "protected compose file is not the fomo-copilot project"
++grep -q 'pgdata:/var/lib/postgresql/data' "$compose_file" || reject "protected compose file does not use the pgdata volume"
++
++postgres_id=$(docker ps -aq --filter label=com.docker.compose.project=fomo-copilot --filter label=com.docker.compose.service=postgres || true)
++postgres_id=${postgres_id%%$'\n'*}
++if docker volume inspect "$volume" >/dev/null 2>&1; then
++  volume_present=yes
++else
++  volume_present=no
++fi
++if [[ -n "$postgres_id" ]]; then
++  postgres_present=present
++else
++  postgres_present=missing
++fi
++
++context=$(docker context show)
++[[ "$context" == "default" ]] || reject "docker context is ${context}"
++echo "docker_context=${context}"
++echo "compose_project=$project"
++echo "compose_file=$compose_file"
++echo "postgres_service=$postgres_service"
++echo "postgres_volume=$volume"
++echo "ingestor_service=$ingestor_service"
++echo "postgres_container=$postgres_present"
++echo "postgres_volume_present=$volume_present"
++echo "manifest_digest=$manifest_digest"
++echo "privileged_operations=rehearse backup promote install-rollback preflight report diagnostic-status diagnostic-start diagnostic-stop migrate"
++diagnostic_name=fomo-copilot-diagnostic
++
++case "$command" in
++  rehearse)
++    [[ "$postgres_present" == "present" && "$volume_present" == "yes" ]] || reject "the fixed postgres container or volume is not the existing one"
++    echo "rehearse targets the existing postgres stack"
++    ;;
++  backup)
++    env_file_clean
++    stamp=$(date -u +%Y%m%dT%H%M%SZ)
++    install -d -m 750 -o fomo-deploy -g fomo-deploy /home/fomo-deploy/backups
++    docker compose --project-name "$project" --env-file "$env_file" -f "$compose_file" exec -T postgres \
++      pg_dump -U fomo -d fomo -Fc >"/home/fomo-deploy/backups/fomo-${stamp}.dump"
++    docker compose --project-name "$project" --env-file "$env_file" -f "$compose_file" exec -T postgres \
++      pg_dumpall -U fomo --roles-only >"/home/fomo-deploy/backups/fomo-roles-${stamp}.sql"
++    chown fomo-deploy:fomo-deploy "/home/fomo-deploy/backups/fomo-${stamp}.dump" "/home/fomo-deploy/backups/fomo-roles-${stamp}.sql"
++    echo "backup written under /home/fomo-deploy/backups"
++    ;;
++  promote)
++    env_file_clean
++    ref="ghcr.io/blaquemaster/fomo-copilot/ingestor@${manifest_digest}"
++    docker pull "$ref"
++    cat >/etc/fomo/ingestor-image.yml <<EOF
++services:
++  ingestor:
++    image: ${ref}
++    pull_policy: never
++EOF
++    chmod 644 /etc/fomo/ingestor-image.yml
++    chown root:root /etc/fomo/ingestor-image.yml
++    docker compose --project-name "$project" --env-file "$env_file" -f "$compose_file" -f /etc/fomo/ingestor-image.yml \
++      stop screener alerter
++    docker compose --project-name "$project" --env-file "$env_file" -f "$compose_file" -f /etc/fomo/ingestor-image.yml \
++      up -d --no-deps --no-build --pull never ingestor
++    echo "promoted ${ref}"
++    ;;
++  install-rollback)
++    install -d -m 755 -o root -g root /usr/local/lib/fomo /etc/fomo
++    root_owned /usr/local/lib/fomo/rollback-src/approved-rollback.sh
++    root_owned /usr/local/lib/fomo/rollback-src/rollback-decision.mjs
++    root_owned /usr/local/lib/fomo/rollback-src/rollback-manifest.json
++    install -m 755 -o root -g root /usr/local/lib/fomo/rollback-src/approved-rollback.sh /usr/local/lib/fomo/approved-rollback.sh
++    install -m 644 -o root -g root /usr/local/lib/fomo/rollback-src/rollback-decision.mjs /usr/local/lib/fomo/rollback-decision.mjs
++    install -m 644 -o root -g root /usr/local/lib/fomo/rollback-src/rollback-manifest.json /etc/fomo/rollback-manifest.json
++    echo "rollback controller installed from the root-owned source"
++    ;;
++  preflight)
++    bash /usr/local/lib/fomo/host/scripts/preflight.sh --live \
++      --accepted /etc/fomo/preflight-accepted.json \
++      --project "$project" \
++      --env-file "$env_file" \
++      --file "$compose_file" \
++      --service ingestor \
++      --shadow-user fomo_shadow
++    ;;
++  report)
++    bash /usr/local/lib/fomo/host/scripts/cutover-report.sh \
++      --project "$project" \
++      --env-file "$env_file" \
++      --file "$compose_file" \
++      --approved-image "$manifest_digest" \
++      --require-image
++    ;;
++  diagnostic-status)
++    if docker ps --filter "name=^/${diagnostic_name}$" --format '{{.Names}}' | grep -qx "$diagnostic_name"; then
++      echo "diagnostic_container=present"
++    else
++      echo "diagnostic_container=absent"
++    fi
++    ;;
++  diagnostic-start)
++    [[ "$postgres_present" == "present" && "$volume_present" == "yes" ]] || reject "the fixed postgres container or volume is not the existing one"
++    if docker ps --filter "name=^/${diagnostic_name}$" --format '{{.Names}}' | grep -qx "$diagnostic_name"; then
++      reject "diagnostic is already running"
++    fi
++    env_file_clean
++    ref="ghcr.io/blaquemaster/fomo-copilot/ingestor@${manifest_digest}"
++    docker pull "$ref"
++    docker rm -f "$diagnostic_name" >/dev/null 2>&1 || true
++    docker run -d --name "$diagnostic_name" \
++      --network fomo-copilot_internal \
++      --label com.docker.compose.project=fomo-copilot \
++      --label com.docker.compose.service=diagnostic \
++      --label fomo.runtime=diagnostic \
++      --env-file "$env_file" \
++      -e AUTOBUY_MODE=dry_run \
++      -e BSC_INGEST=off \
++      --entrypoint node \
++      "$ref" \
++      apps/ingestor/dist/diagnostic.js
++    echo "diagnostic started ${ref}"
++    ;;
++  diagnostic-stop)
++    if docker ps -a --filter "name=^/${diagnostic_name}$" --format '{{.Names}}' | grep -qx "$diagnostic_name"; then
++      docker stop "$diagnostic_name" >/dev/null
++      docker rm "$diagnostic_name" >/dev/null
++      echo "diagnostic stopped"
++    else
++      echo "diagnostic_container=absent"
++    fi
++    ;;
++  migrate)
++    [[ "$postgres_present" == "present" && "$volume_present" == "yes" ]] || reject "the fixed postgres container or volume is not the existing one"
++    env_file_clean
++    ref="ghcr.io/blaquemaster/fomo-copilot/ingestor@${manifest_digest}"
++    docker pull "$ref"
++    docker rm -f fomo-copilot-migrate >/dev/null 2>&1 || true
++    docker run --rm --name fomo-copilot-migrate \
++      --network fomo-copilot_internal \
++      --label com.docker.compose.project=fomo-copilot \
++      --label com.docker.compose.service=migrate \
++      --label fomo.runtime=migrate \
++      --env-file "$env_file" \
++      -e AUTOBUY_MODE=dry_run \
++      -e BSC_INGEST=off \
++      --entrypoint node \
++      "$ref" \
++      apps/ingestor/dist/migrate.js
++    echo "migrate finished ${ref}"
++    ;;
++esac
+diff --git a/scripts/setup-deploy-user.sh b/scripts/setup-deploy-user.sh
+new file mode 100755
+index 0000000..f0c9b7b
+--- /dev/null
++++ b/scripts/setup-deploy-user.sh
+@@ -0,0 +1,138 @@
++#!/usr/bin/env bash
++# One-time root bootstrap. Idempotent. Does not remove root or any existing admin login.
++# Exact changes:
++#   useradd fomo-deploy if missing, shell /bin/bash, not a member of the docker group
++#   passwd -l fomo-deploy
++#   authorized_keys replaced from the supplied public key
++#   sshd Match for fomo-deploy disables password login for that user only
++#   /usr/local/lib/fomo/fomo-deploy-helper installed root:root mode 755
++#   rollback sources, preflight, and cutover report copied to root-owned paths
++#   /etc/fomo/docker-compose.yml and deploy-authorization.json installed root:root mode 644
++#   sudoers allows only that helper
++#   /home/fomo-deploy/backups created
++# Unchanged: root's account, root's authorized_keys, other users, the docker socket mode.
++# The export helper is installed by scripts/setup-export-user.sh, not by this script.
++set -euo pipefail
++
++if [[ "$(id -u)" -ne 0 ]]; then
++  echo "one-time: create deploy user is the only root step" >&2
++  exit 1
++fi
++
++key_src=${1:-}
++if [[ -z "$key_src" || ! -f "$key_src" ]]; then
++  echo "usage: sudo bash scripts/setup-deploy-user.sh /path/to/existing-key.pub" >&2
++  exit 1
++fi
++if ! grep -Eq '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-|sk-ssh-) ' "$key_src"; then
++  echo "authorized_keys source is not a public key" >&2
++  exit 1
++fi
++
++root_keys=""
++if [[ -f /root/.ssh/authorized_keys ]]; then
++  root_keys=$(sha256sum /root/.ssh/authorized_keys | awk '{print $1}')
++fi
++
++script_dir=$(cd "$(dirname "$0")" && pwd)
++repo_root=$(cd "$script_dir/.." && pwd)
++
++if id fomo-deploy >/dev/null 2>&1; then
++  usermod -s /bin/bash fomo-deploy
++else
++  useradd --create-home --shell /bin/bash fomo-deploy
++fi
++if id -nG fomo-deploy | tr ' ' '\n' | grep -qx docker; then
++  gpasswd -d fomo-deploy docker
++fi
++passwd -l fomo-deploy >/dev/null
++
++install -d -m 700 -o fomo-deploy -g fomo-deploy /home/fomo-deploy/.ssh
++install -m 600 -o fomo-deploy -g fomo-deploy "$key_src" /home/fomo-deploy/.ssh/authorized_keys
++install -d -m 750 -o fomo-deploy -g fomo-deploy /home/fomo-deploy/backups
++
++install -d -m 755 /etc/ssh/sshd_config.d
++cat >/etc/ssh/sshd_config.d/fomo-deploy.conf <<'EOF'
++Match User fomo-deploy
++    PasswordAuthentication no
++    KbdInteractiveAuthentication no
++EOF
++host_keys_created=no
++sshd_checked=no
++if command -v sshd >/dev/null 2>&1; then
++  sshd_checked=yes
++  install -d -m 755 -o root -g root /run/sshd
++  if ! compgen -G '/etc/ssh/ssh_host_*_key' >/dev/null; then
++    ssh-keygen -A
++    host_keys_created=yes
++  fi
++  sshd -t
++fi
++if [[ -z "${GITHUB_ACTIONS:-}" ]] && command -v systemctl >/dev/null 2>&1; then
++  systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
++fi
++
++install -d -m 755 -o root -g root /usr/local/lib/fomo /usr/local/lib/fomo/rollback-src /usr/local/lib/fomo/host/scripts /etc/fomo
++install -m 755 -o root -g root "$script_dir/fomo-deploy-helper" /usr/local/lib/fomo/fomo-deploy-helper
++install -m 755 -o root -g root "$script_dir/approved-rollback.sh" /usr/local/lib/fomo/rollback-src/approved-rollback.sh
++install -m 644 -o root -g root "$script_dir/rollback-decision.mjs" /usr/local/lib/fomo/rollback-src/rollback-decision.mjs
++install -m 755 -o root -g root "$script_dir/preflight.sh" /usr/local/lib/fomo/host/scripts/preflight.sh
++install -m 644 -o root -g root "$script_dir/preflight-live.mjs" /usr/local/lib/fomo/host/scripts/preflight-live.mjs
++install -m 644 -o root -g root "$script_dir/preflight-check.mjs" /usr/local/lib/fomo/host/scripts/preflight-check.mjs
++install -m 755 -o root -g root "$script_dir/cutover-report.sh" /usr/local/lib/fomo/host/scripts/cutover-report.sh
++if [[ ! -f /etc/fomo/rollback-manifest.json ]]; then
++  cat >/etc/fomo/rollback-manifest.json <<'EOF'
++{
++  "policy": "forward-fix-only",
++  "reason": "No schema-compatible fallback digest has been tested against migrations through 031_run_identity.",
++  "affectedServices": ["screener", "alerter", "outcomes", "ingestor"],
++  "targets": []
++}
++EOF
++fi
++install -m 644 -o root -g root /etc/fomo/rollback-manifest.json /usr/local/lib/fomo/rollback-src/rollback-manifest.json
++install -m 644 -o root -g root "$repo_root/infra/docker-compose.yml" /etc/fomo/docker-compose.yml
++if [[ ! -f /etc/fomo/deploy-authorization.json ]]; then
++  cat >/etc/fomo/deploy-authorization.json <<'EOF'
++{
++  "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
++  "composeProject": "fomo-copilot"
++}
++EOF
++fi
++chown root:root /etc/fomo/deploy-authorization.json /etc/fomo/docker-compose.yml /etc/fomo/rollback-manifest.json
++chmod 644 /etc/fomo/deploy-authorization.json /etc/fomo/docker-compose.yml /etc/fomo/rollback-manifest.json
++
++cat >/etc/sudoers.d/fomo-deploy <<'EOF'
++fomo-deploy ALL=(root) NOPASSWD: /usr/local/lib/fomo/fomo-deploy-helper
++EOF
++chmod 440 /etc/sudoers.d/fomo-deploy
++visudo -cf /etc/sudoers.d/fomo-deploy >/dev/null
++
++if [[ -n "$root_keys" ]]; then
++  now=$(sha256sum /root/.ssh/authorized_keys | awk '{print $1}')
++  [[ "$now" == "$root_keys" ]] || {
++    echo "root authorized_keys changed; refusing" >&2
++    exit 1
++  }
++fi
++
++echo "change user fomo-deploy shell=/bin/bash docker_group=no"
++echo "change password login locked"
++echo "change authorized_keys from the supplied public key"
++echo "change sshd Match User fomo-deploy PasswordAuthentication no"
++if [[ "$sshd_checked" == yes ]]; then
++  echo "change sshd privilege separation directory /run/sshd"
++fi
++if [[ "$host_keys_created" == yes ]]; then
++  echo "change ssh host keys generated because none existed"
++else
++  echo "unchanged ssh host keys"
++fi
++echo "change helper /usr/local/lib/fomo/fomo-deploy-helper root:root mode 755"
++echo "change sudoers only /usr/local/lib/fomo/fomo-deploy-helper"
++echo "change protected config /etc/fomo/docker-compose.yml"
++echo "change authorization manifest /etc/fomo/deploy-authorization.json"
++echo "unchanged root account"
++echo "unchanged root authorized_keys"
++echo "privileged operations: rehearse backup promote install-rollback preflight report diagnostic-status diagnostic-start diagnostic-stop migrate"

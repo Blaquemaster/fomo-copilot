@@ -1,0 +1,1011 @@
+From 41ec300404e3bdb22b1b559f4ed85734126fa059 Mon Sep 17 00:00:00 2001
+From: "Grok Bot (local)" <local@box>
+Date: Sat, 5 Dec 2026 07:01:50 -0500
+Subject: [PATCH 1/2] Clear parks on their retry condition, keep second wave
+ out of the comparison, settle simulated cost, and stop inventing minutes.
+
+- execution_park: resolveDueParks clears a signing_halt park when control leaves it and any other block after retry_at; a new block opens a new episode row and earlier reasons stay as history.
+- completion_decision.stage: the executor and workflow run record the stage; runEvaluationOnce counts only inFrozenComparison stages.
+- reconcile: a settled simulated fill converts its entry reservation to a simulated_holding reservation with a cost leg and owner_position.reserved; uncertain submissions stay reserved.
+- minute_aggregate: a minute is covered only when PUMP_SUBSCRIBE_TRADES is on and the ingestor reported connected after the minute ended; the last complete minute is written; the workflow run no longer writes a fabricated covered minute.
+- verify-release-handoff: a numeric artifact id must be bound by GitHub's artifact record (--artifact-json).
+---
+ .github/workflows/publish.yml                 |   3 +-
+ apps/ingestor/src/historyJob.test.ts          |   2 +
+ apps/ingestor/src/historyJob.ts               |   4 +-
+ apps/ingestor/src/loop.ts                     |  12 +-
+ infra/release-pins.json                       |   4 +-
+ packages/core/src/db/ingest.ts                |  11 +-
+ .../src/execution/rel008.integration.test.ts  |   6 +-
+ .../src/execution/rel010.integration.test.ts  | 273 ++++++++++++++++++
+ packages/core/src/history/minutes.ts          |   5 +-
+ packages/core/src/history/sync.ts             |  44 ++-
+ packages/core/src/workflow/run.ts             |   9 +-
+ packages/core/src/workflow/servicePass.ts     | 135 +++++++--
+ scripts/smoke-release-artifact.sh             |   5 +-
+ scripts/verify-release-handoff.sh             |  30 +-
+ 14 files changed, 487 insertions(+), 56 deletions(-)
+ create mode 100644 packages/core/src/execution/rel010.integration.test.ts
+
+diff --git a/.github/workflows/publish.yml b/.github/workflows/publish.yml
+index cf3a5dd..f5680f8 100644
+--- a/.github/workflows/publish.yml
++++ b/.github/workflows/publish.yml
+@@ -88,7 +88,8 @@ jobs:
+             --archive release-oci.tar \
+             --handoff release-handoff.json \
+             --run-id "$PUBLISH_RUN" \
+-            --artifact-id "$PUBLISH_ARTIFACT"
++            --artifact-id "$PUBLISH_ARTIFACT" \
++            --artifact-json artifact.json
+           node --input-type=module - artifact.json release-handoff.json <<'JS'
+           import { readFileSync } from "node:fs";
+           const artifact = JSON.parse(readFileSync(process.argv[2], "utf8"));
+diff --git a/apps/ingestor/src/historyJob.test.ts b/apps/ingestor/src/historyJob.test.ts
+index aa20dfb..11616dd 100644
+--- a/apps/ingestor/src/historyJob.test.ts
++++ b/apps/ingestor/src/historyJob.test.ts
+@@ -14,9 +14,11 @@ describe("ingestor collectors", () => {
+     await runHistoryMaintenance({
+       repo: { syncMarketMinutes } as unknown as IngestRepository,
+       signal: controller.signal,
++      tradesSubscribed: false,
+       sleep: async () => undefined,
+     });
+     expect(syncMarketMinutes).toHaveBeenCalledOnce();
++    expect(syncMarketMinutes).toHaveBeenCalledWith(expect.any(Date), { tradesSubscribed: false });
+   });
+ 
+   it("the social loop writes observations until the process stops", async () => {
+diff --git a/apps/ingestor/src/historyJob.ts b/apps/ingestor/src/historyJob.ts
+index e259b8b..a594d9e 100644
+--- a/apps/ingestor/src/historyJob.ts
++++ b/apps/ingestor/src/historyJob.ts
+@@ -4,11 +4,13 @@ import type { IngestRepository } from "@fomo/core";
+ export async function runHistoryMaintenance(input: {
+   repo: IngestRepository;
+   signal: AbortSignal;
++  /** PUMP_SUBSCRIBE_TRADES. Off means every minute is written as not observed. */
++  tradesSubscribed: boolean;
+   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+ }): Promise<void> {
+   const wait = input.sleep ?? sleep;
+   while (!input.signal.aborted) {
+-    await input.repo.syncMarketMinutes(new Date());
++    await input.repo.syncMarketMinutes(new Date(), { tradesSubscribed: input.tradesSubscribed });
+     if (input.signal.aborted) return;
+     await wait(60_000, input.signal);
+   }
+diff --git a/apps/ingestor/src/loop.ts b/apps/ingestor/src/loop.ts
+index 663ea45..9a814cf 100644
+--- a/apps/ingestor/src/loop.ts
++++ b/apps/ingestor/src/loop.ts
+@@ -197,11 +197,13 @@ export async function runIngestLoop(input: {
+     }).catch((error: unknown) => {
+       input.logger.error({ err: error }, "wallet maintenance stopped");
+     });
+-    void runHistoryMaintenance({ repo: input.repo, signal: input.signal }).catch(
+-      (error: unknown) => {
+-        input.logger.error({ err: error }, "history maintenance stopped");
+-      },
+-    );
++    void runHistoryMaintenance({
++      repo: input.repo,
++      signal: input.signal,
++      tradesSubscribed: input.env.PUMP_SUBSCRIBE_TRADES,
++    }).catch((error: unknown) => {
++      input.logger.error({ err: error }, "history maintenance stopped");
++    });
+     void runSocialMaintenance({ repo: input.repo, signal: input.signal }).catch(
+       (error: unknown) => {
+         input.logger.error({ err: error }, "social maintenance stopped");
+diff --git a/infra/release-pins.json b/infra/release-pins.json
+index 6cae137..1976999 100644
+--- a/infra/release-pins.json
++++ b/infra/release-pins.json
+@@ -3,7 +3,7 @@
+   "files": {
+     "infra/docker-compose.yml": "855f44f0d75bfc65d8f8a299e2086e095ca4a76925edc9261a987af098f8a00e",
+     ".github/workflows/deploy.yml": "cea630ca2f69a24cf373e3570fe9261b8fc9455f1a25bb17496e9a5e25c47745",
+-    ".github/workflows/publish.yml": "9a74192b28373e13c4c02fcd816d18ba0c31ed6515f776a56000bc3907290a6a",
++    ".github/workflows/publish.yml": "6794c7cc5d2a9194d3fcf9e6aeb403560b4044ca44e270bde09fd3ff0a23a9d9",
+     "scripts/replace-ingestor.sh": "510252c8ecfdadebd7b72dbdbd102c5dae774ba62b3db7b83477a607718d658c",
+     "scripts/approved-rollback.sh": "68df6c025d31720e1c66dba2578cd403ae05676bd8c8f95105ad055cbfaa58ec",
+     "scripts/install-rollback-controller.sh": "fccf8188be7fb52837524bd5f2dbd6a512c4ee9e665665f9b5fbb1a156c94fc7",
+@@ -20,7 +20,7 @@
+     "scripts/fomo-deploy-helper": "b275a6a3df62758d4bf91934372584eb0cb56bbb500cd5f64808604b0f5f35ec",
+     "scripts/cutover-report.sh": "857f3483bec8bcb8bdd963d7d3379d011a306d285a73dbedc68429e4015e1f38",
+     "scripts/copy-tested-oci.sh": "ab2ba48b4a3defcf59acc63cd0f7f69c1094017d2e105818017ceecbe300a456",
+-    "scripts/verify-release-handoff.sh": "af81acb4a5535a409ce78232684b4144cc48acbed4a71f6d811cf679c740458d",
++    "scripts/verify-release-handoff.sh": "2d1a77ae974a1057dea71d4b08282ba2c81dfdffb302c8f05fcc2f5e09d2986f",
+     "scripts/check-deploy-triggers.mjs": "eb889547028abc31faf175430ba47d35f3903022cd652fb3642e593bdbad01f7",
+     "scripts/hold-deploy-workflow.sh": "1d2c588ec01ca309ce23955bc629452bb857f83b70edc600e403628cac2fce82",
+     "scripts/check-merged-tree.sh": "8170b1b0998fc9deb66e6f86a8e02940d654b396bb00bec9eb3b948c8d6c11d0",
+diff --git a/packages/core/src/db/ingest.ts b/packages/core/src/db/ingest.ts
+index e08f66d..e694b0f 100644
+--- a/packages/core/src/db/ingest.ts
++++ b/packages/core/src/db/ingest.ts
+@@ -1262,6 +1262,10 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+     await client.query(
+       "alter table execution_park add column if not exists resolved_at timestamptz",
+     );
++    await client.query(
++      "create index if not exists execution_park_open_idx on execution_park (mint) where resolved_at is null",
++    );
++    await client.query("alter table completion_decision add column if not exists stage text");
+     await client.query(
+       "alter table owner_position add column if not exists holding text not null default 'none'",
+     );
+@@ -1392,9 +1396,12 @@ export class IngestRepository {
+     }
+   }
+ 
+-  async syncMarketMinutes(now: Date): Promise<{ universe: number }> {
++  async syncMarketMinutes(
++    now: Date,
++    observation: { tradesSubscribed: boolean },
++  ): Promise<{ universe: number; observed: boolean }> {
+     const { syncMarketMinutes } = await import("../history/sync.js");
+-    return syncMarketMinutes(this.pool, now);
++    return syncMarketMinutes(this.pool, now, observation);
+   }
+ 
+   async syncSocialObservations(now: Date): Promise<{ mints: number; chargedReads: number }> {
+diff --git a/packages/core/src/execution/rel008.integration.test.ts b/packages/core/src/execution/rel008.integration.test.ts
+index b08deb8..11827f8 100644
+--- a/packages/core/src/execution/rel008.integration.test.ts
++++ b/packages/core/src/execution/rel008.integration.test.ts
+@@ -522,11 +522,11 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
+       [waveNow],
+     );
+     await runReconcileOnce(pool, waveNow);
+-    expect(await reservations(pool, waveMint)).toBe(1);
++    expect(await reservations(pool, waveMint)).toBe(2);
+     const settled = await pool.query(
+-      "select 1 from risk_reservation where id = 'exec:candidate:wave'",
++      "select purpose, amount from risk_reservation where id = 'exec:candidate:wave'",
+     );
+-    expect(settled.rows).toEqual([]);
++    expect(settled.rows).toEqual([{ purpose: "simulated_holding", amount: 5 }]);
+     const uncertain = await pool.query(
+       "select 1 from risk_reservation where id = 'uncertain-wave'",
+     );
+diff --git a/packages/core/src/execution/rel010.integration.test.ts b/packages/core/src/execution/rel010.integration.test.ts
+new file mode 100644
+index 0000000..abea259
+--- /dev/null
++++ b/packages/core/src/execution/rel010.integration.test.ts
+@@ -0,0 +1,273 @@
++import { afterAll, describe, expect, it } from "vitest";
++import type pg from "pg";
++
++import { createPool, migrate } from "../index.js";
++import { syncMarketMinutes } from "../history/sync.js";
++import {
++  recordFillInventory,
++  runEvaluationOnce,
++  runExecutorOnce,
++  runReconcileOnce,
++  type ExecutorClients,
++} from "../workflow/servicePass.js";
++import { TEST_SIGNER_WALLET } from "./testWallet.js";
++
++const databaseUrl = process.env["PHASEC_TEST_DATABASE_URL"];
++const databaseName = "fomo_rel010_test";
++const haltedExitMint = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s";
++const blockedExitMint = "EGedTSu2zdFNT1k7phURksCpcwHNyxepLzSMYGApump";
++const primaryMint = "9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK";
++const waveMint = "So11111111111111111111111111111111111111112";
++
++function clients(signCalls: string[]): ExecutorClients {
++  let n = 0;
++  return {
++    signerWallet: TEST_SIGNER_WALLET,
++    authorize: async () => ({ ok: true, txHash: "hash-1" }),
++    sign: async (input) => {
++      signCalls.push(input.intentId);
++      if (input.intentId === `exit:${blockedExitMint}`) {
++        return { ok: false, signature: null, reason: "exit_blocked", submit: false };
++      }
++      n += 1;
++      return { ok: true, signature: `sig-${n}-${input.intentId}`, reason: "signed", submit: false };
++    },
++  };
++}
++
++async function candidate(pool: pg.Pool, mint: string, at: Date, stage: string): Promise<string> {
++  const inserted = await pool.query<{ id: string }>(
++    `insert into phasec_candidate
++      (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
++     values ($1,$2,$3,'wallet','pass','synthetic',false,false,$1)
++     returning id::text`,
++    [at, mint, stage],
++  );
++  return inserted.rows[0]?.id ?? "";
++}
++
++async function setMode(pool: pg.Pool, mode: string): Promise<void> {
++  await pool.query("update risk_control set mode = $1 where id = 1", [mode]);
++}
++
++describe.skipIf(!databaseUrl)("REL-010 corrections", () => {
++  const admin = createPool(databaseUrl ?? "");
++  let pool: pg.Pool | undefined;
++
++  afterAll(async () => {
++    await pool?.end();
++    await admin.end();
++  });
++
++  it("clears parks, keeps second wave out of the comparison, settles simulated cost, and never invents minutes", async () => {
++    await admin.query(
++      `select pg_terminate_backend(pid) from pg_stat_activity
++       where datname = $1 and pid <> pg_backend_pid()`,
++      [databaseName],
++    );
++    await admin.query(`drop database if exists ${databaseName}`);
++    await admin.query(`create database ${databaseName}`);
++    const url = new URL(databaseUrl ?? "");
++    url.pathname = `/${databaseName}`;
++    pool = createPool(url.toString());
++    const db = pool;
++    await migrate(db);
++    const signCalls: string[] = [];
++    const executor = clients(signCalls);
++    const t0 = new Date("2026-12-05T12:00:00.000Z");
++    const at = (ms: number): Date => new Date(t0.getTime() + ms);
++
++    // A signing_halt park clears when control leaves signing_halt, and the exit is signed once.
++    await setMode(db, "signing_halt");
++    await recordFillInventory(db, {
++      mint: haltedExitMint,
++      runId: "confirmed-halted",
++      chainEventId: "confirmed-halted-sig",
++      quantity: 10,
++      kind: "confirmed",
++      now: t0,
++    });
++    await runExecutorOnce(db, { now: at(0), clients: executor });
++    expect(signCalls).toEqual([]);
++    const parked = await db.query<{ reason: string; resolved: boolean }>(
++      "select reason, resolved_at is not null as resolved from execution_park where mint = $1",
++      [haltedExitMint],
++    );
++    expect(parked.rows).toEqual([{ reason: "signing_halt", resolved: false }]);
++    await setMode(db, "open");
++    const exited = await runExecutorOnce(db, { now: at(1000), clients: executor });
++    expect(exited.mint).toBe(haltedExitMint);
++    expect(signCalls).toEqual([`exit:${haltedExitMint}`]);
++    const afterExit = await db.query<{ reason: string; resolved: boolean }>(
++      "select reason, resolved_at is not null as resolved from execution_park where mint = $1",
++      [haltedExitMint],
++    );
++    expect(afterExit.rows).toEqual([{ reason: "signing_halt", resolved: true }]);
++    const exitCheckpoint = await db.query<{ stage: string; signed: boolean }>(
++      `select stage, chain_event_id is not null as signed from execution_checkpoint
++       where intent_id = $1`,
++      [`exit:${haltedExitMint}`],
++    );
++    expect(exitCheckpoint.rows).toEqual([{ stage: "signed", signed: true }]);
++    await runExecutorOnce(db, { now: at(2000), clients: executor });
++    expect(signCalls.filter((id) => id === `exit:${haltedExitMint}`)).toHaveLength(1);
++
++    // Any other block waits for its retry time, then retries once and opens a new episode.
++    await recordFillInventory(db, {
++      mint: blockedExitMint,
++      runId: "confirmed-blocked",
++      chainEventId: "confirmed-blocked-sig",
++      quantity: 10,
++      kind: "confirmed",
++      now: t0,
++    });
++    await runExecutorOnce(db, { now: at(3000), clients: executor });
++    await runExecutorOnce(db, { now: at(4000), clients: executor });
++    expect(signCalls.filter((id) => id === `exit:${blockedExitMint}`)).toHaveLength(1);
++    await runExecutorOnce(db, { now: at(70_000), clients: executor });
++    expect(signCalls.filter((id) => id === `exit:${blockedExitMint}`)).toHaveLength(2);
++    const episodes = await db.query<{ reason: string; resolved: boolean }>(
++      `select reason, resolved_at is not null as resolved from execution_park
++       where mint = $1 order by recorded_at`,
++      [blockedExitMint],
++    );
++    expect(episodes.rows).toEqual([
++      { reason: "exit_blocked", resolved: true },
++      { reason: "exit_blocked", resolved: false },
++    ]);
++    await db.query(
++      `insert into autobuy_intent (kind, mint, arm, stage, size_usd, quote_price, reason, simulated, created_at)
++       values ('sell', $1, 'primary', 'post_graduation', 5, null, 'stop-blocked-exit', 'confirmed', $2)`,
++      [blockedExitMint, t0],
++    );
++
++    // Second wave keeps its stage and stays out of the frozen comparison.
++    const before = await runEvaluationOnce(db);
++    await candidate(db, primaryMint, at(80_000), "post_graduation");
++    await runExecutorOnce(db, { now: at(80_000), clients: executor });
++    const waveId = await candidate(db, waveMint, at(81_000), "second_wave");
++    await runExecutorOnce(db, { now: at(81_000), clients: executor });
++    const stages = await db.query<{ mint: string; stage: string }>(
++      "select mint, stage from completion_decision where mint in ($1,$2) order by mint",
++      [primaryMint, waveMint],
++    );
++    expect(stages.rows).toEqual(
++      [
++        { mint: primaryMint, stage: "post_graduation" },
++        { mint: waveMint, stage: "second_wave" },
++      ].sort((a, b) => a.mint.localeCompare(b.mint)),
++    );
++    const after = await runEvaluationOnce(db);
++    expect(after.enrolled).toBe(before.enrolled + 1);
++
++    // A simulated fill turns its reservation into the recorded cost and holding.
++    const runId = `exec:candidate:${waveId}`;
++    const signature = await db.query<{ sig: string }>(
++      "select chain_event_id as sig from execution_checkpoint where intent_id = $1 and stage = 'signed'",
++      [runId],
++    );
++    // The stub authorizer does not write reservations; the packaged authorizer does.
++    await db.query(
++      `insert into risk_reservation (id, mint, purpose, amount, created_at)
++       values ($1,$2,'entry',5,$3)`,
++      [runId, waveMint, at(81_000)],
++    );
++    const reservedBefore = await db.query<{ total: string }>(
++      "select coalesce(sum(amount),0)::text as total from risk_reservation",
++    );
++    await recordFillInventory(db, {
++      mint: waveMint,
++      runId,
++      chainEventId: signature.rows[0]?.sig ?? "",
++      quantity: 3,
++      kind: "simulated",
++      now: at(82_000),
++    });
++    await runReconcileOnce(db, at(83_000));
++    await runReconcileOnce(db, at(84_000));
++    const reservation = await db.query<{ purpose: string; amount: number }>(
++      "select purpose, amount from risk_reservation where id = $1",
++      [runId],
++    );
++    expect(reservation.rows).toEqual([{ purpose: "simulated_holding", amount: 5 }]);
++    const reservedAfter = await db.query<{ total: string }>(
++      "select coalesce(sum(amount),0)::text as total from risk_reservation",
++    );
++    expect(reservedAfter.rows[0]?.total).toBe(reservedBefore.rows[0]?.total);
++    const cost = await db.query<{ amount: number; kind: string }>(
++      "select amount, quantity_kind as kind from cash_entry where intent_id = $1 and kind = 'cost'",
++      [runId],
++    );
++    expect(cost.rows).toEqual([{ amount: 5, kind: "simulated" }]);
++    const held = await db.query<{ holding: string; quantity: number; reserved: number }>(
++      "select holding, quantity, reserved from owner_position where mint = $1",
++      [waveMint],
++    );
++    expect(held.rows).toEqual([{ holding: "simulated", quantity: 3, reserved: 5 }]);
++    const primaryRun = await db.query<{ id: string }>(
++      "select id::text from phasec_candidate where mint = $1",
++      [primaryMint],
++    );
++    await db.query(
++      `insert into risk_reservation (id, mint, purpose, amount, created_at)
++       values ($1,$2,'entry',5,$3)`,
++      [`exec:candidate:${primaryRun.rows[0]?.id}`, primaryMint, at(80_000)],
++    );
++    await db.query(
++      `insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at)
++       values ($1,'submitted','executor','ambiguous',$2)`,
++      [`exec:candidate:${primaryRun.rows[0]?.id}`, at(85_000)],
++    );
++    await recordFillInventory(db, {
++      mint: primaryMint,
++      runId: `exec:candidate:${primaryRun.rows[0]?.id}`,
++      chainEventId: "uncertain-primary",
++      quantity: 2,
++      kind: "simulated",
++      now: at(85_000),
++    });
++    await runReconcileOnce(db, at(86_000));
++    const uncertain = await db.query<{ purpose: string }>(
++      "select purpose from risk_reservation where id = $1",
++      [`exec:candidate:${primaryRun.rows[0]?.id}`],
++    );
++    expect(uncertain.rows).toEqual([{ purpose: "entry" }]);
++
++    // With the trade stream off, a quiet minute is not observed: gap, volume null.
++    await db.query(
++      `insert into raw_events (signature, event_index, slot, program_id, event_kind, mint, pool, payload, byte_length, received_at)
++       values ('lifecycle-1', 0, 1, 'program', 'pump_create', $1, 'pool', '{}', 1, $2)`,
++      [waveMint, at(90_000)],
++    );
++    const minuteNow = new Date("2026-12-05T12:03:30.000Z");
++    const off = await syncMarketMinutes(db, minuteNow, { tradesSubscribed: false });
++    expect(off.observed).toBe(false);
++    const offRows = await db.query<{ minute: Date; volume: number | null; gap: boolean }>(
++      "select minute, volume, gap from minute_aggregate where mint = $1",
++      [waveMint],
++    );
++    expect(offRows.rows).toEqual([
++      { minute: new Date("2026-12-05T12:02:00.000Z"), volume: null, gap: true },
++    ]);
++    expect(
++      (await db.query("select 1 from minute_aggregate where gap = false and volume = 0")).rows,
++    ).toEqual([]);
++
++    // Subscribed but the ingestor did not report connected after the minute: still not observed.
++    const on = await syncMarketMinutes(db, minuteNow, { tradesSubscribed: true });
++    expect(on.observed).toBe(false);
++    await db.query(
++      `insert into ingest_status (id, state, ws_method, plan, mode, updated_at)
++       values (1, 'connected', 'parsed', 'developer', 'dry-run', $1)
++       on conflict (id) do update set state = excluded.state, updated_at = excluded.updated_at`,
++      [new Date("2026-12-05T12:03:05.000Z")],
++    );
++    const live = await syncMarketMinutes(db, minuteNow, { tradesSubscribed: true });
++    expect(live.observed).toBe(true);
++    const liveRow = await db.query<{ volume: number | null; gap: boolean }>(
++      "select volume, gap from minute_aggregate where mint = $1 and minute = $2",
++      [waveMint, new Date("2026-12-05T12:02:00.000Z")],
++    );
++    expect(liveRow.rows).toEqual([{ volume: 0, gap: false }]);
++  });
++});
+diff --git a/packages/core/src/history/minutes.ts b/packages/core/src/history/minutes.ts
+index ce4e743..e14b924 100644
+--- a/packages/core/src/history/minutes.ts
++++ b/packages/core/src/history/minutes.ts
+@@ -13,7 +13,10 @@ export interface RawMarketEvent {
+   kind: "swap" | "liquidity";
+ }
+ 
+-/** Covered minutes with no swap are volume 0. Minutes outside coverage are gaps. */
++/**
++ * Covered minutes with no swap are volume 0. Minutes outside coverage are gaps with volume
++ * null. A caller passes coveredMinutes only for minutes the trade stream actually observed.
++ */
+ export function minuteAggregates(input: {
+   mint: string;
+   from: Date;
+diff --git a/packages/core/src/history/sync.ts b/packages/core/src/history/sync.ts
+index 487eeb7..415dc8d 100644
+--- a/packages/core/src/history/sync.ts
++++ b/packages/core/src/history/sync.ts
+@@ -3,8 +3,37 @@ import type pg from "pg";
+ import { minuteAggregates } from "./minutes.js";
+ import { monitoredUniverse } from "./universe.js";
+ 
+-/** The ingestor calls this on a timer. It writes the current minute for the monitored universe. */
+-export async function syncMarketMinutes(pool: pg.Pool, now: Date): Promise<{ universe: number }> {
++export interface MinuteObservation {
++  /** PUMP_SUBSCRIBE_TRADES. Without the trade stream no minute is observed. */
++  tradesSubscribed: boolean;
++}
++
++/**
++ * True only when the trade stream was subscribed and the ingestor reported itself connected
++ * after the minute ended. Otherwise a quiet minute is unknown, not volume 0.
++ */
++export async function minuteObserved(
++  pool: pg.Pool,
++  minuteEnd: Date,
++  observation: MinuteObservation,
++): Promise<boolean> {
++  if (!observation.tradesSubscribed) return false;
++  const status = await pool.query<{ live: boolean }>(
++    `select state = 'connected' and updated_at >= $1 as live from ingest_status where id = 1`,
++    [minuteEnd],
++  );
++  return status.rows[0]?.live === true;
++}
++
++/**
++ * The ingestor calls this on a timer. It writes the last complete minute for the monitored
++ * universe. A minute counts as covered only when minuteObserved says so.
++ */
++export async function syncMarketMinutes(
++  pool: pg.Pool,
++  now: Date,
++  observation: MinuteObservation,
++): Promise<{ universe: number; observed: boolean }> {
+   const protectedRows = await pool.query<{ mint: string }>(
+     `select mint from owner_position
+      union
+@@ -21,8 +50,9 @@ export async function syncMarketMinutes(pool: pg.Pool, now: Date): Promise<{ uni
+     recent: recentRows.rows.map((row) => row.mint),
+     protectedMints: protectedRows.rows.map((row) => row.mint),
+   });
+-  const minute = new Date(Math.floor(now.getTime() / 60_000) * 60_000);
+-  const next = new Date(minute.getTime() + 60_000);
++  const next = new Date(Math.floor(now.getTime() / 60_000) * 60_000);
++  const minute = new Date(next.getTime() - 60_000);
++  const observed = await minuteObserved(pool, next, observation);
+   for (const mint of universe) {
+     const events = await pool.query<{ observed_at: Date; kind: string }>(
+       `select received_at as observed_at, event_kind as kind
+@@ -43,8 +73,8 @@ export async function syncMarketMinutes(pool: pg.Pool, now: Date): Promise<{ uni
+       mint,
+       from: minute,
+       to: minute,
+-      trades: events.rows.map((event) => ({ at: event.observed_at, volume: 1 })),
+-      coveredMinutes: [minute],
++      trades: observed ? events.rows.map((event) => ({ at: event.observed_at, volume: 1 })) : [],
++      coveredMinutes: observed ? [minute] : [],
+     });
+     const bar = bars[0];
+     if (!bar) continue;
+@@ -55,5 +85,5 @@ export async function syncMarketMinutes(pool: pg.Pool, now: Date): Promise<{ uni
+       [mint, bar.minute, bar.volume, bar.gap],
+     );
+   }
+-  return { universe: universe.length };
++  return { universe: universe.length, observed };
+ }
+diff --git a/packages/core/src/workflow/run.ts b/packages/core/src/workflow/run.ts
+index 9acef3d..cf7baae 100644
+--- a/packages/core/src/workflow/run.ts
++++ b/packages/core/src/workflow/run.ts
+@@ -200,9 +200,9 @@ export async function runSimulatedWorkflow(
+       [input.now],
+     );
+     await client.query(
+-      `insert into completion_decision (id, mint, event_ids, list_version, execution_id, readiness, recorded_at)
+-       values ($1,$2,$3,$4,$5,$6,$7)
+-       on conflict (id) do update set readiness = excluded.readiness, recorded_at = excluded.recorded_at`,
++      `insert into completion_decision (id, mint, event_ids, list_version, execution_id, readiness, recorded_at, stage)
++       values ($1,$2,$3,$4,$5,$6,$7,'post_graduation')
++       on conflict (id) do update set readiness = excluded.readiness, recorded_at = excluded.recorded_at, stage = excluded.stage`,
+       [
+         input.runId,
+         input.mint,
+@@ -260,8 +260,9 @@ export async function runSimulatedWorkflow(
+         mint: input.mint,
+         from: input.now,
+         to: input.now,
++        // Nothing in this run observes trades, so the minute is not covered.
+         trades: [],
+-        coveredMinutes: [input.now],
++        coveredMinutes: [],
+       }),
+       false,
+     );
+diff --git a/packages/core/src/workflow/servicePass.ts b/packages/core/src/workflow/servicePass.ts
+index 60c6fff..3a0874b 100644
+--- a/packages/core/src/workflow/servicePass.ts
++++ b/packages/core/src/workflow/servicePass.ts
+@@ -19,7 +19,12 @@ import { EXPERIMENT_PROTOCOL } from "../phasec/experimentProtocol.js";
+ import { screenCoin } from "../phasec/screen.js";
+ import { secondWaveSignal } from "../phasec/secondWave.js";
+ import { applyEntryPolicy, POLICY_VERSION, positionWriteAllowed } from "../phasec/policy.js";
+-import { EXECUTION_ASSUMPTIONS, evaluationRunner, primaryReport } from "../evaluation/primary.js";
++import {
++  EXECUTION_ASSUMPTIONS,
++  evaluationRunner,
++  inFrozenComparison,
++  primaryReport,
++} from "../evaluation/primary.js";
+ import {
+   FROZEN_LIST_VERSION,
+   decisionTimes,
+@@ -60,7 +65,7 @@ async function writeLeg(
+     runId: string;
+     intentId: string;
+     chainEventId: string | null;
+-    kind: "attempt" | "fee" | "fill" | "correction";
++    kind: "attempt" | "fee" | "fill" | "correction" | "cost";
+     amount: number;
+     quantityKind: "quoted" | "simulated" | "confirmed";
+     now: Date;
+@@ -105,6 +110,7 @@ export async function runExecutorOnce(
+   }
+   const mode = await readControlMode(pool);
+   const workerId = process.env["WORKER_ID"] ?? "executor";
++  await resolveDueParks(pool, mode, input.now);
+   const openExit = await pool.query<{ mint: string }>(
+     `select mint from owner_position p
+      where p.holding = 'confirmed'
+@@ -379,9 +385,9 @@ export async function runExecutorOnce(
+       );
+     }
+     await client.query(
+-      `insert into completion_decision (id, mint, event_ids, list_version, execution_id, readiness, recorded_at)
+-       values ($1,$2,$3,$4,$5,$6,$7)
+-       on conflict (id) do update set readiness = excluded.readiness, list_version = excluded.list_version, recorded_at = excluded.recorded_at`,
++      `insert into completion_decision (id, mint, event_ids, list_version, execution_id, readiness, recorded_at, stage)
++       values ($1,$2,$3,$4,$5,$6,$7,$8)
++       on conflict (id) do update set readiness = excluded.readiness, list_version = excluded.list_version, recorded_at = excluded.recorded_at, stage = excluded.stage`,
+       [
+         runId,
+         row.mint,
+@@ -390,6 +396,7 @@ export async function runExecutorOnce(
+         signed.ok ? runId : null,
+         allowed.written ? "ready" : "unavailable",
+         input.now,
++        candidateStage,
+       ],
+     );
+     await client.query(`update completion_decision set policy_version = $2 where id = $1`, [
+@@ -473,17 +480,47 @@ async function parkBlocked(
+   retryWhen: string,
+   now: Date,
+ ): Promise<void> {
++  const retryAt = new Date(now.getTime() + 60_000);
++  // A different block starts a new episode. The earlier reason stays as history.
++  await pool.query(
++    `update execution_park set resolved_at = $3
++     where mint = $1 and resolved_at is null and reason <> $2`,
++    [mint, reason, now],
++  );
++  const current = await pool.query(
++    `update execution_park
++     set retry_when = $2, retry_at = $3, recorded_at = $4
++     where mint = $1 and resolved_at is null`,
++    [mint, retryWhen, retryAt, now],
++  );
++  if ((current.rowCount ?? 0) > 0) return;
+   await pool.query(
+     `insert into execution_park (intent_id, mint, reason, retry_when, retry_at, recorded_at)
+      values ($1,$2,$3,$4,$5,$6)
+-     on conflict (intent_id) do update
+-       set reason = excluded.reason, retry_when = excluded.retry_when,
+-           retry_at = excluded.retry_at, recorded_at = excluded.recorded_at
+-       where execution_park.resolved_at is null`,
+-    [`park:${mint}`, mint, reason, retryWhen, new Date(now.getTime() + 60_000), now],
++     on conflict (intent_id) do nothing`,
++    [`park:${mint}:${now.getTime()}`, mint, reason, retryWhen, retryAt, now],
+   );
+ }
+ 
++/**
++ * Resolves a park once its retry condition holds. A signing_halt park clears when control
++ * leaves signing_halt. Any other block clears after its retry time. The row keeps its
++ * reason and stops blocking. A new block opens a new row.
++ */
++export async function resolveDueParks(pool: pg.Pool, mode: RiskMode, now: Date): Promise<number> {
++  const resolved = await pool.query(
++    `update execution_park
++     set resolved_at = $1
++     where resolved_at is null
++       and (
++         (retry_when = 'control_leaves_signing_halt' and $2 <> 'signing_halt')
++         or (retry_when <> 'control_leaves_signing_halt' and (retry_at is null or retry_at <= $1))
++       )`,
++    [now, mode],
++  );
++  return resolved.rowCount ?? 0;
++}
++
+ /** Keeps the historical block and stops it from scheduling another attempt. */
+ export async function resolvePark(pool: pg.Pool, mint: string, now: Date): Promise<void> {
+   await pool.query(
+@@ -494,6 +531,59 @@ export async function resolvePark(pool: pg.Pool, mint: string, now: Date): Promi
+   );
+ }
+ 
++/**
++ * A simulated fill turns its entry reservation into the recorded simulated cost and holding.
++ * The money stays committed while the simulated tokens are held: the reservation becomes a
++ * holding reservation, a cost leg records the amount, and owner_position carries it.
++ * A submission that is still uncertain keeps its entry reservation.
++ */
++export async function settleSimulatedFills(pool: pg.Pool, now: Date): Promise<number> {
++  const due = await pool.query<{ id: string; mint: string; amount: number; fill: string }>(
++    `select r.id, r.mint, r.amount, min(c.chain_event_id) as fill
++     from risk_reservation r
++     join cash_entry c
++       on c.intent_id = r.id and c.kind = 'fill' and c.quantity_kind = 'simulated'
++     where r.purpose = 'entry'
++       and not exists (
++         select 1 from execution_checkpoint k
++         where k.intent_id = r.id
++           and (k.stage in ('submitted', 'ambiguous') or k.outcome = 'ambiguous')
++       )
++     group by r.id, r.mint, r.amount`,
++  );
++  for (const row of due.rows) {
++    const client = await pool.connect();
++    try {
++      await client.query("begin");
++      await writeLeg(client, {
++        runId: row.id,
++        intentId: row.id,
++        chainEventId: row.fill,
++        kind: "cost",
++        amount: Number(row.amount),
++        quantityKind: "simulated",
++        now,
++      });
++      await client.query(
++        `update risk_reservation set purpose = 'simulated_holding' where id = $1 and purpose = 'entry'`,
++        [row.id],
++      );
++      await client.query(
++        `update owner_position set reserved = reserved + $2, observed_at = $3
++         where mint = $1 and holding = 'simulated'`,
++        [row.mint, Number(row.amount), now],
++      );
++      await client.query("commit");
++    } catch (error) {
++      await client.query("rollback");
++      throw error;
++    } finally {
++      client.release();
++    }
++  }
++  return due.rows.length;
++}
++
+ /** Confirmed and simulated holdings stay apart. A repeated receipt does not add quantity. */
+ export async function recordFillInventory(
+   pool: pg.Pool,
+@@ -712,18 +802,7 @@ export async function runReconcileOnce(pool: pg.Pool, now: Date): Promise<Servic
+       });
+     }
+   }
+-  await pool.query(
+-    `delete from risk_reservation r
+-     where exists (
+-       select 1 from cash_entry c
+-       where c.intent_id = r.id and c.kind = 'fill' and c.quantity_kind = 'simulated'
+-     )
+-     and not exists (
+-       select 1 from execution_checkpoint k
+-       where k.intent_id = r.id
+-         and (k.stage in ('submitted', 'ambiguous') or k.outcome = 'ambiguous')
+-     )`,
+-  );
++  await settleSimulatedFills(pool, now);
+   for (const fee of feeOnly.rows) {
+     if (!fee.chain_event_id) continue;
+     await writeLeg(pool, {
+@@ -747,10 +826,12 @@ export async function runReconcileOnce(pool: pg.Pool, now: Date): Promise<Servic
+ }
+ 
+ export async function runHistoryOnce(pool: pg.Pool, now: Date): Promise<ServiceReport> {
+-  const result = await syncMarketMinutes(pool, now);
++  const result = await syncMarketMinutes(pool, now, {
++    tradesSubscribed: process.env["PUMP_SUBSCRIBE_TRADES"] === "true",
++  });
+   return {
+     service: "history",
+-    state: `written:${result.universe}`,
++    state: `written:${result.universe}:${result.observed ? "observed" : "not_observed"}`,
+     mint: null,
+     policyVersion: null,
+     submit: false,
+@@ -959,7 +1040,11 @@ export async function runEvaluationOnce(pool: pg.Pool): Promise<{
+   assumptionsVersion: string;
+   enrolled: number;
+ }> {
+-  const decisions = await pool.query<{ id: string }>(`select id from completion_decision`);
++  const all = await pool.query<{ id: string; stage: string | null }>(
++    `select id, stage from completion_decision`,
++  );
++  // Only decisions recorded as post_graduation enter the frozen comparison.
++  const decisions = { rows: all.rows.filter((row) => inFrozenComparison(row.stage ?? "")) };
+   const report = primaryReport(
+     decisions.rows.map(() => ({ enrolled: true, filled: false, outcome: null })),
+   );
+diff --git a/scripts/smoke-release-artifact.sh b/scripts/smoke-release-artifact.sh
+index 691b9e1..44a0bf5 100755
+--- a/scripts/smoke-release-artifact.sh
++++ b/scripts/smoke-release-artifact.sh
+@@ -8,6 +8,7 @@ handoff=""
+ digest=""
+ run_id=""
+ artifact_id=""
++artifact_json=""
+ 
+ while [[ $# -gt 0 ]]; do
+   case "$1" in
+@@ -16,6 +17,7 @@ while [[ $# -gt 0 ]]; do
+     --digest) digest=$2; shift 2 ;;
+     --run-id) run_id=$2; shift 2 ;;
+     --artifact-id) artifact_id=$2; shift 2 ;;
++    --artifact-json) artifact_json=$2; shift 2 ;;
+     *)
+       echo "sequence stopped: unknown argument" >&2
+       exit 1
+@@ -32,7 +34,8 @@ bash "$root/scripts/verify-release-handoff.sh" \
+   --archive "$archive" \
+   --handoff "$handoff" \
+   --run-id "$run_id" \
+-  --artifact-id "$artifact_id"
++  --artifact-id "$artifact_id" \
++  ${artifact_json:+--artifact-json "$artifact_json"}
+ 
+ node --input-type=module - "$digest" "$handoff" "$archive" <<'JS'
+ import { execFileSync } from "node:child_process";
+diff --git a/scripts/verify-release-handoff.sh b/scripts/verify-release-handoff.sh
+index c4b555c..dfee3a8 100755
+--- a/scripts/verify-release-handoff.sh
++++ b/scripts/verify-release-handoff.sh
+@@ -7,6 +7,7 @@ archive=""
+ handoff=""
+ run_id=""
+ artifact_id=""
++artifact_json=""
+ repository="Blaquemaster/fomo-copilot"
+ 
+ while [[ $# -gt 0 ]]; do
+@@ -27,6 +28,10 @@ while [[ $# -gt 0 ]]; do
+       artifact_id=$2
+       shift 2
+       ;;
++    --artifact-json)
++      artifact_json=$2
++      shift 2
++      ;;
+     --repository)
+       repository=$2
+       shift 2
+@@ -55,10 +60,15 @@ if [[ "$actual" != "$expected_sum" ]]; then
+   exit 1
+ fi
+ index_digest=$(node "$root/scripts/registry-digest.mjs" "$archive")
+-node --input-type=module - "$handoff" "$actual" "$index_digest" "$run_id" "$artifact_id" "$repository" <<'JS'
++if [[ -n "$artifact_json" && ! -f "$artifact_json" ]]; then
++  echo "sequence stopped: artifact record is missing" >&2
++  exit 1
++fi
++node --input-type=module - "$handoff" "$actual" "$index_digest" "$run_id" "$artifact_id" "$repository" "$artifact_json" <<'JS'
+ import { readFileSync } from "node:fs";
+ 
+-const [file, checksum, indexDigest, runId, artifactId, repository] = process.argv.slice(2);
++const [file, checksum, indexDigest, runId, artifactId, repository, artifactJson] =
++  process.argv.slice(2);
+ const doc = JSON.parse(readFileSync(file, "utf8"));
+ const fail = (message) => {
+   process.stderr.write(`sequence stopped: ${message}\n`);
+@@ -69,8 +79,20 @@ if (String(doc.runId) !== runId) fail("artifact is from a different run");
+ if (doc.artifactId === "pending-upload") fail("artifact id is a placeholder");
+ const provenance = `run:${doc.runId}:attempt:${doc.runAttempt}:archive:${doc.ociArchiveSha256}`;
+ if (doc.provenance !== provenance) fail("artifact provenance does not match the handoff fields");
+-if (String(doc.artifactId) !== artifactId && doc.artifactId !== provenance) {
+-  fail("artifact id does not match");
++// The numeric artifact id is assigned after upload, so the handoff can only carry the
++// provenance string. A different id is accepted only when GitHub's own artifact record
++// binds it to this run, this commit, and the release-oci name.
++if (String(doc.artifactId) !== artifactId) {
++  if (doc.artifactId !== provenance) fail("artifact id does not match");
++  if (!artifactJson) fail("artifact id is not bound to the handoff; pass --artifact-json");
++  const record = JSON.parse(readFileSync(artifactJson, "utf8"));
++  if (String(record.id) !== artifactId) fail("artifact id does not match");
++  if (record.name !== "release-oci") fail("artifact is not release-oci");
++  if (String(record.workflow_run?.id) !== runId) fail("artifact is from a different run");
++  if (record.workflow_run?.head_sha !== doc.sourceCommit) {
++    fail("artifact run commit does not match the handoff");
++  }
++  if (record.expired) fail("artifact is expired");
+ }
+ if (doc.ociArchiveSha256 !== checksum) fail("OCI archive checksum does not match");
+ if (doc.registryDigest !== indexDigest) fail("OCI index digest does not match");
+-- 
+2.47.3
+
+
+From 0d18847b5fb86bca603a69c0127484d3c7f00f0c Mon Sep 17 00:00:00 2001
+From: "Grok Bot (local)" <local@box>
+Date: Sat, 5 Dec 2026 07:03:29 -0500
+Subject: [PATCH 2/2] Refuse a production env file that would hand signer
+ settings to deploy containers.
+
+The helper unset signer variables in its own shell, but --env-file passes every key in the file to
+the container. It now refuses the file when it sets a signer or authorizer setting, the live
+confirmation, or an AUTOBUY_MODE other than off or dry_run, and refuses rollback sources that are
+not root-owned.
+---
+ docs/completion/deploy-helper-privileges.txt | 10 ++++++++
+ infra/release-pins.json                      |  2 +-
+ scripts/fomo-deploy-helper                   | 27 +++++++++++++++-----
+ 3 files changed, 32 insertions(+), 7 deletions(-)
+
+diff --git a/docs/completion/deploy-helper-privileges.txt b/docs/completion/deploy-helper-privileges.txt
+index 1035d18..b8ac5d6 100644
+--- a/docs/completion/deploy-helper-privileges.txt
++++ b/docs/completion/deploy-helper-privileges.txt
+@@ -15,5 +15,15 @@ diagnostic-start
+ diagnostic-stop
+ migrate
+ 
++backup, promote, diagnostic-start and migrate pass /etc/fomo/production.env to containers. The
++helper refuses that file when it is not root-owned, when it sets AUTOBUY_LIVE_CONFIRMED,
++AUTHORIZER_TOKEN, any SIGNER_* variable, SIGNING_KEY or WALLET_PRIVATE_KEY, or when it sets
++AUTOBUY_MODE to anything other than off or dry_run. install-rollback refuses rollback sources
++that are not root-owned.
++
++promote, diagnostic-start and migrate pull ghcr.io/blaquemaster/fomo-copilot/ingestor@<digest>
++from the root-owned authorization manifest. A release with pushed:false needs the separately
++approved publish step first.
++
+ Export sudoers stay separate:
+ fomo-deploy ALL=(root) NOPASSWD: /usr/local/sbin/fomo-export-helper health, /usr/local/sbin/fomo-export-helper create-role, /usr/local/sbin/fomo-export-helper export-bundle, /usr/local/sbin/fomo-export-helper remove-role
+diff --git a/infra/release-pins.json b/infra/release-pins.json
+index 1976999..e3482a6 100644
+--- a/infra/release-pins.json
++++ b/infra/release-pins.json
+@@ -17,7 +17,7 @@
+     "scripts/setup-deploy-user.sh": "105972a429a27995dd90a6cc684505d1659c4fdf1f40ffe8bcbe82e6801a9113",
+     "scripts/setup-export-user.sh": "f942cfb752a927d2645eb3da0596a07f4a45479685fcdb8c9bd0ccee31b33259",
+     "scripts/fomo-export-helper": "fb17c500de8219df3c50e30db8933025feabab082e869971da9512c7824218d7",
+-    "scripts/fomo-deploy-helper": "b275a6a3df62758d4bf91934372584eb0cb56bbb500cd5f64808604b0f5f35ec",
++    "scripts/fomo-deploy-helper": "2c801ff495a8808c61a0e0ec57eab568dafcb2c0c17042f9a40556f7c62ee59a",
+     "scripts/cutover-report.sh": "857f3483bec8bcb8bdd963d7d3379d011a306d285a73dbedc68429e4015e1f38",
+     "scripts/copy-tested-oci.sh": "ab2ba48b4a3defcf59acc63cd0f7f69c1094017d2e105818017ceecbe300a456",
+     "scripts/verify-release-handoff.sh": "2d1a77ae974a1057dea71d4b08282ba2c81dfdffb302c8f05fcc2f5e09d2986f",
+diff --git a/scripts/fomo-deploy-helper b/scripts/fomo-deploy-helper
+index 7029154..a297f75 100755
+--- a/scripts/fomo-deploy-helper
++++ b/scripts/fomo-deploy-helper
+@@ -30,6 +30,20 @@ root_owned() {
+   [[ $((8#$mode & 0022)) -eq 0 ]] || reject "$file is writable by someone other than root"
+ }
+ 
++# --env-file passes every key in the file to the container. Unsetting a variable in this shell
++# does not remove it from the file, so signer or authorizer settings, a live confirmation, or an
++# AUTOBUY_MODE other than off or dry_run there are refused.
++env_file_clean() {
++  root_owned "$env_file"
++  if grep -Eq '^[[:space:]]*(export[[:space:]]+)?(AUTOBUY_LIVE_CONFIRMED|AUTHORIZER_TOKEN|SIGNER_[A-Z_]*|SIGNING_KEY|WALLET_PRIVATE_KEY)[[:space:]]*=' "$env_file"; then
++    reject "$env_file carries a signer or authorizer setting or a live confirmation"
++  fi
++  if grep -Eq '^[[:space:]]*(export[[:space:]]+)?AUTOBUY_MODE[[:space:]]*=' "$env_file" &&
++    ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?AUTOBUY_MODE[[:space:]]*=[[:space:]]*"?(off|dry_run)"?[[:space:]]*$' "$env_file"; then
++    reject "$env_file sets AUTOBUY_MODE to something other than off or dry_run"
++  fi
++}
++
+ if [[ "$(id -u)" -ne 0 ]]; then
+   reject "the helper runs as root through sudo"
+ fi
+@@ -87,7 +101,7 @@ case "$command" in
+     echo "rehearse targets the existing postgres stack"
+     ;;
+   backup)
+-    root_owned "$env_file"
++    env_file_clean
+     stamp=$(date -u +%Y%m%dT%H%M%SZ)
+     install -d -m 750 -o fomo-deploy -g fomo-deploy /home/fomo-deploy/backups
+     docker compose --project-name "$project" --env-file "$env_file" -f "$compose_file" exec -T postgres \
+@@ -98,7 +112,7 @@ case "$command" in
+     echo "backup written under /home/fomo-deploy/backups"
+     ;;
+   promote)
+-    root_owned "$env_file"
++    env_file_clean
+     ref="ghcr.io/blaquemaster/fomo-copilot/ingestor@${manifest_digest}"
+     docker pull "$ref"
+     cat >/etc/fomo/ingestor-image.yml <<EOF
+@@ -117,6 +131,9 @@ EOF
+     ;;
+   install-rollback)
+     install -d -m 755 -o root -g root /usr/local/lib/fomo /etc/fomo
++    root_owned /usr/local/lib/fomo/rollback-src/approved-rollback.sh
++    root_owned /usr/local/lib/fomo/rollback-src/rollback-decision.mjs
++    root_owned /usr/local/lib/fomo/rollback-src/rollback-manifest.json
+     install -m 755 -o root -g root /usr/local/lib/fomo/rollback-src/approved-rollback.sh /usr/local/lib/fomo/approved-rollback.sh
+     install -m 644 -o root -g root /usr/local/lib/fomo/rollback-src/rollback-decision.mjs /usr/local/lib/fomo/rollback-decision.mjs
+     install -m 644 -o root -g root /usr/local/lib/fomo/rollback-src/rollback-manifest.json /etc/fomo/rollback-manifest.json
+@@ -151,9 +168,8 @@ EOF
+     if docker ps --filter "name=^/${diagnostic_name}$" --format '{{.Names}}' | grep -qx "$diagnostic_name"; then
+       reject "diagnostic is already running"
+     fi
+-    root_owned "$env_file"
++    env_file_clean
+     ref="ghcr.io/blaquemaster/fomo-copilot/ingestor@${manifest_digest}"
+-    unset AUTOBUY_LIVE_CONFIRMED SIGNING_KEY WALLET_PRIVATE_KEY
+     docker pull "$ref"
+     docker rm -f "$diagnostic_name" >/dev/null 2>&1 || true
+     docker run -d --name "$diagnostic_name" \
+@@ -180,9 +196,8 @@ EOF
+     ;;
+   migrate)
+     [[ "$postgres_present" == "present" && "$volume_present" == "yes" ]] || reject "the fixed postgres container or volume is not the existing one"
+-    root_owned "$env_file"
++    env_file_clean
+     ref="ghcr.io/blaquemaster/fomo-copilot/ingestor@${manifest_digest}"
+-    unset AUTOBUY_LIVE_CONFIRMED SIGNING_KEY WALLET_PRIVATE_KEY
+     docker pull "$ref"
+     docker rm -f fomo-copilot-migrate >/dev/null 2>&1 || true
+     docker run --rm --name fomo-copilot-migrate \
+-- 
+2.47.3
+

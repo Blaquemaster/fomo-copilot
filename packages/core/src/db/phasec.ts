@@ -3,7 +3,7 @@ import pg from "pg";
 import { scheduleObservations, type CandidateLogRow } from "../phasec/outcomes.js";
 import { POLICY_VERSION } from "../phasec/policy.js";
 import { quoteProviderFromEnv } from "../workflow/jupiterQuote.js";
-import { runFillQuoteOnce, runQuoteOnce } from "../workflow/servicePass.js";
+import { runEntryQuoteOnce, runFillQuoteOnce, runQuoteOnce } from "../workflow/servicePass.js";
 import { enrollmentId } from "../phasec/review3.js";
 import type {
   PassCoin,
@@ -511,6 +511,7 @@ export class PhaseCRepository implements PhaseCStore {
 
   async recordQuotedExits(at: Date): Promise<void> {
     const provider = quoteProviderFromEnv(process.env);
+    await runEntryQuoteOnce(this.pool, provider, at);
     await runFillQuoteOnce(this.pool, provider, at);
     await runQuoteOnce(this.pool, provider, at, {
       domain: "simulated:primary",

@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { recordTestEntryQuotes } from "./entryQuotes.testSupport.js";
 import { afterAll, describe, expect, it } from "vitest";
 import type pg from "pg";
 
@@ -105,8 +106,11 @@ describe.skipIf(!databaseUrl)("rel015 settlement evidence and fee commitments", 
     for (const role of [AUTH_ROLE, EXEC_ROLE]) {
       await admin.query(`
         do $$ begin
+          if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
+            create role fomo_exec nologin;
+          end if;
           if not exists (select 1 from pg_roles where rolname = '${role}') then
-            create role ${role} login password 'password1';
+            create role ${role} login password 'password1'${role.startsWith("fomo_exec") ? " in role fomo_exec" : ""};
           end if;
         end $$
       `);
@@ -162,6 +166,7 @@ describe.skipIf(!databaseUrl)("rel015 settlement evidence and fee commitments", 
     const mint = MINTS[0] ?? "";
     await admitQualifiedCandidate(box.db, { mint, at: new Date(Date.now() - 185_000) });
     const run = await openEntryRun(box.exec, mint);
+    await recordTestEntryQuotes(box.db, { mints: [mint] });
     const issued = (await post(`${authorizer.url}/authorize`, {
       intentId: run.runId,
       mint,
@@ -251,6 +256,7 @@ describe.skipIf(!databaseUrl)("rel015 settlement evidence and fee commitments", 
       await admitQualifiedCandidate(box.db, { mint, at: new Date(Date.now() - 185_000) });
       const run = await openEntryRun(box.exec, mint);
       const message = Buffer.from(buyMessage(wallet, mint)).toString("base64");
+      await recordTestEntryQuotes(box.db, { mints: [mint] });
       const issued = await post(`${authorizer.url}/authorize`, {
         intentId: run.runId,
         mint,

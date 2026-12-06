@@ -14,11 +14,11 @@ import {
   recordFillInventory,
   recoverDurable,
   resolvePark,
-  runExecutorOnce,
   runReconcileOnce,
   startupControlMode,
   type ExecutorClients,
 } from "../workflow/servicePass.js";
+import { runExecutorOnce } from "./entryQuotes.testSupport.js";
 import { TEST_SIGNER_WALLET } from "./testWallet.js";
 import { ASSOCIATED_TOKEN_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT } from "./pda.js";
 

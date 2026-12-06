@@ -15,13 +15,14 @@ import {
   recordFillInventory,
   recordSimulatedOutcome,
   reserveExitLeg,
-  runExecutorOnce,
   runFillQuoteOnce,
+  runExecutorOnce as runExecutorPass,
   runQuoteOnce,
   settleSimulatedFills,
   settleSimulatedOutcome,
   type ExecutorClients,
 } from "../workflow/servicePass.js";
+import { recordTestEntryQuotes, runExecutorOnce } from "./entryQuotes.testSupport.js";
 import { jupiterQuoteProvider } from "../workflow/jupiterQuote.js";
 import { accountFromLabel } from "./message.js";
 import { createPostgresAuthorizationStore, startAuthorizer } from "./authorizer.js";
@@ -113,8 +114,11 @@ describe.skipIf(!databaseUrl)(
       for (const role of [AUTH_ROLE, EXEC_ROLE]) {
         await admin.query(`
         do $$ begin
+          if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
+            create role fomo_exec nologin;
+          end if;
           if not exists (select 1 from pg_roles where rolname = '${role}') then
-            create role ${role} login password 'password1';
+            create role ${role} login password 'password1'${role.startsWith("fomo_exec") ? " in role fomo_exec" : ""};
           end if;
         end $$
       `);
@@ -291,6 +295,7 @@ describe.skipIf(!databaseUrl)(
           [run, mint, at],
         );
       await qualify("run-early", new Date(Date.now() - 20_000));
+      await recordTestEntryQuotes(box.db, { mints: [mint] });
       const early = await post(`${authorizer.url}/authorize`, {
         intentId: "run-early",
         mint,
@@ -301,6 +306,7 @@ describe.skipIf(!databaseUrl)(
       });
       expect(early).toMatchObject({ ok: false, reason: "entry_not_due" });
       await qualify("run-other", new Date(Date.now() - 190_000));
+      await recordTestEntryQuotes(box.db, { mints: [mint] });
       const foreign = await post(`${authorizer.url}/authorize`, {
         intentId: "run-other",
         mint,
@@ -313,6 +319,7 @@ describe.skipIf(!databaseUrl)(
       expect(foreign).toMatchObject({ ok: false, reason: "account_mismatch" });
       expect((await box.db.query("select 1 from risk_reservation")).rowCount).toBe(0);
       expect((await box.db.query("select 1 from risk_authorization")).rowCount).toBe(0);
+      await recordTestEntryQuotes(box.db, { mints: [mint] });
       const due = await post(`${authorizer.url}/authorize`, {
         intentId: "run-other",
         mint,
@@ -414,6 +421,76 @@ describe.skipIf(!databaseUrl)(
         /cash amounts are not chosen by the executor/,
       );
       await expect(insert("fee", 1)).rejects.toThrow(/cash amounts are not chosen by the executor/);
+    });
+
+    it("does not let a run waiting for quotes hold up entries, and still expires it", async () => {
+      const box = await fresh("fomo_r16_quote_wait");
+      const { wallet, privateKey } = walletKey();
+      const authorizer = await startAuthorizer({
+        token: "at",
+        store: createPostgresAuthorizationStore(box.auth),
+        feeFunding: {
+          getBalanceLamports: () => Promise.resolve(5_000_000),
+          getBalance: () => Promise.resolve({ lamports: 5_000_000, slot: 8 }),
+        },
+      });
+      const signer = await startIsolatedSigner({
+        token: "st",
+        authorizerUrl: authorizer.url,
+        authorizerToken: "at",
+        privateKey,
+        signerWallet: wallet,
+        resolver: { load: () => Promise.resolve(null) },
+      });
+      closers.push(async () => {
+        await signer.close();
+        await authorizer.close();
+      });
+      const clients: ExecutorClients = {
+        signerWallet: wallet,
+        authorize: async (input) =>
+          (await post(`${authorizer.url}/authorize`, input)) as
+            { ok: true; txHash: string } | { ok: false; reason: string },
+        sign: async (input) => {
+          const response = await fetch(`${signer.url}/sign`, {
+            method: "POST",
+            headers: { authorization: "Bearer st", "content-type": "application/json" },
+            body: JSON.stringify(input),
+          });
+          return response.json() as Promise<{
+            ok: boolean;
+            signature: string | null;
+            reason: string;
+            submit: false;
+          }>;
+        },
+        cancel: async (intentId) =>
+          (await post(`${authorizer.url}/cancel`, { intentId })) as { ok: boolean },
+      };
+      const waiting = encodeBase58(accountFromLabel("rel019-waiting-mint"));
+      const quotedMint = encodeBase58(accountFromLabel("rel019-quoted-mint"));
+      // The older run has no quotes (for example the quote service got no route for it).
+      await admitQualifiedCandidate(box.db, { mint: waiting, at: new Date(Date.now() - 186_000) });
+      await admitQualifiedCandidate(box.db, {
+        mint: quotedMint,
+        at: new Date(Date.now() - 183_000),
+      });
+      await recordTestEntryQuotes(box.exec, { mints: [quotedMint] });
+      const first = await runExecutorPass(box.exec, { now: new Date(), clients });
+      expect(first.mint).toBe(quotedMint);
+      expect(first.state).toBe("submission_boundary_held");
+      const second = await runExecutorPass(box.exec, { now: new Date(), clients });
+      expect(second).toMatchObject({ mint: waiting, state: "order_quote_missing" });
+      // Past its deadline the waiting run is finalized instead of reported as missing forever.
+      const late = await runExecutorPass(box.exec, { now: new Date(Date.now() + 60_000), clients });
+      expect(late).toMatchObject({ mint: waiting, state: "expired_unfilled" });
+      const decision = await box.db.query<{ execution_state: string }>(
+        "select d.execution_state from completion_decision d join qualification q on q.run_id = d.id where q.mint = $1",
+        [waiting],
+      );
+      expect(decision.rows[0]?.execution_state).toBe("expired_unfilled");
+      const idle = await runExecutorPass(box.exec, { now: new Date(Date.now() + 61_000), clients });
+      expect(idle.mint).not.toBe(waiting);
     });
 
     it("exits a simulated holding at the fixed horizon and does not let a signed leg hold up entries", async () => {
@@ -630,8 +707,11 @@ describe.skipIf(!databaseUrl)(
       const otherRole = "fomo_exec_r16b";
       await admin.query(`
         do $$ begin
+          if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
+            create role fomo_exec nologin;
+          end if;
           if not exists (select 1 from pg_roles where rolname = '${otherRole}') then
-            create role ${otherRole} login password 'other-password';
+            create role ${otherRole} login password 'other-password' in role fomo_exec;
           end if;
         end $$
       `);

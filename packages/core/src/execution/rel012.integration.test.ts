@@ -8,9 +8,9 @@ import { encodeBase58 } from "../ingest/base58.js";
 import {
   recordFillInventory,
   runEvaluationOnce,
-  runExecutorOnce,
   type ExecutorClients,
 } from "../workflow/servicePass.js";
+import { runExecutorOnce } from "./entryQuotes.testSupport.js";
 import { createPostgresAuthorizationStore, startAuthorizer } from "./authorizer.js";
 import { startIsolatedSigner } from "./signer.js";
 

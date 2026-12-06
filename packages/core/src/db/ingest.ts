@@ -1600,13 +1600,43 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       before update or delete on qualification
       for each row execute function qualification_immutable()
     `);
+    // Executor workers are distinct logins that inherit the NOLOGIN fomo_exec group. Identity is
+    // membership in that group, not a name pattern: LIKE 'fomo_exec%' treats "_" as a wildcard
+    // and would admit any role whose name merely starts that way.
+    await client.query(`
+      create or replace function is_execution_worker(p_role text) returns boolean
+      language sql stable set search_path = pg_catalog, public, pg_temp as $$
+        select p_role = 'fomo_exec' or exists (
+          select 1
+          from pg_catalog.pg_auth_members m
+          join pg_catalog.pg_roles g on g.oid = m.roleid
+          join pg_catalog.pg_roles u on u.oid = m.member
+          where g.rolname = 'fomo_exec' and u.rolname = p_role
+        )
+      $$
+    `);
+    // A worker cannot name another worker. A supplied id that differs from the login is refused,
+    // not silently replaced, so a spoof attempt is visible.
+    await client.query(`
+      create or replace function execution_worker_id(p_worker text) returns text
+      language plpgsql stable set search_path = pg_catalog, public, pg_temp as $$
+      begin
+        if is_execution_worker(session_user::text) then
+          if nullif(p_worker, '') is not null and p_worker <> session_user::text then
+            raise exception 'worker id is not the session login' using errcode = '42501';
+          end if;
+          return session_user::text;
+        end if;
+        return coalesce(nullif(p_worker, ''), session_user::text);
+      end $$
+    `);
     await client.query(`
       create or replace function freeze_enrollment_t0() returns trigger
       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
         qualified timestamptz;
       begin
-        if session_user not like 'fomo_exec%' then
+        if not is_execution_worker(session_user::text) then
           return new;
         end if;
         select qualified_at into qualified
@@ -2122,6 +2152,11 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         set quantity = quantity - outcome.quantity, observed_at = now()
         where mint = rec.mint and holding = 'simulated';
         update exit_leg set state = 'settled' where id = outcome.exit_leg_id;
+        if to_regprocedure('record_sale_counterfactual_fees(text, text, numeric)') is not null then
+          perform record_sale_counterfactual_fees(
+            outcome.exit_leg_id, p_outcome, outcome.proceeds::numeric
+          );
+        end if;
         insert into risk_reservation_audit
           (reservation_id, mint, purpose, amount, execution_domain, cluster, account, transition, detail,
            proceeds, fee)
@@ -2160,7 +2195,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       create or replace function cash_entry_executor_guard() returns trigger
       language plpgsql set search_path = pg_catalog, public, pg_temp as $$
       begin
-        if session_user like 'fomo_exec%' and current_user like 'fomo_exec%' then
+        if is_execution_worker(session_user::text) and is_execution_worker(current_user::text) then
           if tg_op = 'UPDATE' then
             raise exception 'cash rows are not edited by the executor' using errcode = '42501';
           end if;
@@ -2225,7 +2260,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       create or replace function execution_checkpoint_executor_guard() returns trigger
       language plpgsql set search_path = pg_catalog, public, pg_temp as $$
       begin
-        if session_user like 'fomo_exec%' and current_user like 'fomo_exec%' then
+        if is_execution_worker(session_user::text) and is_execution_worker(current_user::text) then
           if tg_op = 'INSERT' then
             if new.stage not in ('reserved', 'authorized', 'signed', 'failed')
                or coalesce(new.outcome, 'none') not in ('none', 'rejected') then
@@ -2489,6 +2524,9 @@ export async function migrate(pool: pg.Pool): Promise<void> {
                   'quantity=confirmed', 'confirmed', now())
           on conflict (chain_event_id, kind) where chain_event_id is not null do nothing;
         end if;
+        if to_regprocedure('book_receipt_network_fee(text)') is not null then
+          perform book_receipt_network_fee(p_event);
+        end if;
         return true;
       end
       $$
@@ -2592,12 +2630,16 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       do $$
       begin
         if exists (select 1 from pg_roles where rolname = 'fomo_exec') then
-          execute 'grant select, insert, update on table execution_park to fomo_exec';
+          -- Park, claim and checkpoint rows are written only through the lease functions,
+          -- which take the worker id from session_user. Every migrate removes direct writes.
+          execute 'grant select on table execution_park to fomo_exec';
+          execute 'revoke insert, update, delete, truncate on table execution_park from fomo_exec';
           execute 'grant select on table frozen_enrollment to fomo_exec';
           execute 'revoke insert, update, delete, truncate on table frozen_enrollment from fomo_exec';
           execute 'grant execute on function enroll_admitted_run(text) to fomo_exec';
           execute 'revoke update (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled) on table frozen_enrollment from fomo_exec';
-          execute 'grant select, insert, update on table execution_claim to fomo_exec';
+          execute 'grant select on table execution_claim to fomo_exec';
+          execute 'revoke insert, update, delete, truncate on table execution_claim from fomo_exec';
           execute 'revoke delete, truncate on table risk_reservation from fomo_exec';
           execute 'grant execute on function reservation_expire_unfilled(text) to fomo_exec';
           execute 'grant execute on function settle_simulated_outcome(text) to fomo_exec';
@@ -2612,8 +2654,8 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'revoke update on table cash_entry from fomo_exec';
           execute 'revoke insert, update on table owner_position from fomo_exec';
           execute 'grant insert (mint, reserved, observed_at), update (reserved, observed_at) on table owner_position to fomo_exec';
-          execute 'revoke update on table execution_checkpoint from fomo_exec';
-          execute 'grant update (worker_id, recorded_at) on table execution_checkpoint to fomo_exec';
+          execute 'revoke insert, update, delete, truncate on table execution_checkpoint from fomo_exec';
+          execute 'revoke update (worker_id, recorded_at) on table execution_checkpoint from fomo_exec';
           execute 'revoke update on table risk_reservation from fomo_exec';
           execute 'grant execute on function apply_execution_receipt(text) to fomo_exec';
           execute 'grant execute on function record_partial_marker(text, text) to fomo_exec';
@@ -2628,7 +2670,11 @@ export async function migrate(pool: pg.Pool): Promise<void> {
           execute 'grant execute on function create_simulated_outcome(text, text, text, double precision, text, text, text, double precision, double precision, timestamptz, timestamptz, text, text, timestamptz) to fomo_screen';
           execute 'grant select on table exit_leg, simulated_outcome, risk_authorization, risk_reservation to fomo_screen';
           execute 'grant select on table cash_entry, execution_checkpoint to fomo_screen';
+          execute 'grant select on table qualification to fomo_screen';
           execute 'grant execute on function record_simulated_fill(text, double precision, double precision, double precision, timestamptz, text, text, text, double precision, text, text, text) to fomo_screen';
+          if to_regprocedure('record_entry_quotes(text, text, timestamptz, timestamptz, timestamptz, text, text, text, timestamptz, timestamptz, timestamptz, text, text)') is not null then
+            execute 'grant execute on function record_entry_quotes(text, text, timestamptz, timestamptz, timestamptz, text, text, text, timestamptz, timestamptz, timestamptz, text, text) to fomo_screen';
+          end if;
         end if;
         if exists (select 1 from pg_roles where rolname = 'fomo_export') then
           execute 'grant select on table execution_park to fomo_export';
@@ -2720,10 +2766,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       returns table(ok boolean, generation bigint, reason text)
       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
-        w text := case
-          when session_user like 'fomo_exec%' then session_user
-          else coalesce(nullif(p_worker, ''), session_user)
-        end;
+        w text := execution_worker_id(p_worker);
         rec execution_claim%rowtype;
         next_gen bigint;
       begin
@@ -2758,10 +2801,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       returns boolean
       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
-        w text := case
-          when session_user like 'fomo_exec%' then session_user
-          else coalesce(nullif(p_worker, ''), session_user)
-        end;
+        w text := execution_worker_id(p_worker);
       begin
         update execution_claim
            set leased_until = now() + interval '120 seconds'
@@ -2779,10 +2819,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       returns boolean
       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
-        w text := case
-          when session_user like 'fomo_exec%' then session_user
-          else coalesce(nullif(p_worker, ''), session_user)
-        end;
+        w text := execution_worker_id(p_worker);
       begin
         update execution_claim
            set leased_until = now()
@@ -2800,10 +2837,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       ) returns boolean
       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
-        w text := case
-          when session_user like 'fomo_exec%' then session_user
-          else coalesce(nullif(p_worker, ''), session_user)
-        end;
+        w text := execution_worker_id(p_worker);
       begin
         if p_signature is null or p_signature = '' then
           return false;
@@ -2826,10 +2860,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
         wrote text;
-        w text := case
-          when session_user like 'fomo_exec%' then session_user
-          else coalesce(nullif(p_worker, ''), session_user)
-        end;
+        w text := execution_worker_id(p_worker);
       begin
         if p_stage not in ('reserved', 'authorized', 'signed', 'failed')
            or coalesce(p_outcome, 'none') not in ('none', 'rejected') then
@@ -2844,7 +2875,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         ) then
           return false;
         end if;
-        if p_stage = 'signed' and session_user like 'fomo_exec%' and not exists (
+        if p_stage = 'signed' and is_execution_worker(session_user::text) and not exists (
           select 1 from risk_authorization a
           where a.intent_id = p_intent and a.signature is not null and a.signature = p_event
         ) then
@@ -2937,45 +2968,172 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         on conflict (id) do nothing;
       end $$
     `);
+    // Entry quotes are evidence. The executor cannot write them: there is no test seeding path,
+    // no session switch and no environment-dependent insert. Quotes enter only through
+    // record_entry_quotes, which the quote service role executes.
+    await client.query("drop function if exists seed_test_order(text, text)");
+    await client.query(
+      "alter table reference_quote add column if not exists recorded_by text not null default session_user",
+    );
+    await client.query("alter table reference_quote add column if not exists reference_id text");
     await client.query(`
-      create or replace function seed_test_order(p_mint text, p_lamports text) returns void
-      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
-      declare
-        ref_at timestamptz;
+      create or replace function reference_quote_stamp() returns trigger
+      language plpgsql set search_path = pg_catalog, public, pg_temp as $$
       begin
-        if coalesce(current_setting('fomo.test_quotes', true), '') <> '1' then
-          return;
-        end if;
-        select response_at into ref_at from reference_quote
-         where kind = 'reference'
-           and output_mint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
-         order by response_at desc limit 1;
-        insert into reference_quote
-          (id, kind, input_mint, output_mint, in_amount, out_amount, request_at, response_at,
-           provider, slippage_bps)
-        values (
-          'order:' || p_mint || ':' || p_lamports || ':' || extract(epoch from clock_timestamp())::text,
-          'order', 'So11111111111111111111111111111111111111112', p_mint,
-          p_lamports, p_lamports, coalesce(ref_at, clock_timestamp()),
-          coalesce(ref_at, clock_timestamp()), 'test', 100
-        );
+        new.recorded_by := session_user::text;
+        new.persisted_at := now();
+        return new;
       end $$
     `);
-    await client.query("revoke all on function seed_test_order(text, text) from public");
-    if (process.env["PHASEC_TEST_DATABASE_URL"]) {
-      await client.query(`
+    await client.query("drop trigger if exists reference_quote_stamp on reference_quote");
+    await client.query(`
+      create trigger reference_quote_stamp
+      before insert on reference_quote
+      for each row execute function reference_quote_stamp()
+    `);
+    await client.query(`
+      create or replace function entry_lamports_for(p_usdc_atoms numeric) returns numeric
+      language sql immutable set search_path = pg_catalog, public, pg_temp as $$
+        select case when p_usdc_atoms is null or p_usdc_atoms <= 0 then null
+                    else div((20000000 - 20000)::numeric * 1000000000, p_usdc_atoms) end
+      $$
+    `);
+    await client.query(`
+      create or replace function record_entry_quotes(
+        p_mint text,
+        p_ref_out text,
+        p_ref_request_at timestamptz,
+        p_ref_response_at timestamptz,
+        p_ref_expires_at timestamptz,
+        p_ref_provider_id text,
+        p_order_in text,
+        p_order_out text,
+        p_order_request_at timestamptz,
+        p_order_response_at timestamptz,
+        p_order_expires_at timestamptz,
+        p_order_provider_id text,
+        p_provider text
+      ) returns text
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+      declare
+        ref_id text := 'ref:' || gen_random_uuid()::text;
+        order_id text := 'order:' || gen_random_uuid()::text;
+        sized numeric;
+      begin
+        if is_execution_worker(session_user::text) then
+          raise exception 'the executor does not supply quote evidence' using errcode = '42501';
+        end if;
+        if p_mint is null or p_mint = ''
+           or p_ref_out !~ '^[1-9][0-9]*$' or p_order_in !~ '^[1-9][0-9]*$'
+           or p_order_out !~ '^[1-9][0-9]*$' then
+          raise exception 'entry quote is not valid' using errcode = '22023';
+        end if;
+        if p_ref_request_at is null or p_ref_response_at is null or p_order_request_at is null
+           or p_order_response_at is null
+           or p_ref_response_at < p_ref_request_at or p_order_response_at < p_order_request_at
+           or p_ref_request_at < clock_timestamp() - interval '15 seconds'
+           or p_order_request_at < clock_timestamp() - interval '15 seconds'
+           or p_ref_response_at > clock_timestamp() + interval '5 seconds'
+           or p_order_response_at > clock_timestamp() + interval '5 seconds'
+           or abs(extract(epoch from (p_order_response_at - p_ref_response_at))) > 5 then
+          raise exception 'entry quote is stale or skewed' using errcode = '22023';
+        end if;
+        sized := entry_lamports_for(p_ref_out::numeric);
+        if sized is null or sized <= 0 or p_order_in::numeric <> sized then
+          raise exception 'order is not sized from its reference' using errcode = '22023';
+        end if;
         insert into reference_quote
           (id, kind, input_mint, output_mint, in_amount, out_amount, request_at, response_at,
-           provider, slippage_bps)
-        values (
-          'ref:test:' || extract(epoch from clock_timestamp())::text,
-          'reference',
-          'So11111111111111111111111111111111111111112',
-          'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
-          '1000000000', '19980000000', clock_timestamp(), clock_timestamp(), 'test', 50
-        )
-      `);
-    }
+           provider, provider_id, expires_at, slippage_bps)
+        values
+          (ref_id, 'reference', 'So11111111111111111111111111111111111111112',
+           'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', '1000000000', p_ref_out,
+           p_ref_request_at, p_ref_response_at, p_provider, p_ref_provider_id, p_ref_expires_at, 50);
+        insert into reference_quote
+          (id, kind, input_mint, output_mint, in_amount, out_amount, request_at, response_at,
+           provider, provider_id, expires_at, slippage_bps, reference_id)
+        values
+          (order_id, 'order', 'So11111111111111111111111111111111111111112', p_mint, p_order_in,
+           p_order_out, p_order_request_at, p_order_response_at, p_provider, p_order_provider_id,
+           p_order_expires_at, 100, ref_id);
+        return order_id;
+      end $$
+    `);
+    await client.query(`
+      do $$
+      begin
+        execute 'revoke all on function record_entry_quotes(text, text, timestamptz, timestamptz, timestamptz, text, text, text, timestamptz, timestamptz, timestamptz, text, text) from public';
+        if exists (select 1 from pg_roles where rolname = 'fomo_screen') then
+          execute 'grant execute on function record_entry_quotes(text, text, timestamptz, timestamptz, timestamptz, text, text, text, timestamptz, timestamptz, timestamptz, text, text) to fomo_screen';
+        end if;
+      end $$
+    `);
+    await client.query(
+      "alter table risk_authorization add column if not exists reference_quote_id text",
+    );
+    await client.query(
+      "alter table risk_authorization add column if not exists order_quote_id text",
+    );
+    // One order quote backs at most one authorization.
+    await client.query(
+      `create unique index if not exists risk_authorization_order_quote_idx
+       on risk_authorization (order_quote_id) where order_quote_id is not null`,
+    );
+    // FOMO counterfactual schedules, mirrored from fomoFeeUsd. They are paper rows only.
+    await client.query(`
+      create or replace function fomo_fee_usd(p_notional numeric, p_schedule text) returns numeric
+      language sql immutable set search_path = pg_catalog, public, pg_temp as $$
+        select case
+          when p_notional is null or p_notional <= 0 then 0
+          when p_schedule = 'solana_other' then greatest(0.95, p_notional * 0.005)
+          when p_notional < 5 then 0.10
+          when p_notional <= 47.5 then p_notional * 0.02
+          when p_notional <= 190 then 0.95
+          else p_notional * 0.005
+        end
+      $$
+    `);
+    // A sale, including a partial one, gets its own counterfactual rows. They never touch cash.
+    await client.query(`
+      create or replace function record_sale_counterfactual_fees(
+        p_leg text, p_outcome text, p_proceeds_usd numeric
+      ) returns void
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+      begin
+        insert into fee_component
+          (id, intent_id, profile, asset, raw_amount, payer, source, embedded, authoritative, booked)
+        values
+          ('fee:' || p_outcome || ':fomo-higher', p_leg, 'fomo_higher', 'USD',
+           fomo_fee_usd(p_proceeds_usd, 'solana_other'), 'counterfactual',
+           'fomo-schedule-2026-12-05.1', false, false, false),
+          ('fee:' || p_outcome || ':fomo-lowest', p_leg, 'fomo_lowest', 'USD',
+           fomo_fee_usd(p_proceeds_usd, 'solana_lowest_fee'), 'counterfactual',
+           'fomo-schedule-2026-12-05.1', false, false, false)
+        on conflict (id) do nothing;
+      end $$
+    `);
+    // The network fee is reserved at authorization and booked once, from a receipt, as its own
+    // row. The reservation row is not edited, so reserved and booked amounts stay separate.
+    await client.query(`
+      create or replace function book_receipt_network_fee(p_event text) returns boolean
+      language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+      declare
+        rec execution_receipt%rowtype;
+      begin
+        select * into rec from execution_receipt where chain_event_id = p_event;
+        if not found or rec.outcome = 'ambiguous' or rec.fee is null or rec.fee < 0
+           or rec.fee <> trunc(rec.fee) then
+          return false;
+        end if;
+        insert into fee_component
+          (id, intent_id, profile, asset, raw_amount, payer, source, embedded, authoritative, booked)
+        values
+          ('fee:' || rec.intent_id || ':network:booked', rec.intent_id, 'jupiter_direct', 'SOL',
+           rec.fee::numeric, 'signer', 'execution_receipt:' || rec.chain_event_id, false, true, true)
+        on conflict (id) do nothing;
+        return true;
+      end $$
+    `);
     // Every function this migration owns resolves names in pg_catalog, then public, and only
     // then pg_temp. Without pg_temp last, a caller's temporary table named like a real one is
     // searched first, and a security-definer or trigger function would read it. Nobody needs

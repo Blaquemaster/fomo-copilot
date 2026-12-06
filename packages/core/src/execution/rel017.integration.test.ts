@@ -46,8 +46,11 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
     for (const role of [EXEC_ROLE, SCREEN_ROLE]) {
       await admin.query(`
         do $$ begin
+          if not exists (select 1 from pg_roles where rolname = 'fomo_exec') then
+            create role fomo_exec nologin;
+          end if;
           if not exists (select 1 from pg_roles where rolname = '${role}') then
-            create role ${role} login password 'password1';
+            create role ${role} login password 'password1'${role.startsWith("fomo_exec") ? " in role fomo_exec" : ""};
           end if;
         end $$
       `);

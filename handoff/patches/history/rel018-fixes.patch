@@ -1,0 +1,711 @@
+From ef3ac90136824a6a198cbf2648546bdc54a6da0e Mon Sep 17 00:00:00 2001
+From: "Grok Bot (for Arvin Morgan)" <grok-bot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:05:57 -0500
+Subject: [PATCH 1/2] Book the quoted outAmount as the fill, price exits in
+ USD, stamp quotes on arrival
+
+The declared primary fill model is the quote: Jupiter outAmount, which already
+includes pool fees. REL-017 booked otherAmountThreshold (the slippage floor) as
+the only inventory, so the floor was effectively primary. The fill now books
+outAmount; the floor still has to meet the signed minimum and stays on the
+quote row as a labeled sensitivity.
+
+Exit outcomes were written to the USD ledger in SOL (outAmount / 1e9) with raw
+fee-mint token units subtracted as a fee. The adapter now prices the quoted
+lamports with a SOL->USDC quote and books USD; with no USD quote there is no
+outcome. Pool fees are inside outAmount and are kept as evidence, not charged.
+
+Fill quotes were stamped with the caller's cycle clock, so a worker that
+stalled past the entry deadline could record a late quote as on time. The
+adapter now stamps the response arrival and record_simulated_fill accepts a
+stamp at most 15 seconds old.
+---
+ packages/core/src/db/ingest.ts                | 27 ++++++-----
+ .../execution/packet37.integration.test.ts    |  2 +-
+ .../src/execution/rel008.integration.test.ts  |  2 +-
+ .../src/execution/rel010.integration.test.ts  |  2 +-
+ .../src/execution/rel016.integration.test.ts  | 37 +++++++++------
+ .../src/execution/rel017.integration.test.ts  |  7 ++-
+ .../core/src/workflow/jupiterQuote.test.ts    | 42 +++++++++++++----
+ packages/core/src/workflow/jupiterQuote.ts    | 47 +++++++++++++------
+ packages/core/src/workflow/servicePass.ts     |  2 +-
+ 9 files changed, 112 insertions(+), 56 deletions(-)
+
+diff --git a/packages/core/src/db/ingest.ts b/packages/core/src/db/ingest.ts
+index a0740b1..e4f74bc 100644
+--- a/packages/core/src/db/ingest.ts
++++ b/packages/core/src/db/ingest.ts
+@@ -2150,10 +2150,11 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+       end
+       $$
+     `);
+-    // The quoted output and the slippage floor are different numbers. Inventory is the floor
+-    // (otherAmountThreshold), labeled as a sensitivity. outAmount is kept on the quote row and
+-    // is not treated as tokens acquired. Three clocks stay separate: when the quote was
+-    // observed, when the fill is modeled, and when this row is persisted.
++    // The quoted output and the slippage floor are different numbers. The declared primary fill
++    // is the quoted outAmount (the preregistered entry is the quote; outAmount already includes
++    // pool fees). otherAmountThreshold is the slippage floor: it must meet the signed minimum and
++    // is kept on the quote row as a labeled sensitivity, never as the inventory. Three clocks stay
++    // separate: when the quote was observed, when the fill is modeled, and when this row is persisted.
+     await client.query(`
+       create table if not exists simulated_quote (
+         id text primary key,
+@@ -2306,8 +2307,12 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+            ) then
+           return 'not_bound';
+         end if;
+-        if p_observed is null or p_observed > now() + interval '5 seconds'
+-           or p_observed < now() - interval '60 seconds' then
++        -- The adapter stamps a quote when its response arrives and records it at once. A wide
++        -- look-back would let a worker that stalled past the entry deadline record a late quote
++        -- under an earlier, on-time stamp. Fifteen seconds bounds how far a stamp can trail
++        -- the moment it is persisted.
++        if p_observed is null or p_observed > clock_timestamp() + interval '5 seconds'
++           or p_observed < clock_timestamp() - interval '15 seconds' then
+           return 'stale_quote';
+         end if;
+         select e.entry_deadline into deadline from frozen_enrollment e where e.id = p_intent;
+@@ -2326,16 +2331,16 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+           run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at,
+           quote_observed_at, modeled_fill_at
+         ) values (
+-          p_intent, p_intent, 'simulated-fill:' || p_intent, 'fill', p_threshold,
+-          'quantity=simulated provenance=quote sensitivity=otherAmountThreshold'
++          p_intent, p_intent, 'simulated-fill:' || p_intent, 'fill', p_out_amount,
++          'quantity=simulated provenance=quote fill_model=quoted_outAmount'
+             || ' outAmount=' || p_out_amount::text
+-            || ' threshold=' || p_threshold::text
++            || ' sensitivity_floor_otherAmountThreshold=' || p_threshold::text
+             || ' route=' || coalesce(p_route, '')
+             || ' model=' || coalesce(p_model, ''),
+           'simulated', now(), p_observed, p_observed
+         );
+         insert into owner_position (mint, reserved, observed_at, holding, quantity)
+-        values (rec.mint, 0, now(), 'simulated', p_threshold)
++        values (rec.mint, 0, now(), 'simulated', p_out_amount)
+         on conflict (mint) do update
+           set holding = case
+                 when owner_position.holding = 'confirmed' then owner_position.holding
+@@ -2373,7 +2378,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+           and exists (
+             select 1 from simulated_quote q
+             where q.intent_id = r.id
+-              and q.other_amount_threshold = c.amount
++              and q.out_amount = c.amount
+               and q.signature = (
+                 select a.signature from risk_authorization a
+                 where a.intent_id = r.id and a.signature is not null
+diff --git a/packages/core/src/execution/packet37.integration.test.ts b/packages/core/src/execution/packet37.integration.test.ts
+index 65e6e15..d2959cb 100644
+--- a/packages/core/src/execution/packet37.integration.test.ts
++++ b/packages/core/src/execution/packet37.integration.test.ts
+@@ -85,7 +85,7 @@ async function bindQuote(db: pg.Pool, intent: string): Promise<void> {
+       WSOL,
+       got.mint,
+       got.max_spend,
+-      got.amount + 2,
++      got.amount,
+       got.amount,
+     ],
+   );
+diff --git a/packages/core/src/execution/rel008.integration.test.ts b/packages/core/src/execution/rel008.integration.test.ts
+index 2ddb5d7..d2702a7 100644
+--- a/packages/core/src/execution/rel008.integration.test.ts
++++ b/packages/core/src/execution/rel008.integration.test.ts
+@@ -560,7 +560,7 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
+          (id, intent_id, signature, account, input_mint, output_mint, in_amount, out_amount,
+           other_amount_threshold, quote_observed_at, modeled_fill_at, route, model, provider)
+        values ('quote:exec:candidate:wave', 'exec:candidate:wave', 'wave-sig', 'fixture-wallet',
+-               $1, $2, 5, 5, 3, $3, $3, 'fixture', 'fixture-v1', 'test')`,
++               $1, $2, 5, 3, 3, $3, $3, 'fixture', 'fixture-v1', 'test')`,
+       [WSOL_MINT, waveMint, waveNow],
+     );
+     await pool.query(
+diff --git a/packages/core/src/execution/rel010.integration.test.ts b/packages/core/src/execution/rel010.integration.test.ts
+index 43a5fd9..fac8b7b 100644
+--- a/packages/core/src/execution/rel010.integration.test.ts
++++ b/packages/core/src/execution/rel010.integration.test.ts
+@@ -289,7 +289,7 @@ describe.skipIf(!databaseUrl)("REL-010 corrections", () => {
+       `insert into simulated_quote
+          (id, intent_id, signature, account, input_mint, output_mint, in_amount, out_amount,
+           other_amount_threshold, quote_observed_at, modeled_fill_at, route, model, provider)
+-       values ($1, $2, $3, 'fixture-wallet', $4, $5, 5, 5, 3, $6, $6, 'fixture', 'fixture-v1', 'test')`,
++       values ($1, $2, $3, 'fixture-wallet', $4, $5, 5, 3, 3, $6, $6, 'fixture', 'fixture-v1', 'test')`,
+       [
+         `quote:${runId}`,
+         runId,
+diff --git a/packages/core/src/execution/rel016.integration.test.ts b/packages/core/src/execution/rel016.integration.test.ts
+index 388cd66..e6f115e 100644
+--- a/packages/core/src/execution/rel016.integration.test.ts
++++ b/packages/core/src/execution/rel016.integration.test.ts
+@@ -622,19 +622,25 @@ describe.skipIf(!databaseUrl)(
+         const amount = url.searchParams.get("amount") ?? "0";
+         const inputMint = url.searchParams.get("inputMint") ?? "";
+         const buy = inputMint === "So11111111111111111111111111111111111111112";
+-        const body = buy
+-          ? {
+-              inAmount: amount,
+-              outAmount: "1200000",
+-              otherAmountThreshold: "995000",
+-              routePlan: [{ swapInfo: { feeAmount: "100" } }],
+-            }
+-          : {
+-              inAmount: amount,
+-              outAmount: "2500000000",
+-              otherAmountThreshold: "2400000000",
+-              routePlan: [],
+-            };
++        const usd =
++          buy &&
++          url.searchParams.get("outputMint") === "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
++        // 150 USD per SOL, USDC has 6 decimals: raw USDC = lamports * 0.15.
++        const body = usd
++          ? { inAmount: amount, outAmount: String(Math.floor(Number(amount) * 0.15)) }
++          : buy
++            ? {
++                inAmount: amount,
++                outAmount: "1200000",
++                otherAmountThreshold: "995000",
++                routePlan: [{ swapInfo: { feeAmount: "100" } }],
++              }
++            : {
++                inAmount: amount,
++                outAmount: "2500000000",
++                otherAmountThreshold: "2400000000",
++                routePlan: [],
++              };
+         res.setHeader("content-type", "application/json");
+         res.end(JSON.stringify(body));
+       });
+@@ -655,7 +661,7 @@ describe.skipIf(!databaseUrl)(
+         [runId, mint],
+       );
+       expect(inventory.rows[0]).toEqual({
+-        quantity: 995_000,
++        quantity: 1_200_000,
+         out_amount: 1_200_000,
+         floor: 995_000,
+       });
+@@ -711,7 +717,8 @@ describe.skipIf(!databaseUrl)(
+         "select amount::float as amount from cash_entry where kind = 'proceeds' and intent_id = $1",
+         [runId],
+       );
+-      expect(booked.rows[0]?.amount).toBe(2.5);
++      // 2.5 SOL of quoted output priced at 150 USD per SOL: proceeds are booked in USD.
++      expect(booked.rows[0]?.amount).toBe(375);
+       expect(booked.rows[0]?.amount).not.toBe(inventory.rows[0]?.quantity);
+       expect(await settleSimulatedOutcome(box.exec, outcomeId)).toBe(true);
+       const again = await box.db.query<{ n: string }>(
+diff --git a/packages/core/src/execution/rel017.integration.test.ts b/packages/core/src/execution/rel017.integration.test.ts
+index d90f33b..682cce6 100644
+--- a/packages/core/src/execution/rel017.integration.test.ts
++++ b/packages/core/src/execution/rel017.integration.test.ts
+@@ -308,6 +308,8 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
+     expect(await fill("ent-a", 80, 50, "now()")).toBe("below_signed_minimum");
+     expect(await fill("ent-a", 130, 120, "now() - interval '5 minutes'")).toBe("stale_quote");
+     expect(await fill("ent-a", 130, 120, "now() + interval '5 minutes'")).toBe("stale_quote");
++    // A stalled worker cannot back-date a quote it fetched later by more than 15 seconds.
++    expect(await fill("ent-a", 130, 120, "now() - interval '30 seconds'")).toBe("stale_quote");
+     expect(await fill("ent-b", 130, 120, "now()")).toBe("not_signed");
+     expect(await fill("ent-c", 130, 120, "now()")).toBe("uncertain");
+     expect(await fill("missing", 130, 120, "now()")).toBe("not_an_open_entry");
+@@ -335,7 +337,8 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
+        from cash_entry c join owner_position p on p.mint = 'MintA'
+        where c.intent_id = 'ent-a' and c.kind = 'fill'`,
+     );
+-    expect(recorded.rows).toEqual([{ amount: 120, fresh: true, quantity: 120 }]);
++    // Declared primary fill: the quoted outAmount. The floor stays on the quote row.
++    expect(recorded.rows).toEqual([{ amount: 130, fresh: true, quantity: 130 }]);
+     const quote = await box.db.query<{
+       out_amount: number;
+       floor: number;
+@@ -369,6 +372,6 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
+        where p.mint = 'MintD'`,
+     );
+     expect(quantity.rows[0]?.quantity).toBe(100);
+-    expect(quantity.rows[0]?.out_amount).toBe(101);
++    expect(quantity.rows[0]?.out_amount).toBe(100);
+   });
+ });
+diff --git a/packages/core/src/workflow/jupiterQuote.test.ts b/packages/core/src/workflow/jupiterQuote.test.ts
+index 55a6c36..381f8b2 100644
+--- a/packages/core/src/workflow/jupiterQuote.test.ts
++++ b/packages/core/src/workflow/jupiterQuote.test.ts
+@@ -2,7 +2,7 @@ import { createServer } from "node:http";
+ 
+ import { afterAll, describe, expect, it } from "vitest";
+ 
+-import { SOL_MINT } from "../phasec/quote.js";
++import { SOL_MINT, USDC_MINT } from "../phasec/quote.js";
+ import { jupiterQuoteProvider, quoteProviderFromEnv } from "./jupiterQuote.js";
+ import type { EntryFillRequest, ExitQuoteRequest } from "./servicePass.js";
+ 
+@@ -86,29 +86,47 @@ describe("jupiter quote adapter", () => {
+     const quote = await provider.fill?.(fillRequest(now));
+     expect(called).toBe(false);
+     expect(quote?.otherAmountThreshold).toBe(100);
+-    expect(quote?.outAmount).toBe(101);
++    expect(quote?.outAmount).toBe(100);
+     expect(quote?.quantity).toBe(100);
+   });
+ 
+-  it("keeps outAmount and otherAmountThreshold apart and does not invent a quote", async () => {
++  it("fills at the quoted outAmount, keeps the floor as a sensitivity, and does not invent a quote", async () => {
+     const fixture = await listen((url) => {
+       const amount = url.searchParams.get("amount");
+-      if (url.searchParams.get("fail") === "1") return null;
++      const output = url.searchParams.get("outputMint");
+       if (amount === "7") return { inAmount: amount, outAmount: "2500" };
++      if (output === USDC_MINT) {
++        // 150 USD per SOL: lamports * 150e-9 USD = lamports * 0.15 raw USDC (6 decimals).
++        if (amount === "1234") return null;
++        return { inAmount: amount, outAmount: String(Math.floor(Number(amount) * 0.15)) };
++      }
++      if (output === SOL_MINT) {
++        if (amount === "1234")
++          return { inAmount: amount, outAmount: "1234", otherAmountThreshold: "1200" };
++        return {
++          inAmount: amount,
++          outAmount: "2500000",
++          otherAmountThreshold: "2400000",
++          routePlan: [{ swapInfo: { feeAmount: "7", feeMint: "Mint" } }],
++        };
++      }
+       return {
+         inAmount: amount,
+         outAmount: "2500",
+         otherAmountThreshold: "2400",
+-        routePlan: [{ swapInfo: { feeAmount: "15" } }],
++        routePlan: [{ swapInfo: { feeAmount: "15", feeMint: SOL_MINT } }],
+       };
+     });
+     const provider = jupiterQuoteProvider({ baseUrl: fixture.baseUrl });
+-    const now = new Date();
++    const now = new Date(Date.now() - 30_000);
+     const bought = await provider.fill?.({ ...fillRequest(now), inAmount: 1_000_000 });
+     expect(bought?.outAmount).toBe(2500);
+     expect(bought?.otherAmountThreshold).toBe(2400);
+-    expect(bought?.quantity).toBe(2400);
++    // The declared primary fill is the quoted output, not the slippage floor.
++    expect(bought?.quantity).toBe(2500);
+     expect(bought?.fee).toBe(15);
++    // Observed when the response arrived, not at the caller's (stale) cycle time.
++    expect((bought?.observedAt.getTime() ?? 0) >= now.getTime() + 29_000).toBe(true);
+     const missingFloor = await provider.fill?.({ ...fillRequest(now), inAmount: 7 });
+     expect(missingFloor).toBeNull();
+     const down = jupiterQuoteProvider({
+@@ -129,10 +147,14 @@ describe("jupiter quote adapter", () => {
+       now,
+     };
+     const sold = await provider.quote(sell);
+-    expect(sold?.proceeds).toBe(2500 / 1_000_000_000);
++    // 2,500,000 lamports at 150 USD/SOL is 0.375 USD. Pool fees are inside outAmount.
++    expect(sold?.proceeds).toBeCloseTo(0.375, 9);
++    expect(sold?.fee).toBe(0);
+     expect(sold?.quantity).toBe(995_000);
+-    expect(sold?.proceeds).not.toBe(sold?.quantity);
+-    expect(sold?.modelVersion).toContain("threshold=2400");
++    expect(sold?.modelVersion).toContain("unit=usd");
++    expect(sold?.modelVersion).toContain("threshold_lamports=2400000");
++    // No USD price for the lamports: no outcome rather than a guessed one.
++    expect(await provider.quote({ ...sell, quantity: 1234 })).toBeNull();
+     const blocked = jupiterQuoteProvider({ baseUrl: "https://api.jup.ag/swap/v1/swap" });
+     expect(await blocked.fill?.(fillRequest(now))).toBeNull();
+   });
+diff --git a/packages/core/src/workflow/jupiterQuote.ts b/packages/core/src/workflow/jupiterQuote.ts
+index 48c135c..dbc89fb 100644
+--- a/packages/core/src/workflow/jupiterQuote.ts
++++ b/packages/core/src/workflow/jupiterQuote.ts
+@@ -1,5 +1,5 @@
+ import { quoteUrlAllowed } from "../phasec/market.js";
+-import { SOL_MINT, jupiterQuoteUrl } from "../phasec/quote.js";
++import { SOL_MINT, USDC_MINT, jupiterQuoteUrl } from "../phasec/quote.js";
+ import {
+   fixtureExitQuoteProvider,
+   fixtureQuotesAllowed,
+@@ -67,15 +67,23 @@ export function jupiterQuoteProvider(options: JupiterQuoteOptions = {}): ExitQuo
+       const threshold = Number(body["otherAmountThreshold"]);
+       const echoed = Number(body["inAmount"]);
+       if (!(outAmount > 0) || !(threshold > 0) || threshold > outAmount) return null;
+-      if (String(echoed) !== String(input.quantity) && echoed !== input.quantity) return null;
++      if (echoed !== input.quantity) return null;
++      // The ledger is in USD. The sale returns lamports, so the same adapter prices those
++      // lamports in USDC. Without that second quote there is no outcome, not a guessed price.
++      const usd = await requestQuote(SOL_MINT, USDC_MINT, String(Math.floor(outAmount)));
++      if (!usd) return null;
++      const usdcOut = Number(usd["outAmount"]);
++      if (!(usdcOut > 0) || Number(usd["inAmount"]) !== Math.floor(outAmount)) return null;
++      const pool = poolFee(body);
+       return {
+         quantity: input.quantity,
+-        proceeds: outAmount / 1_000_000_000,
+-        fee: quotedFee(body),
++        proceeds: usdcOut / 1_000_000,
++        // Jupiter outAmount already includes pool fees. They are kept as evidence, not charged again.
++        fee: 0,
+         observedAt: input.now,
+         expiresAt: new Date(input.now.getTime() + 60_000),
+         route: "jupiter",
+-        modelVersion: `jupiter-quote-v1 out=${outAmount} threshold=${threshold}`,
++        modelVersion: `jupiter-quote-v1 unit=usd out_lamports=${outAmount} threshold_lamports=${threshold} usdc_out=${usdcOut} pool_fee=${pool.amount}${pool.mint ? `:${pool.mint}` : ""}`,
+         outAmount,
+         otherAmountThreshold: threshold,
+         provider: "jupiter",
+@@ -84,17 +92,22 @@ export function jupiterQuoteProvider(options: JupiterQuoteOptions = {}): ExitQuo
+     async fill(input: EntryFillRequest): Promise<SimulatedQuote | null> {
+       const body = await requestQuote(input.inputMint, input.outputMint, String(input.inAmount));
+       if (!body) return null;
++      // Observed when the response arrived, not when the cycle started. A worker that stalls
++      // cannot stamp a late quote with an earlier time.
++      const observedAt = new Date();
+       const outAmount = Number(body["outAmount"]);
+       const threshold = Number(body["otherAmountThreshold"]);
+       const echoed = Number(body["inAmount"]);
+       if (!(outAmount > 0) || !(threshold > 0) || threshold > outAmount) return null;
+       if (echoed !== input.inAmount) return null;
+       return {
+-        quantity: threshold,
++        // Declared primary fill: the quoted outAmount. otherAmountThreshold is the slippage
++        // floor. It is kept as a labeled sensitivity and is not the inventory.
++        quantity: outAmount,
+         proceeds: 0,
+-        fee: quotedFee(body),
+-        observedAt: input.now,
+-        expiresAt: new Date(input.now.getTime() + 60_000),
++        fee: poolFee(body).amount,
++        observedAt,
++        expiresAt: new Date(observedAt.getTime() + 60_000),
+         route: "jupiter",
+         modelVersion: "jupiter-quote-v1",
+         outAmount,
+@@ -109,17 +122,23 @@ export function jupiterQuoteProvider(options: JupiterQuoteOptions = {}): ExitQuo
+   };
+ }
+ 
+-function quotedFee(body: Record<string, unknown>): number {
++/** Pool fee from the route plan, in the fee mint's raw units. Evidence only; mixed mints are not summed. */
++function poolFee(body: Record<string, unknown>): { amount: number; mint: string | null } {
+   const routes = body["routePlan"];
+-  if (!Array.isArray(routes)) return 0;
++  if (!Array.isArray(routes)) return { amount: 0, mint: null };
+   let fee = 0;
++  let mint: string | null = null;
+   for (const route of routes) {
+     if (!route || typeof route !== "object") continue;
+-    const info = (route as { swapInfo?: { feeAmount?: unknown } }).swapInfo;
++    const info = (route as { swapInfo?: { feeAmount?: unknown; feeMint?: unknown } }).swapInfo;
+     const amount = Number(info?.feeAmount);
+-    if (Number.isFinite(amount) && amount > 0) fee += amount;
++    const feeMint = typeof info?.feeMint === "string" ? info.feeMint : null;
++    if (!(Number.isFinite(amount) && amount > 0)) continue;
++    if (mint !== null && feeMint !== mint) return { amount: 0, mint: "mixed" };
++    mint = feeMint;
++    fee += amount;
+   }
+-  return fee;
++  return { amount: fee, mint };
+ }
+ 
+ /**
+diff --git a/packages/core/src/workflow/servicePass.ts b/packages/core/src/workflow/servicePass.ts
+index 96073b8..d63ab07 100644
+--- a/packages/core/src/workflow/servicePass.ts
++++ b/packages/core/src/workflow/servicePass.ts
+@@ -1420,7 +1420,7 @@ export function fixtureExitQuoteProvider(): ExitQuoteProvider {
+         expiresAt: new Date(input.now.getTime() + 60_000),
+         route: "fixture",
+         modelVersion: "fixture-v1",
+-        outAmount: threshold + 1,
++        outAmount: threshold,
+         otherAmountThreshold: threshold,
+         inAmount: input.inAmount,
+         inputMint: input.inputMint,
+-- 
+2.47.3
+
+
+From b588d445674f733983e5ccd5ff2cd4f1d8946629 Mon Sep 17 00:00:00 2001
+From: "Grok Bot (for Arvin Morgan)" <grok-bot@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:17:44 -0500
+Subject: [PATCH 2/2] Start an exit only from a fill that matches a recorded,
+ signed quote
+
+nextSimulatedExit treated a fill note containing provenance=quote as proof. A
+pre-REL-017 executor could write any note, so a legacy executor-written fill
+with that note, booked before the upgrade, got an exit leg, a quote outcome
+and proceeds, and its holding reservation was released.
+
+The exit pass and both reserve_exit_leg overloads now require the fill to
+match a simulated_quote row for the same intent, with the quote's signature
+equal to the entry authorization's. A legacy fill keeps its exposure and gets
+no exit. The executor gets read-only select on simulated_quote for the check.
+---
+ infra/sql/fomo-product-roles.sql              |  2 +
+ packages/core/src/db/ingest.ts                | 24 ++++++
+ .../execution/packet37.integration.test.ts    | 23 +++++-
+ .../src/execution/rel016.integration.test.ts  | 80 +++++++++++++++----
+ packages/core/src/workflow/servicePass.ts     |  6 +-
+ 5 files changed, 115 insertions(+), 20 deletions(-)
+
+diff --git a/infra/sql/fomo-product-roles.sql b/infra/sql/fomo-product-roles.sql
+index fdd460e..93ea7a8 100644
+--- a/infra/sql/fomo-product-roles.sql
++++ b/infra/sql/fomo-product-roles.sql
+@@ -166,6 +166,8 @@ GRANT EXECUTE ON FUNCTION apply_simulated_settlement(text, text, double precisio
+ GRANT EXECUTE ON FUNCTION reserve_exit_leg(text, double precision) TO fomo_exec;
+ GRANT EXECUTE ON FUNCTION reserve_exit_leg(text, double precision, text) TO fomo_exec;
+ GRANT EXECUTE ON FUNCTION book_simulated_holding(text) TO fomo_exec;
++-- Read-only: the exit pass checks that a holding's fill matches a recorded quote.
++GRANT SELECT ON TABLE simulated_quote TO fomo_exec;
+ REVOKE EXECUTE ON FUNCTION record_fill_marker(text, text, double precision, text, text) FROM fomo_exec;
+ GRANT EXECUTE ON FUNCTION apply_execution_receipt(text) TO fomo_exec;
+ GRANT EXECUTE ON FUNCTION record_partial_marker(text, text) TO fomo_exec;
+diff --git a/packages/core/src/db/ingest.ts b/packages/core/src/db/ingest.ts
+index e4f74bc..a828d8e 100644
+--- a/packages/core/src/db/ingest.ts
++++ b/packages/core/src/db/ingest.ts
+@@ -1895,6 +1895,17 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+         if mint is null then
+           raise exception 'no position for %', p_position using errcode = '42501';
+         end if;
++        -- Only a quote-backed fill can be sold: the fill row must match a recorded quote for the same
++        -- intent, signed with the authorization's signature. A note that says provenance=quote is not
++        -- proof (a pre-REL-017 executor could write any note), so a legacy fill keeps its exposure.
++        if not exists (
++          select 1 from cash_entry c
++          join simulated_quote q on q.intent_id = c.intent_id and q.out_amount = c.amount
++          join risk_authorization a on a.intent_id = c.intent_id and a.signature = q.signature
++          where c.intent_id = p_position and c.kind = 'fill' and c.quantity_kind = 'simulated'
++        ) then
++          raise exception 'no quote-backed fill for %', p_position using errcode = '42501';
++        end if;
+         select id, quantity into open_id, reserved from exit_leg
+         where position_id = p_position and state in ('reserved', 'signed')
+         order by recorded_at
+@@ -1939,6 +1950,17 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+         if mint is null then
+           raise exception 'no position for %', p_position using errcode = '42501';
+         end if;
++        -- Only a quote-backed fill can be sold: the fill row must match a recorded quote for the same
++        -- intent, signed with the authorization's signature. A note that says provenance=quote is not
++        -- proof (a pre-REL-017 executor could write any note), so a legacy fill keeps its exposure.
++        if not exists (
++          select 1 from cash_entry c
++          join simulated_quote q on q.intent_id = c.intent_id and q.out_amount = c.amount
++          join risk_authorization a on a.intent_id = c.intent_id and a.signature = q.signature
++          where c.intent_id = p_position and c.kind = 'fill' and c.quantity_kind = 'simulated'
++        ) then
++          raise exception 'no quote-backed fill for %', p_position using errcode = '42501';
++        end if;
+         -- A leg id names this position's exit. It cannot borrow another intent's id (for example
+         -- the signed entry), because settlement looks for the signed authorization of the leg id.
+         if p_id is null
+@@ -2581,6 +2603,8 @@ export async function migrate(pool: pg.Pool): Promise<void> {
+           execute 'grant execute on function reserve_exit_leg(text, double precision) to fomo_exec';
+           execute 'grant execute on function reserve_exit_leg(text, double precision, text) to fomo_exec';
+           execute 'grant execute on function book_simulated_holding(text) to fomo_exec';
++          -- Read-only: the exit pass checks that a holding's fill matches a recorded quote.
++          execute 'grant select on table simulated_quote to fomo_exec';
+           execute 'revoke execute on function record_fill_marker(text, text, double precision, text, text) from fomo_exec';
+           -- Quantities, holdings, cash amounts and checkpoint outcomes are not executor-chosen.
+           execute 'revoke update on table cash_entry from fomo_exec';
+diff --git a/packages/core/src/execution/packet37.integration.test.ts b/packages/core/src/execution/packet37.integration.test.ts
+index d2959cb..8647e5f 100644
+--- a/packages/core/src/execution/packet37.integration.test.ts
++++ b/packages/core/src/execution/packet37.integration.test.ts
+@@ -765,6 +765,23 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+        values ('hold-1', 'hold-1', 'fill-hold', 'fill', 10, 'quantity=simulated provenance=quote',
+                'simulated', now(), now(), now())`,
+     );
++    // The fill is quote-backed: a signed entry and a recorded quote that matches it.
++    await box.db.query(
++      `insert into risk_authorization
++         (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at,
++          created_at, signature, signer_status, consumed_at)
++       values ('hold-1', 'hold-1', 'hash-hold-1', $1, 'fixture', 0, 0, now(), now(),
++               'fill-sig-hold-1', 'signed', now())`,
++      [wallet],
++    );
++    await box.db.query(
++      `insert into simulated_quote
++         (id, intent_id, signature, account, input_mint, output_mint, in_amount, out_amount,
++          other_amount_threshold, quote_observed_at, modeled_fill_at, route, model, provider)
++       values ('quote:hold-1', 'hold-1', 'fill-sig-hold-1', $1, $2, $3, 1, 10, 10, now(), now(),
++               'fixture', 'fixture-v1', 'test')`,
++      [wallet, WSOL, mint],
++    );
+     // Exits follow the fixed 60-minute horizon from the persisted fill.
+     const exitAt = (): Date => new Date(Date.now() + 61 * 60_000);
+     const early = await runExecutorOnce(box.exec, { now: new Date(), clients });
+@@ -776,7 +793,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+     });
+     expect(mismatch.state).toBe("domain_mismatch");
+     expect(mismatch.submit).toBe(false);
+-    const none = await box.db.query("select 1 from risk_authorization");
++    const none = await box.db.query("select 1 from risk_authorization where intent_id <> 'hold-1'");
+     expect(none.rowCount).toBe(0);
+     const noLeg = await box.db.query("select 1 from exit_leg");
+     expect(noLeg.rowCount).toBe(0);
+@@ -786,7 +803,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+     expect(first.mint).toBe(mint);
+     expect(first.submit).toBe(false);
+     const firstSig = await box.db.query<{ signature: string; intent_id: string }>(
+-      "select intent_id, signature from risk_authorization where signature is not null",
++      "select intent_id, signature from risk_authorization where signature is not null and intent_id <> 'hold-1'",
+     );
+     expect(firstSig.rows[0]?.intent_id).toBe("exit-leg:hold-1:1");
+     await quoteExit(box.db, box.exec, {
+@@ -803,7 +820,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
+     expect(second.mint).toBe(mint);
+     expect(second.submit).toBe(false);
+     const sigs = await box.db.query<{ intent_id: string }>(
+-      "select intent_id from risk_authorization where signature is not null order by intent_id",
++      "select intent_id from risk_authorization where signature is not null and intent_id <> 'hold-1' order by intent_id",
+     );
+     expect(sigs.rows.map((row) => row.intent_id)).toEqual([
+       "exit-leg:hold-1:1",
+diff --git a/packages/core/src/execution/rel016.integration.test.ts b/packages/core/src/execution/rel016.integration.test.ts
+index e6f115e..f113aad 100644
+--- a/packages/core/src/execution/rel016.integration.test.ts
++++ b/packages/core/src/execution/rel016.integration.test.ts
+@@ -156,7 +156,14 @@ describe.skipIf(!databaseUrl)(
+ 
+     async function holding(
+       db: pg.Pool,
+-      input: { id: string; mint: string; wallet: string; quantity: number; t0?: Date },
++      input: {
++        id: string;
++        mint: string;
++        wallet: string;
++        quantity: number;
++        t0?: Date;
++        filledAt?: Date;
++      },
+     ): Promise<void> {
+       await db.query(
+         `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
+@@ -168,6 +175,31 @@ describe.skipIf(!databaseUrl)(
+        values ($1, 0, now(), 'simulated', $2)`,
+         [input.mint, input.quantity],
+       );
++      // A quote-backed fill: the signed entry, its recorded quote, and the fill that matches it.
++      const filledAt = input.filledAt ?? new Date();
++      await db.query(
++        `insert into risk_authorization
++         (intent_id, reservation_id, tx_hash, wallet, assets, max_spend, max_fees, expires_at,
++          created_at, signature, signer_status, consumed_at)
++       values ($1, $1, 'hash-' || $1, $2, 'fixture', 0, 0, $3, $3, 'fill-sig-' || $1, 'signed', $3)`,
++        [input.id, input.wallet, filledAt],
++      );
++      await db.query(
++        `insert into simulated_quote
++         (id, intent_id, signature, account, input_mint, output_mint, in_amount, out_amount,
++          other_amount_threshold, quote_observed_at, modeled_fill_at, route, model, provider)
++       values ('quote:' || $1, $1, 'fill-sig-' || $1, $2, 'So11111111111111111111111111111111111111112',
++               $3, 1, $4, $4, $5, $5, 'fixture', 'fixture-v1', 'test')`,
++        [input.id, input.wallet, input.mint, input.quantity, filledAt],
++      );
++      await db.query(
++        `insert into cash_entry
++           (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at,
++            quote_observed_at, modeled_fill_at)
++         values ($1, $1, 'fill-' || $1, 'fill', $2, 'quantity=simulated provenance=quote',
++                 'simulated', $3, $3, $3)`,
++        [input.id, input.quantity, filledAt],
++      );
+       if (input.t0) {
+         await db.query(
+           `insert into frozen_enrollment
+@@ -296,13 +328,8 @@ describe.skipIf(!databaseUrl)(
+       const box = await fresh("fomo_r16_legs");
+       const { wallet } = walletKey();
+       const mint = MINTS[1] ?? "";
++      // The holding helper records the entry's signed authorization (fill-sig-pos-1).
+       await holding(box.db, { id: "pos-1", mint, wallet, quantity: 10 });
+-      await signedAuthorization(box.db, {
+-        intentId: "pos-1",
+-        reservationId: "pos-1",
+-        wallet,
+-        signature: "sig-entry",
+-      });
+       // The entry's signed authorization cannot be borrowed as an exit leg.
+       await expect(reserveExitLeg(box.exec, "pos-1", 10, "pos-1")).rejects.toThrow(/belong/);
+       await expect(reserveExitLeg(box.exec, "pos-1", 10, "exit-leg:pos-1:")).rejects.toThrow(
+@@ -447,15 +474,8 @@ describe.skipIf(!databaseUrl)(
+         wallet,
+         quantity: 10,
+         t0: filledAt,
++        filledAt,
+       });
+-      await box.db.query(
+-        `insert into cash_entry
+-           (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at,
+-            quote_observed_at, modeled_fill_at)
+-         values ('pos-young', 'pos-young', 'fill-young', 'fill', 10,
+-                 'quantity=simulated provenance=quote', 'simulated', $1, $1, $1)`,
+-        [filledAt],
+-      );
+       await runExecutorOnce(box.exec, { now: new Date(), clients });
+       expect(await legs()).toEqual([]);
+       const later = new Date(Date.now() + 61 * 60_000);
+@@ -475,6 +495,36 @@ describe.skipIf(!databaseUrl)(
+       expect(next.mint).toBe(fresh2);
+       expect(next.state).toBe("submission_boundary_held");
+       expect(await legs()).toEqual(["exit-leg:pos-young:1"]);
++      // A legacy executor-written fill whose note claims provenance=quote, with no recorded
++      // quote: it starts no exit, the leg is refused, and the holding keeps its exposure.
++      const legacyMint = MINTS[0] ?? "";
++      await box.db.query(
++        `insert into risk_reservation (id, mint, purpose, amount, created_at, account)
++         values ('pos-legacy', $1, 'simulated_holding', 5, now(), $2)`,
++        [legacyMint, wallet],
++      );
++      await box.db.query(
++        `insert into owner_position (mint, reserved, observed_at, holding, quantity)
++         values ($1, 0, now(), 'simulated', 10)`,
++        [legacyMint],
++      );
++      await box.db.query(
++        `insert into cash_entry
++           (run_id, intent_id, chain_event_id, kind, amount, note, quantity_kind, recorded_at,
++            quote_observed_at, modeled_fill_at)
++         values ('pos-legacy', 'pos-legacy', 'fill-legacy', 'fill', 10,
++                 'quantity=simulated provenance=quote', 'simulated', $1, $1, $1)`,
++        [new Date(Date.now() - 2 * 60 * 60_000)],
++      );
++      await runExecutorOnce(box.exec, { now: later, clients });
++      expect((await legs()).filter((id) => id.includes("pos-legacy"))).toEqual([]);
++      await expect(reserveExitLeg(box.exec, "pos-legacy", 10)).rejects.toThrow(
++        /no quote-backed fill/,
++      );
++      const kept = await box.db.query(
++        "select 1 from risk_reservation where id = 'pos-legacy' and purpose = 'simulated_holding'",
++      );
++      expect(kept.rowCount).toBe(1);
+     });
+ 
+     it("qualifies, reclaims, signs, quotes and settles through the services", async () => {
+diff --git a/packages/core/src/workflow/servicePass.ts b/packages/core/src/workflow/servicePass.ts
+index d63ab07..46fdbb9 100644
+--- a/packages/core/src/workflow/servicePass.ts
++++ b/packages/core/src/workflow/servicePass.ts
+@@ -1193,11 +1193,13 @@ async function nextSimulatedExit(
+            and cl.leased_until > now() and cl.signature is null
+        )
+        -- Sixty minutes after the modeled fill. Persisted time is booked_at and does not
+-       -- restart the hold. A fill without quote provenance does not start an exit.
++       -- restart the hold. Only a fill that matches a recorded, signed quote starts an exit;
++       -- a note is not provenance, so a legacy executor-written fill keeps its exposure.
+        and (
+          select min(coalesce(c.modeled_fill_at, c.recorded_at)) from cash_entry c
++         join simulated_quote q on q.intent_id = c.intent_id and q.out_amount = c.amount
++         join risk_authorization qa on qa.intent_id = c.intent_id and qa.signature = q.signature
+          where c.intent_id = r.id and c.kind = 'fill' and c.quantity_kind = 'simulated'
+-           and c.note like '%provenance=quote%'
+        ) + ($2::double precision * interval '1 millisecond') <= $3
+        -- A signed leg waits for its quote outcome. It is not signed again, and it does not hold
+        -- up entries or other exits.
+-- 
+2.47.3
+

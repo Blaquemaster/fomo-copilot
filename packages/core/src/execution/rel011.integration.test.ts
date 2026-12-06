@@ -6,9 +6,9 @@ import { syncMarketMinutes } from "../history/sync.js";
 import {
   recordFillInventory,
   runEvaluationOnce,
-  runExecutorOnce,
   type ExecutorClients,
 } from "../workflow/servicePass.js";
+import { runExecutorOnce } from "./entryQuotes.testSupport.js";
 import { runSimulatedWorkflow } from "../workflow/run.js";
 import { TEST_SIGNER_WALLET } from "./testWallet.js";
 
