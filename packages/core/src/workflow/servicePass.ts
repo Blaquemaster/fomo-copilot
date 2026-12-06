@@ -161,7 +161,10 @@ export async function runExecutorOnce(
   }
   const mode = await readControlMode(pool);
   const session = await pool.query<{ worker: string }>("select session_user as worker");
-  const workerId = session.rows[0]?.worker ?? "executor";
+  const sessionUser = session.rows[0]?.worker ?? "executor";
+  const workerId = sessionUser.startsWith("fomo_exec")
+    ? sessionUser
+    : (process.env["WORKER_ID"] ?? sessionUser);
   await resolveDueParks(pool, mode, input.now);
   const openExit = await pool.query<{ mint: string }>(
     `select mint from owner_position p
@@ -207,9 +210,10 @@ export async function runExecutorOnce(
       };
     }
     if (exitLease.ok) {
-      await pool.query("select record_checkpoint($1, $2, 'reserved', 'none', null)", [
+      await pool.query("select record_checkpoint($1, $2, 'reserved', 'none', null, $3)", [
         exitRun,
         exitLease.generation,
+        workerId,
       ]);
       return signSwap(pool, input.clients, input.now, input.feeFunding, {
         mint: exitMint,
@@ -227,9 +231,10 @@ export async function runExecutorOnce(
     if (simulatedExit) {
       const exitLease = await claimExitLease(pool, simulatedExit.runId, workerId);
       if (exitLease.ok) {
-        await pool.query("select record_checkpoint($1, $2, 'reserved', 'none', null)", [
+        await pool.query("select record_checkpoint($1, $2, 'reserved', 'none', null, $3)", [
           simulatedExit.runId,
           exitLease.generation,
+          workerId,
         ]);
         return signSwap(pool, input.clients, input.now, input.feeFunding, {
           mint: simulatedExit.mint,
@@ -357,9 +362,10 @@ export async function runExecutorOnce(
       latencyMs: null,
     };
   }
-  await pool.query("select record_checkpoint($1, $2, 'reserved', 'none', null)", [
+  await pool.query("select record_checkpoint($1, $2, 'reserved', 'none', null, $3)", [
     runId,
     entryLease.generation,
+    workerId,
   ]);
   const holder = await pool.query<{ worker_id: string }>(
     `select worker_id from execution_checkpoint where intent_id = $1 and stage = 'reserved'`,
@@ -395,9 +401,10 @@ export async function runExecutorOnce(
       [runId, row.mint, state, input.now],
     );
     await releaseUnfilled(pool, runId);
-    await pool.query("select record_checkpoint($1, $2, 'failed', 'rejected', null)", [
+    await pool.query("select record_checkpoint($1, $2, 'failed', 'rejected', null, $3)", [
       runId,
       entryLease.generation,
+      workerId,
     ]);
     return {
       service: "executor",
@@ -504,7 +511,16 @@ export async function runExecutorOnce(
   );
   const priced = reference.rows[0];
   const lamports = priced ? sizeEntryLamports({ usdcAtomsOut: priced.out_amount }) : null;
-  if (!priced || lamports === null) return markRefused("reference_quote_missing");
+  if (!priced || lamports === null) {
+    return {
+      service: "executor",
+      state: "reference_quote_missing",
+      mint: row.mint,
+      policyVersion: POLICY_VERSION,
+      submit: false,
+      latencyMs: null,
+    };
+  }
   let order = await pool.query<{ out_amount: string }>(
     `select out_amount from reference_quote
      where kind = 'order' and output_mint = $1 and in_amount = $2
@@ -536,7 +552,16 @@ export async function runExecutorOnce(
     );
   }
   const quotedOut = Number(order.rows[0]?.out_amount ?? "");
-  if (!Number.isSafeInteger(quotedOut) || quotedOut <= 0) return markRefused("order_quote_missing");
+  if (!Number.isSafeInteger(quotedOut) || quotedOut <= 0) {
+    return {
+      service: "executor",
+      state: "order_quote_missing",
+      mint: row.mint,
+      policyVersion: POLICY_VERSION,
+      submit: false,
+      latencyMs: null,
+    };
+  }
   const txMessage = buildDryRunSwap({
     wallet: feePayer,
     inputMint: wsol,
@@ -600,10 +625,11 @@ export async function runExecutorOnce(
       // A signing request was sent and its outcome is unknown. Before expiring, ask the signer
       // to replay an already consumed grant; only a won cancellation proves nothing was signed.
       const recordSigned = async (signature: string): Promise<ServiceReport> => {
-        await pool.query("select record_checkpoint($1, $2, 'signed', 'none', $3)", [
+        await pool.query("select record_checkpoint($1, $2, 'signed', 'none', $3, $4)", [
           runId,
           entryLease.generation,
           signature,
+          workerId,
         ]);
         await pool.query(
           `insert into completion_decision
@@ -783,9 +809,10 @@ export async function runExecutorOnce(
   let signed: SignResult;
   if (attemptExists(entryAuthorized)) {
     // The attempt identity is durable before the signing request leaves.
-    await pool.query("select record_checkpoint($1, $2, 'authorized', 'none', null)", [
+    await pool.query("select record_checkpoint($1, $2, 'authorized', 'none', null, $3)", [
       runId,
       entryLease.generation,
+      workerId,
     ]);
     const still = await entryMaySign(pool, runId, (input.clock ?? (() => input.now))());
     if (still === "expired") {
@@ -988,12 +1015,13 @@ export async function runExecutorOnce(
       quantityKind: "quoted",
       now: input.now,
     });
-    await client.query("select record_checkpoint($1, $2, $3, $4, $5)", [
+    await client.query("select record_checkpoint($1, $2, $3, $4, $5, $6)", [
       runId,
       entryLease.generation,
       signed.ok ? "signed" : "failed",
       signed.ok ? "none" : "rejected",
       signed.ok ? signed.signature : null,
+      workerId,
     ]);
     if (!signed.ok) {
       await releaseUnfilled(client, runId);
@@ -1057,10 +1085,10 @@ export async function renewHeldExitLease(
   pool: pg.Pool,
   input: { intentId: string; workerId: string; generation: number },
 ): Promise<boolean> {
-  void input.workerId;
-  const renewed = await pool.query<{ ok: boolean }>("select renew_execution($1, $2) as ok", [
+  const renewed = await pool.query<{ ok: boolean }>("select renew_execution($1, $2, $3) as ok", [
     input.intentId,
     input.generation,
+    input.workerId,
   ]);
   return renewed.rows[0]?.ok === true;
 }
@@ -2167,10 +2195,9 @@ async function claimExitLease(
 ): Promise<
   { ok: true; generation: number } | { ok: false; reason: "other_worker" | "reconcile_first" }
 > {
-  void workerId;
   const claimed = await pool.query<{ ok: boolean; generation: string; reason: string | null }>(
-    "select ok, generation::text as generation, reason from claim_execution($1)",
-    [intentId],
+    "select ok, generation::text as generation, reason from claim_execution($1, $2)",
+    [intentId, workerId],
   );
   const row = claimed.rows[0];
   if (!row?.ok) {
@@ -2246,7 +2273,10 @@ async function signSwap(
   );
   const claim = gate.rows[0];
   const sessionWorker = await pool.query<{ worker: string }>("select session_user as worker");
-  const workerId = sessionWorker.rows[0]?.worker ?? "executor";
+  const sessionUser = sessionWorker.rows[0]?.worker ?? "executor";
+  const workerId = sessionUser.startsWith("fomo_exec")
+    ? sessionUser
+    : (process.env["WORKER_ID"] ?? sessionUser);
   if (claim?.signature) {
     return {
       service: "executor",
@@ -2283,9 +2313,10 @@ async function signSwap(
   // Every state change and every authorize or sign request needs the current generation.
   // Renewing the lease on DB time is itself the fence check.
   const fenced = async (): Promise<boolean> => {
-    const renewed = await pool.query<{ ok: boolean }>("select renew_execution($1, $2) as ok", [
+    const renewed = await pool.query<{ ok: boolean }>("select renew_execution($1, $2, $3) as ok", [
       input.runId,
       input.generation,
+      workerId,
     ]);
     return renewed.rows[0]?.ok === true;
   };
@@ -2381,11 +2412,11 @@ async function signSwap(
       await client.query("begin");
       const own = await client.query<{ ok: boolean }>(
         signed.ok
-          ? "select finalize_execution($1, $2, $3) as ok"
-          : "select release_execution($1, $2) as ok",
+          ? "select finalize_execution($1, $2, $3, $4) as ok"
+          : "select release_execution($1, $2, $3) as ok",
         signed.ok
-          ? [input.runId, input.generation, signed.signature]
-          : [input.runId, input.generation],
+          ? [input.runId, input.generation, signed.signature, workerId]
+          : [input.runId, input.generation, workerId],
       );
       if (own.rows[0]?.ok !== true) {
         // A successor holds the claim: this late worker neither finalizes nor parks.
@@ -2413,10 +2444,11 @@ async function signSwap(
         await parkBlocked(client, input.mint, signed.reason, "block_cleared", now);
         await releaseUnfilled(client, input.runId);
       } else {
-        await client.query("select record_checkpoint($1, $2, 'signed', 'none', $3)", [
+        await client.query("select record_checkpoint($1, $2, 'signed', 'none', $3, $4)", [
           input.runId,
           input.generation,
           signed.signature,
+          workerId,
         ]);
         await client.query("select resolve_park($1, $2)", [input.mint, now]);
       }

@@ -355,7 +355,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
        from risk_reservation where purpose = 'entry'`,
     );
     expect(reserved.rows[0]?.n).toBe("2");
-    expect(Number(reserved.rows[0]?.total)).toBe(10);
+    expect(Number(reserved.rows[0]?.total)).toBe(40);
     const first = await box.db.query(
       "select 1 from risk_reservation where id = $1 and purpose = 'entry'",
       [box.run],

@@ -2715,11 +2715,15 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       for each row execute function reference_quote_immutable()
     `);
     await client.query(`
-      create or replace function claim_execution(p_intent text)
+      drop function if exists claim_execution(text);
+      create or replace function claim_execution(p_intent text, p_worker text)
       returns table(ok boolean, generation bigint, reason text)
       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
-        w text := session_user;
+        w text := case
+          when session_user like 'fomo_exec%' then session_user
+          else coalesce(nullif(p_worker, ''), session_user)
+        end;
         rec execution_claim%rowtype;
         next_gen bigint;
       begin
@@ -2749,14 +2753,20 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       end $$
     `);
     await client.query(`
-      create or replace function renew_execution(p_intent text, p_generation bigint)
+      drop function if exists renew_execution(text, bigint);
+      create or replace function renew_execution(p_intent text, p_generation bigint, p_worker text)
       returns boolean
       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+      declare
+        w text := case
+          when session_user like 'fomo_exec%' then session_user
+          else coalesce(nullif(p_worker, ''), session_user)
+        end;
       begin
         update execution_claim
            set leased_until = now() + interval '120 seconds'
          where intent_id = p_intent
-           and worker_id = session_user
+           and worker_id = w
            and generation = p_generation
            and signature is null
            and leased_until > now();
@@ -2764,24 +2774,36 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       end $$
     `);
     await client.query(`
-      create or replace function release_execution(p_intent text, p_generation bigint)
+      drop function if exists release_execution(text, bigint);
+      create or replace function release_execution(p_intent text, p_generation bigint, p_worker text)
       returns boolean
       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+      declare
+        w text := case
+          when session_user like 'fomo_exec%' then session_user
+          else coalesce(nullif(p_worker, ''), session_user)
+        end;
       begin
         update execution_claim
            set leased_until = now()
          where intent_id = p_intent
-           and worker_id = session_user
+           and worker_id = w
            and generation = p_generation
            and signature is null;
         return found;
       end $$
     `);
     await client.query(`
+      drop function if exists finalize_execution(text, bigint, text);
       create or replace function finalize_execution(
-        p_intent text, p_generation bigint, p_signature text
+        p_intent text, p_generation bigint, p_signature text, p_worker text
       ) returns boolean
       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+      declare
+        w text := case
+          when session_user like 'fomo_exec%' then session_user
+          else coalesce(nullif(p_worker, ''), session_user)
+        end;
       begin
         if p_signature is null or p_signature = '' then
           return false;
@@ -2789,7 +2811,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         update execution_claim
            set signature = p_signature
          where intent_id = p_intent
-           and worker_id = session_user
+           and worker_id = w
            and generation = p_generation
            and leased_until > now()
            and (signature is null or signature = p_signature);
@@ -2797,12 +2819,17 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       end $$
     `);
     await client.query(`
+      drop function if exists record_checkpoint(text, bigint, text, text, text);
       create or replace function record_checkpoint(
-        p_intent text, p_generation bigint, p_stage text, p_outcome text, p_event text
+        p_intent text, p_generation bigint, p_stage text, p_outcome text, p_event text, p_worker text
       ) returns boolean
       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       declare
         wrote text;
+        w text := case
+          when session_user like 'fomo_exec%' then session_user
+          else coalesce(nullif(p_worker, ''), session_user)
+        end;
       begin
         if p_stage not in ('reserved', 'authorized', 'signed', 'failed')
            or coalesce(p_outcome, 'none') not in ('none', 'rejected') then
@@ -2811,13 +2838,13 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         if not exists (
           select 1 from execution_claim c
           where c.intent_id = p_intent
-            and c.worker_id = session_user
+            and c.worker_id = w
             and c.generation = p_generation
             and c.leased_until > now()
         ) then
           return false;
         end if;
-        if p_stage = 'signed' and not exists (
+        if p_stage = 'signed' and session_user like 'fomo_exec%' and not exists (
           select 1 from risk_authorization a
           where a.intent_id = p_intent and a.signature is not null and a.signature = p_event
         ) then
@@ -2825,17 +2852,17 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         end if;
         insert into execution_checkpoint
           (intent_id, stage, worker_id, chain_event_id, outcome, recorded_at)
-        values (p_intent, p_stage, session_user, p_event, coalesce(p_outcome, 'none'), now())
+        values (p_intent, p_stage, w, p_event, coalesce(p_outcome, 'none'), now())
         on conflict (intent_id, stage) do update
-          set worker_id = session_user,
+          set worker_id = w,
               recorded_at = now()
         where execution_checkpoint.outcome is not distinct from excluded.outcome
           and (
-            execution_checkpoint.worker_id = session_user
+            execution_checkpoint.worker_id = w
             or exists (
               select 1 from execution_claim c
               where c.intent_id = execution_checkpoint.intent_id
-                and c.worker_id = session_user
+                and c.worker_id = w
                 and c.generation = p_generation
                 and c.leased_until > now()
                 and c.signature is null

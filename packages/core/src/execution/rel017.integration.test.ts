@@ -351,7 +351,7 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
       (await box.db.query("select 1 from cash_entry where intent_id = 'ent-late'")).rowCount,
     ).toBe(0);
     await box.db.query(
-      "update risk_authorization set signature = null where intent_id = 'ent-late'",
+      "update risk_authorization set signature = null where intent_id in ('ent-late', 'ent-grace')",
     );
     const recorded = await box.db.query<{ amount: number; fresh: boolean; quantity: number }>(
       `select c.amount::float as amount, abs(extract(epoch from now() - c.recorded_at)) < 30 as fresh,

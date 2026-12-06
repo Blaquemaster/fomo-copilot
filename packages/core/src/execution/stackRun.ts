@@ -33,8 +33,9 @@ async function main(): Promise<void> {
   await admin.query("grant usage on schema public to fomo_exec_a, fomo_exec_b");
   await admin.query(`
     grant execute on function
-      claim_execution(text), renew_execution(text, bigint), release_execution(text, bigint),
-      finalize_execution(text, bigint, text), record_checkpoint(text, bigint, text, text, text)
+      claim_execution(text, text), renew_execution(text, bigint, text),
+      release_execution(text, bigint, text), finalize_execution(text, bigint, text, text),
+      record_checkpoint(text, bigint, text, text, text, text)
     to fomo_exec_a, fomo_exec_b
   `);
   await admin.query(
@@ -80,23 +81,23 @@ async function stackC(
   if (halted.rows[0]?.mode !== "signing_halt") throw new Error("halt was not recorded");
   await admin.query("update risk_control set mode = 'open' where id = 1");
   const first = await workerA.query<{ ok: boolean; generation: string; reason: string | null }>(
-    "select ok, generation::text as generation, reason from claim_execution('stack-c-intent')",
+    "select ok, generation::text as generation, reason from claim_execution('stack-c-intent', null)",
   );
   if (first.rows[0]?.ok !== true) throw new Error("worker A did not take the lease");
   const second = await workerB.query<{ ok: boolean; reason: string | null }>(
-    "select ok, reason from claim_execution('stack-c-intent')",
+    "select ok, reason from claim_execution('stack-c-intent', null)",
   );
   if (second.rows[0]?.ok !== false || second.rows[0]?.reason !== "other_worker") {
     throw new Error("worker B took a live lease");
   }
   const generation = Number(first.rows[0]?.generation ?? "0");
   const signed = await workerA.query<{ ok: boolean }>(
-    "select finalize_execution('stack-c-intent', $1, 'sig-stack-c') as ok",
+    "select finalize_execution('stack-c-intent', $1, 'sig-stack-c', null) as ok",
     [generation],
   );
   if (signed.rows[0]?.ok !== true) throw new Error("holder could not record the signature");
   const duplicate = await workerA.query<{ ok: boolean }>(
-    "select finalize_execution('stack-c-intent', $1, 'sig-stack-c-other') as ok",
+    "select finalize_execution('stack-c-intent', $1, 'sig-stack-c-other', null) as ok",
     [generation],
   );
   if (duplicate.rows[0]?.ok !== false) throw new Error("a second signature was stored");
@@ -139,13 +140,13 @@ async function stackE(
   if ((still.rowCount ?? 0) !== 1) throw new Error("restart lost the reservation");
   if (inject === "duplicate-signature") {
     const claim = await workerA.query<{ ok: boolean; generation: string }>(
-      "select ok, generation::text as generation from claim_execution('stack-e-dup')",
+      "select ok, generation::text as generation from claim_execution('stack-e-dup', null)",
     );
     if (claim.rows[0]?.ok !== true) throw new Error("duplicate probe could not claim");
     const generation = Number(claim.rows[0]?.generation ?? "0");
-    await workerA.query("select finalize_execution('stack-e-dup', $1, 'sig-one')", [generation]);
+    await workerA.query("select finalize_execution('stack-e-dup', $1, 'sig-one', null)", [generation]);
     const again = await workerA.query<{ ok: boolean }>(
-      "select finalize_execution('stack-e-dup', $1, 'sig-two') as ok",
+      "select finalize_execution('stack-e-dup', $1, 'sig-two', null) as ok",
       [generation],
     );
     if (again.rows[0]?.ok !== false) throw new Error("duplicate signature was accepted");
