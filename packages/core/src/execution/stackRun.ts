@@ -144,7 +144,9 @@ async function stackE(
     );
     if (claim.rows[0]?.ok !== true) throw new Error("duplicate probe could not claim");
     const generation = Number(claim.rows[0]?.generation ?? "0");
-    await workerA.query("select finalize_execution('stack-e-dup', $1, 'sig-one', null)", [generation]);
+    await workerA.query("select finalize_execution('stack-e-dup', $1, 'sig-one', null)", [
+      generation,
+    ]);
     const again = await workerA.query<{ ok: boolean }>(
       "select finalize_execution('stack-e-dup', $1, 'sig-two', null) as ok",
       [generation],

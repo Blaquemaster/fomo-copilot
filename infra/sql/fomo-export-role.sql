@@ -94,6 +94,8 @@ DECLARE
     'frozen_enrollment',
     'execution_claim',
     'simulated_quote',
+    'reference_quote',
+    'fee_component',
     'workflow_step',
     'diagnostic_spend',
     'diagnostic_spend_event'
