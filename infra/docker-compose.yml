@@ -306,12 +306,15 @@ services:
     restart: "unless-stopped"
     environment:
       AUTOBUY_MODE: dry_run
+      DATABASE_URL: ${EXECUTOR_DATABASE_URL:-}
       SIGNER_URL: http://127.0.0.1:8790
       AUTHORIZER_URL: http://127.0.0.1:8791
+      SIGNER_TOKEN: ${SIGNER_TOKEN:-}
+      AUTHORIZER_TOKEN: ${AUTHORIZER_TOKEN:-}
       SIGNER_PUBLIC_KEY: 99Fj2XCzfnUfeVwUJsirvcuNpiMw7HKe54nu4zsPye9j
-    env_file:
-      - path: ../.env
-        required: false
+      SOLANA_RPC_URL: ${SOLANA_RPC_URL:-}
+      EXECUTION_DOMAIN: ${EXECUTION_DOMAIN:-simulated:primary}
+      EXECUTION_CLUSTER: ${EXECUTION_CLUSTER:-solana}
     networks:
       - internal
     init: true
@@ -332,10 +335,12 @@ services:
     restart: "unless-stopped"
     environment:
       AUTOBUY_MODE: dry_run
+      DATABASE_URL: ${AUTHORIZER_DATABASE_URL:-}
+      AUTHORIZER_TOKEN: ${AUTHORIZER_TOKEN:-}
       SIGNER_PUBLIC_KEY: 99Fj2XCzfnUfeVwUJsirvcuNpiMw7HKe54nu4zsPye9j
-    env_file:
-      - path: ../.env
-        required: false
+      SOLANA_RPC_URL: ${SOLANA_RPC_URL:-}
+      EXECUTION_DOMAIN: ${EXECUTION_DOMAIN:-simulated:primary}
+      EXECUTION_CLUSTER: ${EXECUTION_CLUSTER:-solana}
     init: true
     cap_drop:
       - ALL
@@ -356,9 +361,9 @@ services:
       SIGNER_MODE: test
       AUTOBUY_MODE: dry_run
       AUTHORIZER_URL: http://127.0.0.1:8791
-    env_file:
-      - path: ../.env
-        required: false
+      SIGNER_TOKEN: ${SIGNER_TOKEN:-}
+      AUTHORIZER_TOKEN: ${AUTHORIZER_TOKEN:-}
+      SOLANA_RPC_URL: ${SOLANA_RPC_URL:-}
     init: true
     cap_drop:
       - ALL

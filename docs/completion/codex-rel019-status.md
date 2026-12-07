@@ -18,6 +18,9 @@ remain unchanged. No production system was contacted.
 - The product-role installer requires independent service and worker credentials.
   A worker cannot authenticate as a sibling or trusted service using its own password.
 - Migration 037 and the candidate-image acceptance harness cover these changes.
+- Executor, authorizer and signer no longer inherit the shared environment file.
+  Startup verifies database identity and refuses unrelated credentials. Missing
+  quotes are retried at a bounded rate without accumulating abort listeners.
 
 See [receipt accounting](rel019-receipt-fees.md) for the states, units, permissions,
 configuration and remaining activation restrictions.
@@ -28,13 +31,21 @@ Node 22.23.4, npm 10.9.9, PostgreSQL 16.14, disposable local databases:
 
 | Check                                              | Result                                           |
 | -------------------------------------------------- | ------------------------------------------------ |
-| Full unit and PostgreSQL integration suite         | 112 files, 481 tests passed                      |
+| Full unit and PostgreSQL integration suite         | 113 files, 483 tests passed                      |
 | Typecheck and build                                | Passed                                           |
 | ESLint and Prettier                                | Passed                                           |
 | Deploy-trigger check                               | No direct or indirect deployment trigger         |
 | Migration registry                                 | Ends at `037_receipt_fee_evidence`               |
 | Receipt acceptance runner against compiled modules | Passed, including actual receipt process restart |
 | Stack-c with distinct login credentials            | Passed, including denied password impersonation  |
+| Actual executor, authorizer and signer processes   | Passed with linked quotes; submission disabled   |
+
+The first candidate push run `47752503673` passed `verify` but failed
+`compose-gates`: its old fixture inserted an order quote without linking the sizing
+reference. The executor correctly refused it. The harness now uses the shipped
+`record_entry_quotes` function as `fomo_screen`, and the native process rehearsal
+passes that path. CI also checks resolved Compose credential boundaries and bounded
+missing-quote retries. The corrected candidate still requires a new CI run.
 
 The local receipt runner used the SQL statements from the shipped role file; its
 psql command handling is exercised by the actual psql client in `compose-gates`.

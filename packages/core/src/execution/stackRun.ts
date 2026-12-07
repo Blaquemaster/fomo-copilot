@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import process from "node:process";
 
-import { createPool, migrate } from "../index.js";
+import { assertServiceDatabaseRole, createPool, migrate } from "../index.js";
 import { LIVE_FEE_RESERVE_LAMPORTS, readFeeFunding } from "./feeFunding.js";
 import { sizeEntryLamports } from "./entrySizing.js";
 
@@ -76,6 +76,16 @@ async function main(): Promise<void> {
   const w2 = login("fomo_exec_w2", worker2Password);
   const run = randomUUID().slice(0, 8);
   try {
+    await assertServiceDatabaseRole(w1, "executor");
+    await assertServiceDatabaseRole(w2, "executor");
+    let privilegedRefused = false;
+    try {
+      await assertServiceDatabaseRole(admin, "executor");
+    } catch (error) {
+      privilegedRefused =
+        error instanceof Error && error.message === "executor refused: database role";
+    }
+    if (!privilegedRefused) throw new Error("executor startup accepted an admin login");
     if (stackCase === "stack-c") await stackC(admin, w1, w2, inject, run);
     else await stackE(admin, w1, inject, run);
   } finally {

@@ -228,6 +228,10 @@ export {
 } from "./ingest/frameStats.js";
 export { formatIngestStatus, formatSpotCheck } from "./ingest/statusText.js";
 export { IngestRepository, createPool, migrate } from "./db/ingest.js";
+export {
+  assertCredentialBoundary,
+  assertServiceDatabaseRole,
+} from "./runtime/credentialBoundary.js";
 export { PhaseCRepository } from "./db/phasec.js";
 export { phaseCConfigFromEnv, screenRulesFromThresholds } from "./phasec/config.js";
 export {

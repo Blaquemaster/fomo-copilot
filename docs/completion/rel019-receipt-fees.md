@@ -28,6 +28,11 @@ processes if they can authenticate with each other's password. Supply credential
 through a protected psql variables file, not command arguments. The CI harness uses
 separate disposable credentials and checks that a worker cannot authenticate as a
 sibling or trusted service. No production credential has been installed or changed.
+Executor, authorizer and signer also omit the shared environment file. Compose
+passes only each service's required credentials, and startup refuses inherited
+database passwords or key material. Executor startup requires its distinct worker
+login; authorizer startup requires `fomo_auth`. These checks are exercised against
+PostgreSQL and through the actual compiled service processes with submission disabled.
 Unsubmitted test signatures and simulated fills are excluded. Claims expire after
 120 seconds, and a late collector cannot finalize them. Missing or invalid receipts
 are retried after 30 seconds; finalized evidence is rechecked at most daily.

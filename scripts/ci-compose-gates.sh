@@ -292,6 +292,31 @@ if compose config --services | grep -Eq '^(executor|authorizer|signer|history|so
 fi
 image=$(compose images -q screener)
 test -n "$image"
+# Resolve the actual completion-service configuration with distinguishable credentials.
+# No global DATABASE_URL or Postgres password may reach the signer or replace a role URL.
+completion_config=$(EXECUTOR_DATABASE_URL=worker-url AUTHORIZER_DATABASE_URL=authorizer-url \
+  SIGNER_TOKEN=signer-marker AUTHORIZER_TOKEN=authorizer-marker \
+  compose --profile completion config --format json)
+COMPLETION_CONFIG="$completion_config" node --input-type=module <<'JS'
+import assert from "node:assert/strict";
+const services=JSON.parse(process.env.COMPLETION_CONFIG).services;
+assert.equal(services.executor.environment.DATABASE_URL,"worker-url");
+assert.equal(services.authorizer.environment.DATABASE_URL,"authorizer-url");
+for (const name of ["executor","authorizer","signer"]) {
+  const env=services[name].environment;
+  for(const forbidden of ["POSTGRES_PASSWORD","INGEST_ROLE_PASSWORD","INGEST_DATABASE_URL","SIGNER_SEED"])
+    assert.equal(env[forbidden],undefined,`${name} inherited ${forbidden}`);
+}
+assert.equal(services.signer.environment.DATABASE_URL,undefined);
+assert.equal(services.authorizer.environment.SIGNER_TOKEN,undefined);
+JS
+unset completion_config
+if docker run --rm --entrypoint node -e SIGNER_MODE=test -e DATABASE_URL=forbidden \
+  "$image" apps/ingestor/dist/signer.js > /tmp/fomo-signer-inheritance.txt 2>&1; then
+  echo "signer accepted a database credential" >&2; exit 1
+fi
+grep -q 'signer refused: unrelated credentials' /tmp/fomo-signer-inheritance.txt
+rm -f /tmp/fomo-signer-inheritance.txt
 wait_log() {
   local name="$1"
   local pattern="$2"
@@ -310,8 +335,8 @@ test "$startup_mode" = "signing_halt"
 compose exec -T postgres psql -U fomo -d fomo -c "update risk_control set mode = 'open', bankroll = 1000 where id = 1"
 compose exec -T postgres psql -U fomo -d fomo -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now() - interval '190 seconds', '9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK', 'post_graduation', 'wallet', 'pass', 'admitted', false, false, now() - interval '190 seconds')"
 docker rm -f fomo-ci-fee >/dev/null 2>&1 || true
-docker run -d --name fomo-ci-fee --network "$network" --entrypoint node "$image" -e 'const http=require("node:http");http.createServer((req,res)=>{req.on("data",()=>{});req.on("end",()=>{res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify({jsonrpc:"2.0",id:1,result:{context:{slot:1},value:5000000}}));});}).listen(8792,"0.0.0.0");'
-compose --profile paper run -d --name fomo-ci-executor --no-deps --entrypoint node \
+docker run -d --name fomo-ci-fee --network "$network" --entrypoint node "$image" -e 'const http=require("node:http");http.createServer((req,res)=>{req.on("data",()=>{});req.on("end",()=>{res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify({jsonrpc:"2.0",id:1,result:{context:{slot:1},value:1000000000}}));});}).listen(8792,"0.0.0.0");'
+docker run -d --init --name fomo-ci-executor --network "$network" --entrypoint node \
   -e DATABASE_URL=postgres://fomo_exec_w1:ci-worker1-password1@postgres:5432/fomo \
   -e SIGNER_URL=http://127.0.0.1:8790 \
   -e AUTHORIZER_URL=http://127.0.0.1:8791 \
@@ -320,7 +345,7 @@ compose --profile paper run -d --name fomo-ci-executor --no-deps --entrypoint no
   -e SIGNER_PUBLIC_KEY=99Fj2XCzfnUfeVwUJsirvcuNpiMw7HKe54nu4zsPye9j \
   -e SOLANA_RPC_URL=http://fomo-ci-fee:8792/ \
   -e AUTOBUY_MODE=dry_run \
-  screener apps/ingestor/dist/serviceLoop.js executor
+  "$image" apps/ingestor/dist/serviceLoop.js executor
 docker run -d --name fomo-ci-authorizer --network container:fomo-ci-executor --entrypoint node \
   -e DATABASE_URL=postgres://fomo_auth:ci-auth-password1@postgres:5432/fomo \
   -e AUTHORIZER_TOKEN=ci-authorizer-token \
@@ -336,7 +361,15 @@ docker run -d --name fomo-ci-signer --network container:fomo-ci-executor --entry
   "$image" apps/ingestor/dist/signer.js
 wait_log fomo-ci-signer "signer listening"
 wait_log fomo-ci-authorizer "authorizer listening"
-compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d fomo -c "insert into reference_quote (id, kind, input_mint, output_mint, in_amount, out_amount, request_at, response_at, provider, slippage_bps) values ('ref:ci', 'reference', 'So11111111111111111111111111111111111111112', 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', '1000000000', '19980000000', now(), now(), 'ci', 50), ('order:ci', 'order', 'So11111111111111111111111111111111111111112', '9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK', '1000000', '1000000', now(), now(), 'ci', 100)"
+# Let an absent quote exercise the real wait path, without a self-notification busy loop.
+waiting_before=$(docker logs fomo-ci-executor 2>&1 | awk '/order_quote_missing/{n++} END{print n+0}')
+sleep 2
+waiting_after=$(docker logs fomo-ci-executor 2>&1 | awk '/order_quote_missing/{n++} END{print n+0}')
+test "$((waiting_after - waiting_before))" -le 12
+# Record the linked pair through the shipped quote writer, under its own role.
+compose exec -T -e PGPASSWORD=ci-screen-password1 postgres \
+  psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U fomo_screen -d fomo -c \
+  "select record_entry_quotes('9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK','200000000',now(),now(),null,null,'99900000','1000000',now(),now(),null,null,'ci')"
 wait_log fomo-ci-executor "submission_boundary_held"
 docker logs fomo-ci-executor 2>&1 | grep -q '"submit":false' || [[ $? -eq 141 ]]
 intents=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:candidate:%'")
