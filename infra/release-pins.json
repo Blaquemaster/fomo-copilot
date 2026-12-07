@@ -1,7 +1,7 @@
 {
-  "revision": "90bf6df6630640bc77c1a77fd78ed69306170452",
+  "revision": "1033a2d8e90f0b4fedb3e7099979e3d9d1ea93c0",
   "files": {
-    "infra/docker-compose.yml": "a583bfc2408673cfd300308f3ee579882fa32810303d6fe7529591eb3aa90a57",
+    "infra/docker-compose.yml": "1f10b468ef58a768ed824336af18367c1f0745a54410cd74eacb700f9d196591",
     ".github/workflows/deploy.yml": "cea630ca2f69a24cf373e3570fe9261b8fc9455f1a25bb17496e9a5e25c47745",
     ".github/workflows/publish.yml": "91cca539045e8032278e0f2b2a9cba5ffd92b29d541ad07fa3ba261ac5bdaef6",
     "scripts/replace-ingestor.sh": "510252c8ecfdadebd7b72dbdbd102c5dae774ba62b3db7b83477a607718d658c",
