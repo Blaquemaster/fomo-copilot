@@ -16,11 +16,20 @@ type Pool = ReturnType<typeof createPool>;
  */
 async function main(): Promise<void> {
   const url = process.env["DATABASE_URL"];
-  const workerPassword = process.env["STACK_WORKER_PASSWORD"];
+  const worker1Password = process.env["STACK_WORKER1_PASSWORD"];
+  const worker2Password = process.env["STACK_WORKER2_PASSWORD"];
   const stackCase = process.env["STACK_CASE"];
   const inject = process.env["STACK_INJECT"] ?? "";
-  if (!url || !workerPassword || (stackCase !== "stack-c" && stackCase !== "stack-e")) {
-    throw new Error("stack runner needs DATABASE_URL, STACK_WORKER_PASSWORD and STACK_CASE");
+  if (
+    !url ||
+    !worker1Password ||
+    !worker2Password ||
+    worker1Password === worker2Password ||
+    (stackCase !== "stack-c" && stackCase !== "stack-e")
+  ) {
+    throw new Error(
+      "stack runner needs DATABASE_URL, distinct STACK_WORKER1_PASSWORD and STACK_WORKER2_PASSWORD, and STACK_CASE",
+    );
   }
   if (inject !== "" && inject !== "wrong-balance" && inject !== "duplicate-signature") {
     throw new Error(`unknown STACK_INJECT ${inject}`);
@@ -34,14 +43,37 @@ async function main(): Promise<void> {
      where u.rolname in ('fomo_exec_w1', 'fomo_exec_w2') and u.rolcanlogin`,
   );
   if ((logins.rowCount ?? 0) !== 2) throw new Error("shipped worker logins are missing");
-  const login = (role: string) => {
+  const login = (role: string, password: string) => {
     const next = new URL(url);
     next.username = role;
-    next.password = workerPassword;
+    next.password = password;
     return createPool(next.toString());
   };
-  const w1 = login("fomo_exec_w1");
-  const w2 = login("fomo_exec_w2");
+  // Role grants alone do not isolate workers if their login passwords are interchangeable.
+  for (const role of [
+    "fomo_exec_w2",
+    "fomo_auth",
+    "fomo_screen",
+    "fomo_report",
+    "fomo_ingest",
+    "fomo_receipt",
+  ]) {
+    const impersonation = login(role, worker1Password);
+    try {
+      let denied = false;
+      try {
+        await impersonation.query("select session_user");
+      } catch (error) {
+        denied =
+          typeof error === "object" && error !== null && "code" in error && error.code === "28P01";
+      }
+      if (!denied) throw new Error(`worker credential can authenticate as ${role}`);
+    } finally {
+      await impersonation.end();
+    }
+  }
+  const w1 = login("fomo_exec_w1", worker1Password);
+  const w2 = login("fomo_exec_w2", worker2Password);
   const run = randomUUID().slice(0, 8);
   try {
     if (stackCase === "stack-c") await stackC(admin, w1, w2, inject, run);

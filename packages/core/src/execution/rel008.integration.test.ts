@@ -139,7 +139,7 @@ describe.skipIf(!databaseUrl)("REL-008 executor acceptance", () => {
     ]);
     expect(names.filter((id) => id === "035_market_evidence")).toHaveLength(1);
     expect(names.filter((id) => id === "036_startup_halt")).toHaveLength(1);
-    expect(names.at(-1)).toBe("036_startup_halt");
+    expect(names.at(-1)).toBe("037_receipt_fee_evidence");
     expect(
       (await pool.query<{ mode: string }>("select mode from risk_control where id = 1")).rows[0]
         ?.mode,

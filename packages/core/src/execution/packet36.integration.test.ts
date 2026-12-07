@@ -286,7 +286,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
       wallet: box.stack.wallet,
       at: box.at(195).getTime(),
       entryDeadline: box.at(195).getTime() + 600_000,
-      reservationUsd: 5,
+      reservationUsd: 20,
     });
     expect(second).toEqual({ ok: false, reason: "exposure_open" });
     const after = await box.db.query<{ n: string }>(
@@ -386,7 +386,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
       wallet: s.wallet,
       at: Date.now(),
       entryDeadline: 1,
-      reservationUsd: 5,
+      reservationUsd: 20,
     };
     // Each portfolio's authorization is backed by its own recorded order quote.
     await recordTestEntryQuotes(box.db, { mints: [MINTS[0] ?? ""] });
@@ -421,7 +421,7 @@ describe.skipIf(!databaseUrl)("packet 36 exposure gate and fee boundary", () => 
       wallet: s.wallet,
       at: Date.now(),
       entryDeadline: t0.getTime() + 600_000,
-      reservationUsd: 5,
+      reservationUsd: 20,
     };
     const other = createPostgresAuthorizationStore(box.auth);
     // One order quote per racer, so the loser is refused by the exposure gate, not by quote reuse.

@@ -156,7 +156,10 @@ if ! compose --profile paper run --rm --no-deps \
   exit 1
 fi
 duration=$(( $(date +%s) - started ))
-compose exec -T postgres psql -v ON_ERROR_STOP=1 -v role_password=rehearsal-only -v dbname=fomo_rehearsal \
+compose exec -T postgres psql -v ON_ERROR_STOP=1 -v ingest_password=rehearsal-ingest-only -v screen_password=rehearsal-screen-only \
+  -v auth_password=rehearsal-auth-only -v report_password=rehearsal-report-only \
+  -v exec_w1_password=rehearsal-worker1-only -v exec_w2_password=rehearsal-worker2-only \
+  -v receipt_password=rehearsal-receipt-only -v dbname=fomo_rehearsal \
   -U "$db_user" -d fomo_rehearsal -f - < infra/sql/fomo-product-roles.sql
 
 applied=$(mktemp)
@@ -168,7 +171,7 @@ echo "$report" | grep -q '"pending":\[\]'
 
 if [[ "$services" == "1" ]]; then
   compose --profile paper run --rm --no-deps \
-    -e "DATABASE_URL=postgres://fomo_report:rehearsal-only@postgres:5432/fomo_rehearsal" \
+    -e "DATABASE_URL=postgres://fomo_report:rehearsal-report-only@postgres:5432/fomo_rehearsal" \
     -e AUTOBUY_MODE=dry_run \
     --entrypoint node screener \
     --input-type=module -e 'import { createPool, runEvaluationOnce } from "@fomo/core"; const pool = createPool(process.env.DATABASE_URL); const report = await runEvaluationOnce(pool); if (report.notAnEdge !== true) throw new Error("edge"); await pool.end(); process.exit(0);'

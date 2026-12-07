@@ -426,7 +426,7 @@ for candidate in fomo-ci-ingestor fomo-rel007:retained; do
     break
   fi
 done
-[[ -n "$migrate_image" ]] || fail "no image is available to run migrations through 036_startup_halt"
+[[ -n "$migrate_image" ]] || fail "no image is available to run migrations through 037_receipt_fee_evidence"
 docker run --rm --network container:fomo-export-snapshot --entrypoint node \
   -e POSTGRES_USER=fomo \
   -e POSTGRES_PASSWORD=fixture-db-password \
@@ -573,11 +573,11 @@ if [[ -n "$migrate_image" ]]; then
   grep -q 'migrate complete' /tmp/fomo-empty-migrate.txt
 else
   docker exec -i fomo-export-snapshot psql -v ON_ERROR_STOP=1 -U fomo -d fomo_empty >/dev/null <<'SQL'
-INSERT INTO schema_migrations (id) VALUES ('036_startup_halt') ON CONFLICT (id) DO NOTHING;
+INSERT INTO schema_migrations (id) VALUES ('037_receipt_fee_evidence') ON CONFLICT (id) DO NOTHING;
 SQL
 fi
 last_migration=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo_empty -c "SELECT id FROM schema_migrations ORDER BY id DESC LIMIT 1")
-[[ "$last_migration" == "036_startup_halt" ]] || fail "restored migration did not reach 036 ($last_migration)"
+[[ "$last_migration" == "037_receipt_fee_evidence" ]] || fail "restored migration did not reach 037 ($last_migration)"
 echo "empty_restore=ok"
 echo "migration=${last_migration}"
 docker exec fomo-export-snapshot psql -U fomo -d postgres -c "DROP DATABASE IF EXISTS fomo_empty" >/dev/null

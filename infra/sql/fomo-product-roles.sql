@@ -5,30 +5,46 @@
 -- The signer has no database login.
 --
 -- Apply only as the table owner, after migrate:
---   psql -v ON_ERROR_STOP=1 -v role_password='<set out of band>' -v dbname=<POSTGRES_DB> \
---     -f infra/sql/fomo-product-roles.sql
--- CI uses the same file. It sets role_password and dbname. It does not add grants.
+-- Supply dbname and seven independently generated credentials through a protected psql
+-- variables file: ingest_password, screen_password, auth_password, report_password,
+-- exec_w1_password, exec_w2_password, receipt_password. Do not put secrets in argv.
+-- CI uses this same file with seven distinct fixture passwords and adds no grants.
+\set ON_ERROR_STOP on
+SELECT count(DISTINCT pw)=7 AND min(length(pw)) >= 12 AS credentials_separate
+FROM (VALUES (:'ingest_password'), (:'screen_password'), (:'auth_password'),
+  (:'report_password'), (:'exec_w1_password'), (:'exec_w2_password'), (:'receipt_password')) AS c(pw)
+\gset
+\if :credentials_separate
+\else
+  DO $$ BEGIN
+    RAISE EXCEPTION 'refused: each service and worker needs its own credential (minimum 12 characters)';
+  END $$;
+\endif
 
 CREATE ROLE fomo_ingest LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
-  CONNECTION LIMIT 4 PASSWORD :'role_password';
+  CONNECTION LIMIT 4 PASSWORD :'ingest_password';
 CREATE ROLE fomo_screen LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
-  CONNECTION LIMIT 4 PASSWORD :'role_password';
+  CONNECTION LIMIT 4 PASSWORD :'screen_password';
 -- fomo_exec is the executor privilege group. It cannot log in. Each executor worker is its
 -- own login that inherits the group's grants and cannot SET ROLE to the group or a sibling,
 -- so a lease holder is identified by session_user and one worker cannot act as another.
 CREATE ROLE fomo_exec NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
 CREATE ROLE fomo_auth LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
-  CONNECTION LIMIT 4 PASSWORD :'role_password';
+  CONNECTION LIMIT 4 PASSWORD :'auth_password';
 CREATE ROLE fomo_report LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
-  CONNECTION LIMIT 4 PASSWORD :'role_password';
+  CONNECTION LIMIT 4 PASSWORD :'report_password';
 
 -- Upgrade from a database where fomo_exec was a login: it becomes the NOLOGIN group.
 ALTER ROLE fomo_exec NOLOGIN PASSWORD NULL;
 SELECT format(
   'CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT CONNECTION LIMIT 4 PASSWORD %L',
-  r, :'role_password')
-FROM unnest(ARRAY['fomo_exec_w1', 'fomo_exec_w2']) AS r
+  r, pw)
+FROM (VALUES ('fomo_exec_w1', :'exec_w1_password'), ('fomo_exec_w2', :'exec_w2_password')) AS workers(r,pw)
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r)
+\gexec
+-- An existing worker must not retain a previously shared password on an approved role rollout.
+SELECT format('ALTER ROLE %I PASSWORD %L', r, pw)
+FROM (VALUES ('fomo_exec_w1', :'exec_w1_password'), ('fomo_exec_w2', :'exec_w2_password')) AS workers(r,pw)
 \gexec
 GRANT fomo_exec TO fomo_exec_w1, fomo_exec_w2 WITH INHERIT TRUE, SET FALSE;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
@@ -242,3 +258,12 @@ GRANT SELECT ON TABLE
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE
   raw_events, risk_authorization, risk_reservation, risk_control
   FROM fomo_report;
+-- Receipt collection is a separate login, with no executor membership or signing credentials.
+CREATE ROLE fomo_receipt LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
+  CONNECTION LIMIT 3 PASSWORD :'receipt_password';
+GRANT CONNECT ON DATABASE :"dbname" TO fomo_receipt;
+GRANT USAGE ON SCHEMA public TO fomo_receipt;
+GRANT EXECUTE ON FUNCTION claim_receipt_fees(integer) TO fomo_receipt;
+GRANT EXECUTE ON FUNCTION record_receipt_fee(text,text,text,text,text,text,numeric,bigint,text,text,numeric) TO fomo_receipt;
+GRANT EXECUTE ON FUNCTION record_modeled_entry_fee(text,numeric,text) TO fomo_screen;
+GRANT SELECT ON TABLE receipt_fee_revision TO fomo_auth;

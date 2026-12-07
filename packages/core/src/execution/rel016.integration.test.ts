@@ -302,7 +302,7 @@ describe.skipIf(!databaseUrl)(
         purpose: "entry",
         txMessageBase64: Buffer.from(buyMessage(wallet, mint)).toString("base64"),
         wallet,
-        reservationUsd: 5,
+        reservationUsd: 20,
       });
       expect(early).toMatchObject({ ok: false, reason: "entry_not_due" });
       await qualify("run-other", new Date(Date.now() - 190_000));
@@ -313,7 +313,7 @@ describe.skipIf(!databaseUrl)(
         purpose: "entry",
         txMessageBase64: Buffer.from(buyMessage(other, mint)).toString("base64"),
         wallet: other,
-        reservationUsd: 5,
+        reservationUsd: 20,
         configuredAccount: other,
       });
       expect(foreign).toMatchObject({ ok: false, reason: "account_mismatch" });
@@ -326,7 +326,7 @@ describe.skipIf(!databaseUrl)(
         purpose: "entry",
         txMessageBase64: Buffer.from(buyMessage(wallet, mint)).toString("base64"),
         wallet,
-        reservationUsd: 5,
+        reservationUsd: 20,
       });
       expect(due).toMatchObject({ ok: true });
     });

@@ -365,6 +365,24 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  receipt:
+    profiles: ["completion"]
+    build:
+      context: ..
+      dockerfile: apps/ingestor/Dockerfile
+    command: ["node", "apps/ingestor/dist/receiptLoop.js"]
+    restart: "no"
+    environment:
+      RECEIPTS_ENABLED: ${RECEIPTS_ENABLED:-false}
+      RECEIPT_DATABASE_URL: ${RECEIPT_DATABASE_URL:-}
+      RECEIPT_RPC_URL: ${RECEIPT_RPC_URL:-}
+      RECEIPT_PROVIDER_ID: ${RECEIPT_PROVIDER_ID:-}
+    networks:
+      - internal
+    init: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+
   reconcile:
     profiles: ["completion"]
     build:

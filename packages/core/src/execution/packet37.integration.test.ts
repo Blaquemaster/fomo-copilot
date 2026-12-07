@@ -959,7 +959,7 @@ describe.skipIf(!databaseUrl)("packet 37 execution lifecycle", () => {
       purpose: "entry",
       txMessageBase64: message,
       wallet,
-      reservationUsd: 5,
+      reservationUsd: 20,
     });
     expect(direct).toMatchObject({ ok: false, reason: "entry_not_due" });
     authNow = t0B.getTime() + 190_000;

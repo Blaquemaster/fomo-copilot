@@ -18,8 +18,10 @@ for (const match of source.slice(start).matchAll(/\["(0\d{2}_[a-z0-9_]+)"\]/g)) 
   seen.add(id);
   ids.push(id);
 }
-if (ids.length === 0 || ids.at(-1) !== "036_startup_halt") {
-  process.stderr.write("sequence stopped: migration registry does not end at 036_startup_halt\n");
+if (ids.length === 0 || ids.at(-1) !== "037_receipt_fee_evidence") {
+  process.stderr.write(
+    "sequence stopped: migration registry does not end at 037_receipt_fee_evidence\n",
+  );
   process.exit(1);
 }
 const required = [
@@ -29,11 +31,12 @@ const required = [
   "034_execution_records",
   "035_market_evidence",
   "036_startup_halt",
+  "037_receipt_fee_evidence",
 ];
 const tail = ids.slice(ids.indexOf("031_run_identity"));
 if (tail.join(",") !== required.join(",")) {
   process.stderr.write(
-    "sequence stopped: migrations 031 through 036 are missing or out of order\n",
+    "sequence stopped: migrations 031 through 037 are missing or out of order\n",
   );
   process.exit(1);
 }

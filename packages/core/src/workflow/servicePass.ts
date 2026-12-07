@@ -1396,6 +1396,8 @@ export async function openEntryRun(
  * keeps it. The authorizer counts the settled amounts from the settlement audit.
  */
 export interface SimulatedQuote {
+  /** Explicit native fee estimate from the quote provider. Missing keeps the full cash cap. */
+  networkFeeLamports?: string | null;
   quantity: number;
   proceeds: number;
   fee: number;
@@ -1608,41 +1610,62 @@ export async function runFillQuoteOnce(
   let filled = 0;
   let refused = 0;
   for (const entry of entries.rows) {
-    const quote = await provider.fill({
-      mint: entry.mint,
-      intentId: entry.id,
-      minOut: entry.min_out,
-      inAmount: entry.max_spend,
-      account: entry.wallet,
-      inputMint: entry.input_mint,
-      outputMint: entry.output_mint,
-      now,
-    });
+    const quote = await provider
+      .fill({
+        mint: entry.mint,
+        intentId: entry.id,
+        minOut: entry.min_out,
+        inAmount: entry.max_spend,
+        account: entry.wallet,
+        inputMint: entry.input_mint,
+        outputMint: entry.output_mint,
+        now,
+      })
+      .catch(() => null);
     const threshold = quote?.otherAmountThreshold;
     const outAmount = quote?.outAmount;
     if (!quote || threshold === undefined || outAmount === undefined) {
       refused += 1;
       continue;
     }
-    const result = await pool.query<{ state: string }>(
-      "select record_simulated_fill($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) as state",
-      [
-        entry.id,
-        outAmount,
-        threshold,
-        entry.max_spend,
-        quote.observedAt,
-        quote.route,
-        quote.modelVersion,
-        quote.provider ?? quote.route,
-        quote.fee,
-        entry.wallet,
-        entry.input_mint,
-        entry.output_mint,
-      ],
-    );
-    if (result.rows[0]?.state === "recorded") filled += 1;
-    else refused += 1;
+    const client = await pool.connect();
+    try {
+      await client.query("begin");
+      const result = await client.query<{ state: string }>(
+        "select record_simulated_fill($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) as state",
+        [
+          entry.id,
+          outAmount,
+          threshold,
+          entry.max_spend,
+          quote.observedAt,
+          quote.route,
+          quote.modelVersion,
+          quote.provider ?? quote.route,
+          quote.fee,
+          entry.wallet,
+          entry.input_mint,
+          entry.output_mint,
+        ],
+      );
+      if (result.rows[0]?.state === "recorded") {
+        if (quote.networkFeeLamports !== undefined && quote.networkFeeLamports !== null) {
+          const fee = await client.query<{ saved: boolean }>(
+            "select record_modeled_entry_fee($1,$2,$3) as saved",
+            [entry.id, quote.networkFeeLamports, quote.provider ?? quote.route],
+          );
+          if (!fee.rows[0]?.saved) throw new Error("modeled network fee is not valid");
+        }
+      }
+      await client.query("commit");
+      if (result.rows[0]?.state === "recorded") filled += 1;
+      else refused += 1;
+    } catch {
+      await client.query("rollback");
+      refused += 1;
+    } finally {
+      client.release();
+    }
   }
   return { filled, refused };
 }
