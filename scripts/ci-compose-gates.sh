@@ -485,7 +485,7 @@ test "$sold" = "sold"
 compose --profile paper run -d --name fomo-ci-dashboard --no-deps --entrypoint node \
   -e DATABASE_URL=postgres://fomo_report:ci-report-password1@postgres:5432/fomo \
   -e POSTGRES_USER=fomo_report \
-  -e POSTGRES_PASSWORD=password1 \
+  -e POSTGRES_PASSWORD=ci-report-password1 \
   -e POSTGRES_DB=fomo \
   -e DASHBOARD_ENABLED=true \
   -e DASHBOARD_TOKEN=ci-dashboard-token \
@@ -1361,8 +1361,11 @@ if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
 fi
 
 echo "stack-c and stack-e against the candidate image"
-stack_image="${image:-$(compose images -q screener)}"
-test -n "$stack_image"
+# Use the image loaded from record-release-digest's dual OCI/Docker export, not
+# the separately built screener image (its default command gives it another id).
+stack_image=$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync("release-digest.json", "utf8")).localImageId)')
+test "$stack_image" = "$(docker image inspect --format '{{.Id}}' "$stack_image")"
+test "$stack_image" = "$running_image"
 echo "receipt process and accounting acceptance against that same image"
 compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "create database fomo_receipts_ci"
 docker run --rm --network "$network" \
