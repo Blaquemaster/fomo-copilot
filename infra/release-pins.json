@@ -1,7 +1,7 @@
 {
-  "revision": "b6f0cdf9a67845cb2d2fb80132e5bdf10b74e8b4",
+  "revision": "18f0b79f9d2bb825e12272787a68d3df1ebcda16",
   "files": {
-    "infra/docker-compose.yml": "a6f2875f03d2e8b43dd31aeeda3826640de0713e30dda4ebf0357d57b9b756fc",
+    "infra/docker-compose.yml": "1f10b468ef58a768ed824336af18367c1f0745a54410cd74eacb700f9d196591",
     ".github/workflows/deploy.yml": "cea630ca2f69a24cf373e3570fe9261b8fc9455f1a25bb17496e9a5e25c47745",
     ".github/workflows/publish.yml": "91cca539045e8032278e0f2b2a9cba5ffd92b29d541ad07fa3ba261ac5bdaef6",
     "scripts/replace-ingestor.sh": "510252c8ecfdadebd7b72dbdbd102c5dae774ba62b3db7b83477a607718d658c",
@@ -9,7 +9,7 @@
     "scripts/install-rollback-controller.sh": "fccf8188be7fb52837524bd5f2dbd6a512c4ee9e665665f9b5fbb1a156c94fc7",
     "scripts/preflight.sh": "62c568620a836b1994be156c4cd4a6537d8cdb0eaa2f266630c87f9552885b99",
     "scripts/restore-and-upgrade.sh": "d1c668ce19df12f3767bdc39a319ad74eab0f9c91d86e4e9ec53a7124459c3bd",
-    "scripts/rehearse-production-backup.sh": "8124b5700edb550db9bbff31f5618a746a77deca900cc2ef858030b411ccf72f",
+    "scripts/rehearse-production-backup.sh": "e52c4ac8b9091f5576c879976ccdc8c8f7000b59cfb9a57fe0a6d6742affa5e2",
     "scripts/sanitize-rehearsal.sql": "986caad2b6dc374e9ec3b18c08cc7119a5d188ce71cd480f4d5041f7ac5c24b8",
     "scripts/pre-merge-deploy-check.sh": "4256d713fbdc6cff593ed15088e9c2159bbae4529115a01ba133399cc67fba7b",
     "scripts/halt-on-schema-drift.sh": "a4496a016214f3f44382cb48a1b4ab4dbf0beae2f92d47a0f800d8d1fdbc76c9",
@@ -25,6 +25,10 @@
     "scripts/hold-deploy-workflow.sh": "1d2c588ec01ca309ce23955bc629452bb857f83b70edc600e403628cac2fce82",
     "scripts/check-merged-tree.sh": "8170b1b0998fc9deb66e6f86a8e02940d654b396bb00bec9eb3b948c8d6c11d0",
     "infra/sql/fomo-shadow-diagnostic.sql": "a61f128dc9534de4bd52c33c02cf5a6a77a6a92695c6ee2e227454831c454328",
-    "infra/refused-digests.txt": "65c3baf30121779e7da3f0cd3faec541ca08f954a3ae292c0b934a455fd80b22"
+    "infra/refused-digests.txt": "65c3baf30121779e7da3f0cd3faec541ca08f954a3ae292c0b934a455fd80b22",
+    "infra/sql/fomo-product-roles.sql": "20c886cfbcbfb5764c7618c7717c182733f573c37b94ab3a2bf499adc63683e0",
+    "infra/sql/fomo-export-role.sql": "d0bea8c737e0575a96c6a74665a6ad99186414f0b9f1e959bf84de28319654f7",
+    "infra/sql/fomo-export-role-remove.sql": "0eacf76b557e5c56f028155204e45ce6989709dfd537bec5d8472daec423b64f",
+    "scripts/export-raw-events.sql": "1f23f6250863b8921464c65ea5ed125ef575c8e19dc57c1623258b70930afea9"
   }
 }

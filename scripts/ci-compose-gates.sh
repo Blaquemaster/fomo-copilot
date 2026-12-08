@@ -5,6 +5,14 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
+# Disposable CI credentials only. Production credentials are never supplied here.
+role_credentials=(
+  -v ingest_password=ci-ingest-password1 -v screen_password=ci-screen-password1
+  -v auth_password=ci-auth-password1 -v report_password=ci-report-password1
+  -v exec_w1_password=ci-worker1-password1 -v exec_w2_password=ci-worker2-password1
+  -v receipt_password=ci-receipt-password1
+)
+
 app_env=$(mktemp)
 shadow_env=$(mktemp)
 fail_compose=$(mktemp)
@@ -15,8 +23,8 @@ POSTGRES_USER=fomo
 POSTGRES_PASSWORD=password1
 POSTGRES_DB=fomo
 DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo
-INGEST_ROLE_PASSWORD=password1
-INGEST_DATABASE_URL=postgres://fomo_ingest:password1@postgres:5432/fomo
+INGEST_ROLE_PASSWORD=ci-ingest-password1
+INGEST_DATABASE_URL=postgres://fomo_ingest:ci-ingest-password1@postgres:5432/fomo
 HELIUS_API_KEY=ci-fake-helius
 TELEGRAM_BOT_TOKEN=ci-fake-token
 TELEGRAM_ADMIN_CHAT_ID=1
@@ -228,10 +236,19 @@ revoke insert, update, delete, truncate on table
 SQL
 
 echo "product roles on the CI database only"
-compose exec -T postgres psql -v ON_ERROR_STOP=1 -v role_password=password1 -v dbname=fomo -U fomo -d fomo -f - \
+roles_before=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from pg_roles where rolname like 'fomo%'")
+if compose exec -T postgres psql -v ON_ERROR_STOP=1 "${role_credentials[@]}" \
+  -v auth_password=ci-worker1-password1 -v dbname=fomo -U fomo -d fomo -f - \
+  < infra/sql/fomo-product-roles.sql; then
+  echo "shared service credentials were accepted" >&2
+  exit 1
+fi
+roles_after=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from pg_roles where rolname like 'fomo%'")
+test "$roles_before" = "$roles_after"
+compose exec -T postgres psql -v ON_ERROR_STOP=1 "${role_credentials[@]}" -v dbname=fomo -U fomo -d fomo -f - \
   < infra/sql/fomo-product-roles.sql
 compose --profile paper run --rm --no-deps --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_ingest:password1@postgres:5432/fomo \
+  -e DATABASE_URL=postgres://fomo_ingest:ci-ingest-password1@postgres:5432/fomo \
   screener --input-type=module -e "$(cat <<'JS'
 import { createPool } from "@fomo/core";
 const pool = createPool(process.env.DATABASE_URL);
@@ -275,6 +292,31 @@ if compose config --services | grep -Eq '^(executor|authorizer|signer|history|so
 fi
 image=$(compose images -q screener)
 test -n "$image"
+# Resolve the actual completion-service configuration with distinguishable credentials.
+# No global DATABASE_URL or Postgres password may reach the signer or replace a role URL.
+completion_config=$(EXECUTOR_DATABASE_URL=worker-url AUTHORIZER_DATABASE_URL=authorizer-url \
+  SIGNER_TOKEN=signer-marker AUTHORIZER_TOKEN=authorizer-marker \
+  compose --profile completion config --format json)
+COMPLETION_CONFIG="$completion_config" node --input-type=module <<'JS'
+import assert from "node:assert/strict";
+const services=JSON.parse(process.env.COMPLETION_CONFIG).services;
+assert.equal(services.executor.environment.DATABASE_URL,"worker-url");
+assert.equal(services.authorizer.environment.DATABASE_URL,"authorizer-url");
+for (const name of ["executor","authorizer","signer"]) {
+  const env=services[name].environment;
+  for(const forbidden of ["POSTGRES_PASSWORD","INGEST_ROLE_PASSWORD","INGEST_DATABASE_URL","SIGNER_SEED"])
+    assert.equal(env[forbidden],undefined,`${name} inherited ${forbidden}`);
+}
+assert.equal(services.signer.environment.DATABASE_URL,undefined);
+assert.equal(services.authorizer.environment.SIGNER_TOKEN,undefined);
+JS
+unset completion_config
+if docker run --rm --entrypoint node -e SIGNER_MODE=test -e DATABASE_URL=forbidden \
+  "$image" apps/ingestor/dist/signer.js > /tmp/fomo-signer-inheritance.txt 2>&1; then
+  echo "signer accepted a database credential" >&2; exit 1
+fi
+grep -q 'signer refused: unrelated credentials' /tmp/fomo-signer-inheritance.txt
+rm -f /tmp/fomo-signer-inheritance.txt
 wait_log() {
   local name="$1"
   local pattern="$2"
@@ -293,9 +335,9 @@ test "$startup_mode" = "signing_halt"
 compose exec -T postgres psql -U fomo -d fomo -c "update risk_control set mode = 'open', bankroll = 1000 where id = 1"
 compose exec -T postgres psql -U fomo -d fomo -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now() - interval '190 seconds', '9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK', 'post_graduation', 'wallet', 'pass', 'admitted', false, false, now() - interval '190 seconds')"
 docker rm -f fomo-ci-fee >/dev/null 2>&1 || true
-docker run -d --name fomo-ci-fee --network "$network" --entrypoint node "$image" -e 'const http=require("node:http");http.createServer((req,res)=>{req.on("data",()=>{});req.on("end",()=>{res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify({jsonrpc:"2.0",id:1,result:{context:{slot:1},value:5000000}}));});}).listen(8792,"0.0.0.0");'
-compose --profile paper run -d --name fomo-ci-executor --no-deps --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_exec_w1:password1@postgres:5432/fomo \
+docker run -d --name fomo-ci-fee --network "$network" --entrypoint node "$image" -e 'const http=require("node:http");http.createServer((req,res)=>{req.on("data",()=>{});req.on("end",()=>{res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify({jsonrpc:"2.0",id:1,result:{context:{slot:1},value:1000000000}}));});}).listen(8792,"0.0.0.0");'
+docker run -d --init --name fomo-ci-executor --network "$network" --entrypoint node \
+  -e DATABASE_URL=postgres://fomo_exec_w1:ci-worker1-password1@postgres:5432/fomo \
   -e SIGNER_URL=http://127.0.0.1:8790 \
   -e AUTHORIZER_URL=http://127.0.0.1:8791 \
   -e SIGNER_TOKEN=ci-signer-token \
@@ -303,9 +345,9 @@ compose --profile paper run -d --name fomo-ci-executor --no-deps --entrypoint no
   -e SIGNER_PUBLIC_KEY=99Fj2XCzfnUfeVwUJsirvcuNpiMw7HKe54nu4zsPye9j \
   -e SOLANA_RPC_URL=http://fomo-ci-fee:8792/ \
   -e AUTOBUY_MODE=dry_run \
-  screener apps/ingestor/dist/serviceLoop.js executor
+  "$image" apps/ingestor/dist/serviceLoop.js executor
 docker run -d --name fomo-ci-authorizer --network container:fomo-ci-executor --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_auth:password1@postgres:5432/fomo \
+  -e DATABASE_URL=postgres://fomo_auth:ci-auth-password1@postgres:5432/fomo \
   -e AUTHORIZER_TOKEN=ci-authorizer-token \
   -e SIGNER_PUBLIC_KEY=99Fj2XCzfnUfeVwUJsirvcuNpiMw7HKe54nu4zsPye9j \
   -e SOLANA_RPC_URL=http://fomo-ci-fee:8792/ \
@@ -319,7 +361,15 @@ docker run -d --name fomo-ci-signer --network container:fomo-ci-executor --entry
   "$image" apps/ingestor/dist/signer.js
 wait_log fomo-ci-signer "signer listening"
 wait_log fomo-ci-authorizer "authorizer listening"
-compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d fomo -c "insert into reference_quote (id, kind, input_mint, output_mint, in_amount, out_amount, request_at, response_at, provider, slippage_bps) values ('ref:ci', 'reference', 'So11111111111111111111111111111111111111112', 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', '1000000000', '19980000000', now(), now(), 'ci', 50), ('order:ci', 'order', 'So11111111111111111111111111111111111111112', '9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK', '1000000', '1000000', now(), now(), 'ci', 100)"
+# Let an absent quote exercise the real wait path, without a self-notification busy loop.
+waiting_before=$(docker logs fomo-ci-executor 2>&1 | awk '/order_quote_missing/{n++} END{print n+0}')
+sleep 2
+waiting_after=$(docker logs fomo-ci-executor 2>&1 | awk '/order_quote_missing/{n++} END{print n+0}')
+test "$((waiting_after - waiting_before))" -le 12
+# Record the linked pair through the shipped quote writer, under its own role.
+compose exec -T -e PGPASSWORD=ci-screen-password1 postgres \
+  psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U fomo_screen -d fomo -c \
+  "select record_entry_quotes('9C2c73BHMx7mgaD9GoukxsPTZWhp75vwjo2ABcvbm5aK','200000000',now(),now(),null,null,'99900000','1000000',now(),now(),null,null,'ci')"
 wait_log fomo-ci-executor "submission_boundary_held"
 docker logs fomo-ci-executor 2>&1 | grep -q '"submit":false' || [[ $? -eq 141 ]]
 intents=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where reason like 'exec:candidate:%'")
@@ -352,7 +402,7 @@ test "$sells" = "0"
 used=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from risk_authorization where consumed_at is not null")
 test "$used" = "1"
 compose --profile paper run -d --name fomo-ci-reconcile --no-deps --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_exec_w1:password1@postgres:5432/fomo \
+  -e DATABASE_URL=postgres://fomo_exec_w1:ci-worker1-password1@postgres:5432/fomo \
   -e AUTOBUY_MODE=dry_run \
   screener apps/ingestor/dist/serviceLoop.js reconcile
 compose exec -T postgres psql -U fomo -d fomo <<'SQL'
@@ -369,19 +419,19 @@ values ('funder-1', 'creator-a', false)
 on conflict (funder, wallet) do nothing;
 SQL
 compose --profile paper run -d --name fomo-ci-history --no-deps --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_ingest:password1@postgres:5432/fomo \
+  -e DATABASE_URL=postgres://fomo_ingest:ci-ingest-password1@postgres:5432/fomo \
   screener apps/ingestor/dist/serviceLoop.js history
 compose --profile paper run -d --name fomo-ci-social --no-deps --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_ingest:password1@postgres:5432/fomo \
+  -e DATABASE_URL=postgres://fomo_ingest:ci-ingest-password1@postgres:5432/fomo \
   screener apps/ingestor/dist/serviceLoop.js social
 compose --profile paper run -d --name fomo-ci-creator --no-deps --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_ingest:password1@postgres:5432/fomo \
+  -e DATABASE_URL=postgres://fomo_ingest:ci-ingest-password1@postgres:5432/fomo \
   screener apps/ingestor/dist/serviceLoop.js creator
 compose --profile paper run -d --name fomo-ci-wallet --no-deps --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_ingest:password1@postgres:5432/fomo \
+  -e DATABASE_URL=postgres://fomo_ingest:ci-ingest-password1@postgres:5432/fomo \
   screener apps/ingestor/dist/serviceLoop.js wallet
 compose --profile paper run -d --name fomo-ci-evaluate --no-deps --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_report:password1@postgres:5432/fomo \
+  -e DATABASE_URL=postgres://fomo_report:ci-report-password1@postgres:5432/fomo \
   screener apps/ingestor/dist/serviceLoop.js evaluate
 wait_log fomo-ci-reconcile '"state":"held"'
 wait_log fomo-ci-history '"service":"history"'
@@ -396,7 +446,7 @@ test "$movement" = "swap"
 missing=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select missing from wallet_evidence_report where wallet = 'wallet-ci'")
 test "$missing" = "1"
 compose --profile paper run --rm --no-deps --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_exec_w1:password1@postgres:5432/fomo \
+  -e DATABASE_URL=postgres://fomo_exec_w1:ci-worker1-password1@postgres:5432/fomo \
   screener --input-type=module -e "$(cat <<'JS'
 import { createPool, recordParkedStrategies } from "@fomo/core";
 const pool = createPool(process.env.DATABASE_URL);
@@ -406,7 +456,7 @@ process.exit(0);
 JS
 )"
 compose --profile paper run --rm --no-deps --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_screen:password1@postgres:5432/fomo \
+  -e DATABASE_URL=postgres://fomo_screen:ci-screen-password1@postgres:5432/fomo \
   screener --input-type=module -e "$(cat <<'JS'
 import { createPool, recordUnknownScreen } from "@fomo/core";
 const pool = createPool(process.env.DATABASE_URL);
@@ -433,9 +483,9 @@ sold=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select status from 
 test "$unsold" = "observed_unsold"
 test "$sold" = "sold"
 compose --profile paper run -d --name fomo-ci-dashboard --no-deps --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_report:password1@postgres:5432/fomo \
+  -e DATABASE_URL=postgres://fomo_report:ci-report-password1@postgres:5432/fomo \
   -e POSTGRES_USER=fomo_report \
-  -e POSTGRES_PASSWORD=password1 \
+  -e POSTGRES_PASSWORD=ci-report-password1 \
   -e POSTGRES_DB=fomo \
   -e DASHBOARD_ENABLED=true \
   -e DASHBOARD_TOKEN=ci-dashboard-token \
@@ -561,6 +611,18 @@ if test "$catch_seen" != "1"; then
 fi
 buys_notify=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
 test "$buys_notify" = "$buys_before"
+# A lost LISTEN connection has already released its pool client. A later clean
+# shutdown must not release it twice or turn SIGTERM into a process failure.
+docker stop --time 10 fomo-ci-executor >/dev/null
+test "$(docker inspect -f '{{.State.ExitCode}}' fomo-ci-executor)" = "0"
+docker start fomo-ci-executor >/dev/null
+for _ in $(seq 1 20); do
+  if compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from pg_stat_activity where usename = 'fomo_exec_w1' and query ilike 'listen%'" | grep -q '^1$'; then
+    break
+  fi
+  sleep 1
+done
+test "$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from pg_stat_activity where usename = 'fomo_exec_w1' and query ilike 'listen%'")" = "1"
 set +e
 docker exec fomo-ci-executor node -e 'process.kill(1, "SIGKILL")'
 set -e
@@ -588,7 +650,7 @@ compose exec -T postgres psql -U fomo -d fomo -c "update phasec_candidate set re
 race_id=$(compose exec -T postgres psql -U fomo -d fomo -At -c "insert into phasec_candidate (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at) values (now(), 'race-mint', 'post_graduation', 'wallet', 'pass', 'two-workers', false, false, now()) returning id")
 compose exec -T postgres psql -U fomo -d fomo -c "insert into execution_checkpoint (intent_id, stage, worker_id, outcome, recorded_at) values ('exec:candidate:${race_id}', 'reserved', 'executor', 'none', now()) on conflict do nothing"
 docker run --rm --network fomo-ci_internal --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_exec_w1:password1@postgres:5432/fomo \
+  -e DATABASE_URL=postgres://fomo_exec_w1:ci-worker1-password1@postgres:5432/fomo \
   -e RACE_ID="exec:candidate:${race_id}" \
   "$image" --input-type=module -e 'import { createPool, claimWork } from "@fomo/core"; const pool = createPool(process.env.DATABASE_URL); const found = await pool.query("select worker_id from execution_checkpoint where intent_id = $1 and stage = '"'"'reserved'"'"'", [process.env.RACE_ID]); const holder = found.rows[0] ? found.rows[0].worker_id : null; const decision = claimWork({ holder, workerId: "worker-b", leaseExpired: false, outcome: "none" }); process.stdout.write(JSON.stringify({ holder, decision }) + "\n"); if (decision.reason !== "other_worker" || decision.releaseReservation) process.exit(1); process.exit(0);'
 docker unpause fomo-ci-executor
@@ -597,10 +659,11 @@ test "$buys_workers" = "$buys_before"
 compose exec -T postgres psql -U fomo -d fomo -c "insert into execution_receipt (chain_event_id, intent_id, outcome, confirmed_out, fee, recorded_at) values ('receipt-sig', 'receipt-intent', 'confirmed', 9, 2, now()) on conflict do nothing"
 docker exec fomo-ci-reconcile node --input-type=module -e 'import { createPool, runReconcileOnce } from "@fomo/core"; const pool = createPool(process.env.DATABASE_URL); await runReconcileOnce(pool, new Date()); await runReconcileOnce(pool, new Date()); process.exit(0);'
 receipt_fills=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*)::text || '|' || trunc(amount)::text from cash_entry where intent_id = 'receipt-intent' and kind = 'fill' and quantity_kind = 'confirmed' group by trunc(amount)")
-receipt_fees=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*)::text || '|' || trunc(amount)::text from cash_entry where intent_id = 'receipt-intent' and kind = 'fee' and quantity_kind = 'confirmed' group by trunc(amount)")
+receipt_fees=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*)::text || '|' || trunc(raw_amount)::text from fee_component where intent_id = 'receipt-intent' and asset = 'SOL' and booked group by trunc(raw_amount)")
 echo "receipt fill ${receipt_fills} fee ${receipt_fees}"
 test "$receipt_fills" = "1|9"
 test "$receipt_fees" = "1|2"
+test "$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from cash_entry where intent_id = 'receipt-intent' and kind = 'fee'")" = "0"
 compose exec -T postgres psql -U fomo -d fomo <<'SQL'
 insert into replay_observation (id, observed_at, kind, quoted, simulated, confirmed) values
   ('replay-admit', '2026-02-01T00:00:00Z', 'admission', null, null, null),
@@ -608,7 +671,7 @@ insert into replay_observation (id, observed_at, kind, quoted, simulated, confir
   ('replay-outcome', '2026-06-01T00:00:00Z', 'outcome', null, null, 9);
 SQL
 docker run --rm --network fomo-ci_internal --entrypoint node \
-  -e DATABASE_URL=postgres://fomo_exec_w1:password1@postgres:5432/fomo \
+  -e DATABASE_URL=postgres://fomo_exec_w1:ci-worker1-password1@postgres:5432/fomo \
   "$image" --input-type=module -e 'import { createPool, replaySchedule, REPLAY_SCORED_DAYS, runLogicalReplay } from "@fomo/core"; if (REPLAY_SCORED_DAYS !== 60) throw new Error("scored window"); const start = Date.parse("2026-01-01T00:00:00Z"); const schedule = replaySchedule(start); if (schedule.scoredEnds - schedule.warmupEnds !== 60 * 24 * 60 * 60 * 1000) throw new Error("span"); const pool = createPool(process.env.DATABASE_URL); const decision = await runLogicalReplay(pool, Date.parse("2026-04-01T00:00:00Z")); process.stdout.write(JSON.stringify(decision) + "\n"); if (decision.provesEdge !== false) throw new Error("edge"); if (decision.confirmed !== null) throw new Error("future fill visible"); if (!decision.outcomeOutstanding) throw new Error("outcome closed"); if (!decision.visibleIds.includes("replay-quote")) throw new Error("quote hidden"); if (decision.visibleIds.includes("replay-outcome")) throw new Error("future outcome visible"); if (decision.submissionToConfirmationMs !== null) throw new Error("confirmation mixed into the clock"); process.exit(0);'
 compose exec -T postgres psql -U fomo -d fomo -c "update risk_control set mode = 'open', bankroll = 20"
 docker stop fomo-ci-executor fomo-ci-signer fomo-ci-authorizer fomo-ci-reconcile fomo-ci-history fomo-ci-social fomo-ci-creator fomo-ci-wallet fomo-ci-evaluate fomo-ci-dashboard >/dev/null
@@ -1268,8 +1331,8 @@ POSTGRES_USER=fomo
 POSTGRES_PASSWORD=password1
 POSTGRES_DB=fomo
 DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo
-INGEST_ROLE_PASSWORD=password1
-INGEST_DATABASE_URL=postgres://fomo_ingest:password1@postgres:5432/fomo
+INGEST_ROLE_PASSWORD=ci-ingest-password1
+INGEST_DATABASE_URL=postgres://fomo_ingest:ci-ingest-password1@postgres:5432/fomo
 HELIUS_API_KEY=ci-fake-helius
 EOF
 docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml up -d postgres
@@ -1288,7 +1351,7 @@ docker run --rm --network "$stage_net" \
   -e HELIUS_API_KEY=ci-fake-helius \
   --entrypoint node "$image" apps/ingestor/dist/migrate.js
 docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml exec -T postgres \
-  psql -v ON_ERROR_STOP=1 -v role_password=password1 -v dbname=fomo -U fomo -d fomo -f - \
+  psql -v ON_ERROR_STOP=1 "${role_credentials[@]}" -v dbname=fomo -U fomo -d fomo -f - \
   < infra/sql/fomo-product-roles.sql
 docker compose --project-name fomo-stage --env-file "$stage_env" -f infra/docker-compose.yml exec -T postgres \
   psql -U fomo -d fomo -c "insert into raw_events (signature, event_index, slot, program_id, event_kind, mint, payload, byte_length, received_at) values ('stage-marker', 0, 1, 'prog', 'pump_create', 'mint-stage', '{}', 2, now())"
@@ -1310,8 +1373,26 @@ if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
 fi
 
 echo "stack-c and stack-e against the candidate image"
-stack_image="${image:-$(compose images -q screener)}"
-test -n "$stack_image"
+# Use the image loaded from record-release-digest's dual OCI/Docker export, not
+# the separately built screener image (its default command gives it another id).
+stack_image=$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync("release-digest.json", "utf8")).localImageId)')
+test "$stack_image" = "$(docker image inspect --format '{{.Id}}' "$stack_image")"
+test "$stack_image" = "$running_image"
+echo "receipt process and accounting acceptance against that same image"
+compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "create database fomo_receipts_ci"
+docker run --rm --network "$network" \
+  -e DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo_receipts_ci \
+  -e POSTGRES_USER=fomo -e POSTGRES_PASSWORD=password1 -e POSTGRES_DB=fomo_receipts_ci \
+  -e HELIUS_API_KEY=ci-fake-helius \
+  --entrypoint node "$stack_image" apps/ingestor/dist/migrate.js
+sed '/^CREATE ROLE/,/;$/d' infra/sql/fomo-product-roles.sql \
+  | compose exec -T postgres psql -v ON_ERROR_STOP=1 "${role_credentials[@]}" -v dbname=fomo_receipts_ci \
+      -U fomo -d fomo_receipts_ci -f -
+docker run --rm -i --network "$network" \
+  -e DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo_receipts_ci \
+  -e RUN_RECEIPT_ACCEPTANCE=synthetic-only \
+  --entrypoint node "$stack_image" --input-type=module < scripts/accept-receipt-fees.mjs
+compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "drop database fomo_receipts_ci with (force)"
 compose exec -T postgres psql -U fomo -d postgres -c "drop database if exists fomo_stack" || true
 compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "create database fomo_stack"
 # The stack runs as the shipped worker logins. Migrate, then apply the same roles file to this
@@ -1322,12 +1403,13 @@ docker run --rm --network "$network" \
   -e HELIUS_API_KEY=ci-fake-helius \
   --entrypoint node "$stack_image" apps/ingestor/dist/migrate.js
 sed '/^CREATE ROLE/,/;$/d' infra/sql/fomo-product-roles.sql \
-  | compose exec -T postgres psql -v ON_ERROR_STOP=1 -v role_password=password1 -v dbname=fomo_stack \
+  | compose exec -T postgres psql -v ON_ERROR_STOP=1 "${role_credentials[@]}" -v dbname=fomo_stack \
       -U fomo -d fomo_stack -f -
 run_stack() {
   docker run --rm --network "$network" \
     -e DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo_stack \
-    -e STACK_WORKER_PASSWORD=password1 \
+    -e STACK_WORKER1_PASSWORD=ci-worker1-password1 \
+    -e STACK_WORKER2_PASSWORD=ci-worker2-password1 \
     -e STACK_CASE="$1" \
     -e STACK_INJECT="${2:-}" \
     --entrypoint node "$stack_image" packages/core/dist/execution/stackRun.js

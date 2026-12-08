@@ -1,4 +1,6 @@
 import {
+  assertCredentialBoundary,
+  assertServiceDatabaseRole,
   createPool,
   createPostgresAuthorizationStore,
   jsonRpcFeeFunding,
@@ -8,6 +10,7 @@ import {
 } from "@fomo/core";
 
 const token = process.env["AUTHORIZER_TOKEN"] ?? "";
+assertCredentialBoundary("authorizer", process.env);
 const databaseUrl = process.env["DATABASE_URL"];
 if (!token || !databaseUrl) {
   process.stderr.write("authorizer refused: AUTHORIZER_TOKEN and DATABASE_URL are required\n");
@@ -15,6 +18,7 @@ if (!token || !databaseUrl) {
 }
 
 const pool = createPool(databaseUrl);
+await assertServiceDatabaseRole(pool, "authorizer");
 const exposure = serviceExposureConfig();
 if (!exposure.account) {
   process.stderr.write("authorizer refused: SIGNER_PUBLIC_KEY (the trading account) is required\n");

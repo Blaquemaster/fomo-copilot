@@ -5,6 +5,7 @@ import type pg from "pg";
 
 import { ENTRY_DEADLINE_MS, ENTRY_DUE_MS } from "./entryWindow.js";
 import {
+  PRIMARY_ALLOCATION_MICRO_USD,
   REFERENCE_FRESHNESS_MS,
   REFERENCE_ORDER_SKEW_MS,
   SOL_MINT,
@@ -378,6 +379,9 @@ export async function authorizeIntent(
       if (reviewed.terms.inAmount !== bound.lamports) return { ok: false, reason: "size_mismatch" };
       if (reviewed.terms.minOut < bound.minOutFloor) {
         return { ok: false, reason: "min_out_below_order" };
+      }
+      if (input.reservationUsd !== PRIMARY_ALLOCATION_MICRO_USD / 1_000_000) {
+        return { ok: false, reason: "allocation_mismatch" };
       }
       entryQuotes = { referenceId: bound.referenceId, orderId: bound.orderId };
     }
@@ -781,7 +785,7 @@ export function createPostgresAuthorizationStore(
                        and ($3::text is null or id <> $3)), 0)
          + coalesce((select sum(amount) from risk_reservation_audit
                      where execution_domain = $1 and cluster = $2
-                       and transition = 'settled_exit'), 0)
+                       and transition in ('settled_exit', 'entry_cost_correction')), 0)
          - coalesce((select sum(proceeds - fee) from risk_reservation_audit
                      where execution_domain = $1 and cluster = $2
                        and transition in ('settled_exit', 'partial_exit')), 0)
@@ -1211,6 +1215,11 @@ export function createPostgresAuthorizationStore(
            and a.invalidated_at is null
            and a.fee_commit_lamports is not null
            and ($2 = '' or a.intent_id <> $2)
+           and not exists (
+             select 1 from receipt_fee_revision r
+             where r.intent_id = a.intent_id and r.signature = a.signature
+               and r.outcome in ('confirmed', 'failed')
+           )
            -- A simulated holding's entry was never broadcast, so its fee is not outstanding.
            and exists (
              select 1 from risk_reservation r
@@ -1503,7 +1512,9 @@ async function handleAuthorizer(
     txMessage,
     wallet: parsed.wallet,
     at,
-    reservationUsd: parsed.reservationUsd ?? (parsed.purpose === "entry" ? 5 : 0),
+    reservationUsd:
+      parsed.reservationUsd ??
+      (parsed.purpose === "entry" ? PRIMARY_ALLOCATION_MICRO_USD / 1_000_000 : 0),
     resolver,
     slot,
   });

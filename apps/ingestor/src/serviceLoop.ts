@@ -1,4 +1,6 @@
 import {
+  assertCredentialBoundary,
+  assertServiceDatabaseRole,
   createPool,
   jsonRpcFeeFunding,
   serviceExposureConfig,
@@ -34,6 +36,7 @@ if (interval === undefined) {
 }
 
 const databaseUrl = process.env["DATABASE_URL"];
+if (kind === "executor") assertCredentialBoundary("executor", process.env);
 if (!databaseUrl) {
   process.stderr.write("DATABASE_URL is required\n");
   process.exit(1);
@@ -56,12 +59,14 @@ const feeFunding =
     : undefined;
 
 const pool = createPool(databaseUrl);
+if (kind === "executor") await assertServiceDatabaseRole(pool, "executor");
 const abort = new AbortController();
 process.once("SIGINT", () => abort.abort());
 process.once("SIGTERM", () => abort.abort());
 
 let backoff = 1_000;
 let lastBeat = 0;
+let lastPassStarted = 0;
 let notify: (() => void) | null = null;
 let pendingWake = false;
 pool.on("error", () => {
@@ -69,6 +74,13 @@ pool.on("error", () => {
   notify?.();
 });
 const listener = kind === "executor" ? await pool.connect() : null;
+let listenerReleased = false;
+function releaseListener(error?: Error): void {
+  if (listener && !listenerReleased) {
+    listenerReleased = true;
+    listener.release(error);
+  }
+}
 if (listener) {
   await listener.query("listen fomo_admission");
   await listener.query("listen fomo_intent");
@@ -76,14 +88,10 @@ if (listener) {
     pendingWake = true;
     notify?.();
   });
-  let listenerReleased = false;
   listener.on("error", (error: Error) => {
     pendingWake = true;
     notify?.();
-    if (!listenerReleased) {
-      listenerReleased = true;
-      listener.release(error);
-    }
+    releaseListener(error);
   });
 }
 if (kind === "executor") {
@@ -95,7 +103,14 @@ if (kind === "executor") {
 try {
   while (!abort.signal.aborted) {
     try {
-      if (kind === "executor") await waitForWake(abort.signal, interval);
+      if (kind === "executor") {
+        // Our own durable writes can notify this listener. Coalesce those wakeups without
+        // turning a missing quote or held entry into an unbounded database/logging loop.
+        await sleep(Math.max(0, lastPassStarted + interval - Date.now()), abort.signal);
+        await waitForWake(abort.signal, interval);
+        if (abort.signal.aborted) break;
+        lastPassStarted = Date.now();
+      }
       if (kind === "executor") await recoverDurable(pool, new Date());
       const report =
         kind === "executor"
@@ -140,7 +155,7 @@ try {
     }
   }
 } finally {
-  listener?.release();
+  releaseListener();
   await pool.end();
 }
 
@@ -150,25 +165,16 @@ function waitForWake(signal: AbortSignal, timeoutMs: number): Promise<void> {
     return Promise.resolve();
   }
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      notify = null;
-      resolve();
-    }, timeoutMs);
-    notify = () => {
+    const done = () => {
       clearTimeout(timer);
+      signal.removeEventListener("abort", done);
       pendingWake = false;
-      notify = null;
+      if (notify === done) notify = null;
       resolve();
     };
-    signal.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        notify = null;
-        resolve();
-      },
-      { once: true },
-    );
+    const timer = setTimeout(done, timeoutMs);
+    notify = done;
+    signal.addEventListener("abort", done, { once: true });
   });
 }
 
@@ -227,14 +233,12 @@ function executorClients(): ExecutorClients | null {
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   if (ms === 0 || signal.aborted) return Promise.resolve();
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        resolve();
-      },
-      { once: true },
-    );
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
   });
 }

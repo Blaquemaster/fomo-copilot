@@ -426,7 +426,7 @@ for candidate in fomo-ci-ingestor fomo-rel007:retained; do
     break
   fi
 done
-[[ -n "$migrate_image" ]] || fail "no image is available to run migrations through 036_startup_halt"
+[[ -n "$migrate_image" ]] || fail "no image is available to run migrations through 037_receipt_fee_evidence"
 docker run --rm --network container:fomo-export-snapshot --entrypoint node \
   -e POSTGRES_USER=fomo \
   -e POSTGRES_PASSWORD=fixture-db-password \
@@ -441,6 +441,10 @@ INSERT INTO tracked_wallet (address, hit_rate, early_entries, early_wins, deriva
 VALUES ('wallet-keep', 0.5, 1, 1, 'test', true, now());
 INSERT INTO decode_failure (signature, slot, program_id, error)
 VALUES ('sig-decode', 1, 'prog', 'decode');
+INSERT INTO receipt_fee_revision
+  (intent_id, signature, wallet, tx_hash, outcome, fee_lamports, slot, provider, evidence_hash)
+VALUES ('not-exported', 'receipt-not-exported', 'wallet-not-exported', 'hash-not-exported',
+        'confirmed', 5000, 1, 'RECEIPT_SENTINEL_DO_NOT_EXPORT', repeat('a', 64));
 INSERT INTO raw_events (signature, event_index, slot, program_id, event_kind, payload, byte_length, received_at)
 VALUES
   ('sig-recent', 0, 1, 'prog', 'pump_create', '{}', 2, now()),
@@ -516,6 +520,13 @@ docker cp "$data_file" fomo-export-snapshot:/tmp/data.dump
 docker exec fomo-export-snapshot pg_restore -l /tmp/data.dump >/tmp/fomo-export-data-list.txt
 grep -q 'TABLE DATA public raw_events' /tmp/fomo-export-data-list.txt && fail "data dump included raw_events rows"
 grep -q 'tracked_wallet' /tmp/fomo-export-data-list.txt || fail "data dump omitted tracked_wallet"
+for table in receipt_fee_poll receipt_fee_revision modeled_entry_fee entry_cash_settlement; do
+  grep -q "TABLE public ${table} " /tmp/fomo-export-restore-list.txt || fail "schema omitted ${table}"
+  if grep -q "TABLE DATA public ${table} " /tmp/fomo-export-data-list.txt; then
+    fail "receipt data entered the scoped export: ${table}"
+  fi
+done
+echo "receipt_schema_only=all_four_tables"
 grep -q 'sig-recent' "$raw_file" || fail "filtered copy missed sig-recent"
 grep -q 'sig-migrate-early' "$raw_file" || fail "filtered copy missed the earliest migration"
 decode_copies=$(grep -c 'sig-decode' "$raw_file" || true)
@@ -545,8 +556,10 @@ fi
 docker exec fomo-export-snapshot psql -U fomo -d postgres -c "CREATE DATABASE fomo_empty OWNER fomo" >/dev/null
 public_before=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo_empty -c "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind IN ('r','S','i')")
 [[ "$public_before" == "0" ]] || fail "empty database was not empty ($public_before)"
-docker exec fomo-export-snapshot pg_restore -U fomo --no-owner --no-privileges -d fomo_empty /tmp/schema.dump >/tmp/fomo-empty-schema.txt 2>&1 || true
-docker exec fomo-export-snapshot pg_restore -U fomo --no-owner --no-privileges -d fomo_empty /tmp/data.dump >/tmp/fomo-empty-data.txt 2>&1 || true
+docker exec fomo-export-snapshot pg_restore --exit-on-error -U fomo --no-owner --no-privileges -d fomo_empty /tmp/schema.dump >/tmp/fomo-empty-schema.txt 2>&1 || { cat /tmp/fomo-empty-schema.txt >&2; fail "schema restore failed"; }
+docker exec fomo-export-snapshot pg_restore --exit-on-error -U fomo --no-owner --no-privileges -d fomo_empty /tmp/data.dump >/tmp/fomo-empty-data.txt 2>&1 || { cat /tmp/fomo-empty-data.txt >&2; fail "data restore failed"; }
+receipt_rows=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo_empty -c "SELECT count(*) FROM receipt_fee_revision")
+[[ "$receipt_rows" == "0" ]] || fail "receipt data was restored outside the manifest"
 docker exec -i fomo-export-snapshot psql -v ON_ERROR_STOP=1 -U fomo -d fomo_empty -c "COPY raw_events FROM STDIN" <"$raw_file" >/dev/null
 restored_objects=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo_empty -c "SELECT to_regclass('public.raw_events') IS NOT NULL AND to_regclass('public.raw_events_id_seq') IS NOT NULL")
 [[ "$restored_objects" == "t" ]] || fail "empty restore missed raw_events or its sequence"
@@ -573,11 +586,11 @@ if [[ -n "$migrate_image" ]]; then
   grep -q 'migrate complete' /tmp/fomo-empty-migrate.txt
 else
   docker exec -i fomo-export-snapshot psql -v ON_ERROR_STOP=1 -U fomo -d fomo_empty >/dev/null <<'SQL'
-INSERT INTO schema_migrations (id) VALUES ('036_startup_halt') ON CONFLICT (id) DO NOTHING;
+INSERT INTO schema_migrations (id) VALUES ('037_receipt_fee_evidence') ON CONFLICT (id) DO NOTHING;
 SQL
 fi
 last_migration=$(docker exec fomo-export-snapshot psql -At -U fomo -d fomo_empty -c "SELECT id FROM schema_migrations ORDER BY id DESC LIMIT 1")
-[[ "$last_migration" == "036_startup_halt" ]] || fail "restored migration did not reach 036 ($last_migration)"
+[[ "$last_migration" == "037_receipt_fee_evidence" ]] || fail "restored migration did not reach 037 ($last_migration)"
 echo "empty_restore=ok"
 echo "migration=${last_migration}"
 docker exec fomo-export-snapshot psql -U fomo -d postgres -c "DROP DATABASE IF EXISTS fomo_empty" >/dev/null

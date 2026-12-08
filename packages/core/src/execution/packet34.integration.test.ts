@@ -259,7 +259,7 @@ describe.skipIf(!databaseUrl)("packet 34 durable rules", () => {
       wallet,
       at: Date.now(),
       entryDeadline: Date.now() + 600_000,
-      reservationUsd: 5,
+      reservationUsd: 20,
     });
     expect(issued.ok).toBe(true);
     if (!issued.ok) return;

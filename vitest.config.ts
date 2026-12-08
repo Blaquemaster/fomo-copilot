@@ -10,6 +10,9 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    // Several integration files share the base DB and cluster roles. Keep file setup/cleanup
+    // sequential; the explicit two-worker race tests still run concurrent transactions.
+    fileParallelism: !process.env["PHASEC_TEST_DATABASE_URL"],
     include: ["packages/**/*.test.ts", "apps/**/*.test.ts"],
   },
 });

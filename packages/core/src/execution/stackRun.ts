@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import process from "node:process";
 
-import { createPool, migrate } from "../index.js";
+import { assertServiceDatabaseRole, createPool, migrate } from "../index.js";
 import { LIVE_FEE_RESERVE_LAMPORTS, readFeeFunding } from "./feeFunding.js";
 import { sizeEntryLamports } from "./entrySizing.js";
 
@@ -16,11 +16,20 @@ type Pool = ReturnType<typeof createPool>;
  */
 async function main(): Promise<void> {
   const url = process.env["DATABASE_URL"];
-  const workerPassword = process.env["STACK_WORKER_PASSWORD"];
+  const worker1Password = process.env["STACK_WORKER1_PASSWORD"];
+  const worker2Password = process.env["STACK_WORKER2_PASSWORD"];
   const stackCase = process.env["STACK_CASE"];
   const inject = process.env["STACK_INJECT"] ?? "";
-  if (!url || !workerPassword || (stackCase !== "stack-c" && stackCase !== "stack-e")) {
-    throw new Error("stack runner needs DATABASE_URL, STACK_WORKER_PASSWORD and STACK_CASE");
+  if (
+    !url ||
+    !worker1Password ||
+    !worker2Password ||
+    worker1Password === worker2Password ||
+    (stackCase !== "stack-c" && stackCase !== "stack-e")
+  ) {
+    throw new Error(
+      "stack runner needs DATABASE_URL, distinct STACK_WORKER1_PASSWORD and STACK_WORKER2_PASSWORD, and STACK_CASE",
+    );
   }
   if (inject !== "" && inject !== "wrong-balance" && inject !== "duplicate-signature") {
     throw new Error(`unknown STACK_INJECT ${inject}`);
@@ -34,16 +43,49 @@ async function main(): Promise<void> {
      where u.rolname in ('fomo_exec_w1', 'fomo_exec_w2') and u.rolcanlogin`,
   );
   if ((logins.rowCount ?? 0) !== 2) throw new Error("shipped worker logins are missing");
-  const login = (role: string) => {
+  const login = (role: string, password: string) => {
     const next = new URL(url);
     next.username = role;
-    next.password = workerPassword;
+    next.password = password;
     return createPool(next.toString());
   };
-  const w1 = login("fomo_exec_w1");
-  const w2 = login("fomo_exec_w2");
+  // Role grants alone do not isolate workers if their login passwords are interchangeable.
+  for (const role of [
+    "fomo_exec_w2",
+    "fomo_auth",
+    "fomo_screen",
+    "fomo_report",
+    "fomo_ingest",
+    "fomo_receipt",
+  ]) {
+    const impersonation = login(role, worker1Password);
+    try {
+      let denied = false;
+      try {
+        await impersonation.query("select session_user");
+      } catch (error) {
+        denied =
+          typeof error === "object" && error !== null && "code" in error && error.code === "28P01";
+      }
+      if (!denied) throw new Error(`worker credential can authenticate as ${role}`);
+    } finally {
+      await impersonation.end();
+    }
+  }
+  const w1 = login("fomo_exec_w1", worker1Password);
+  const w2 = login("fomo_exec_w2", worker2Password);
   const run = randomUUID().slice(0, 8);
   try {
+    await assertServiceDatabaseRole(w1, "executor");
+    await assertServiceDatabaseRole(w2, "executor");
+    let privilegedRefused = false;
+    try {
+      await assertServiceDatabaseRole(admin, "executor");
+    } catch (error) {
+      privilegedRefused =
+        error instanceof Error && error.message === "executor refused: database role";
+    }
+    if (!privilegedRefused) throw new Error("executor startup accepted an admin login");
     if (stackCase === "stack-c") await stackC(admin, w1, w2, inject, run);
     else await stackE(admin, w1, inject, run);
   } finally {
@@ -268,8 +310,11 @@ async function stackE(admin: Pool, w1: Pool, inject: string, run: string): Promi
     if (f.booked !== "5000" || f.booked_rows !== "1")
       throw new Error("receipt fee not booked once");
     if (f.fomo_cash !== "0") throw new Error("a FOMO counterfactual touched cash");
-    if (f.ledger_rows !== "1" || f.ledger_fee !== "5000") {
-      throw new Error(`ledger fee ${f.ledger_fee ?? "none"} does not match the receipt`);
+    // This legacy receipt has no bound sizing reference. Its 5,000 native lamports
+    // belong only in fee_component; a USD cash row would fabricate a valuation.
+    // The receipt acceptance runner separately proves the valued $19.981/$0.019 path.
+    if (f.ledger_rows !== "0" || f.ledger_fee !== null) {
+      throw new Error(`unvalued native fee entered the cash ledger: ${f.ledger_fee}`);
     }
   } finally {
     await restarted.end();

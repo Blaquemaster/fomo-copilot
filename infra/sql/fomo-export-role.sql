@@ -96,6 +96,13 @@ DECLARE
     'simulated_quote',
     'reference_quote',
     'fee_component',
+    -- Schema-only coverage for migration 037. pg_dump takes ACCESS SHARE locks
+    -- even for --schema-only, which requires SELECT. These tables are deliberately
+    -- absent from fomo-export-helper's data allowlist; no receipt data is exported.
+    'receipt_fee_poll',
+    'receipt_fee_revision',
+    'modeled_entry_fee',
+    'entry_cash_settlement',
     'workflow_step',
     'diagnostic_spend',
     'diagnostic_spend_event'

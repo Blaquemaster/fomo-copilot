@@ -31,6 +31,12 @@ The predicate is the single `COPY` statement in `scripts/export-raw-events.sql`.
 
 ## Exclusions
 
+- Migration 037 receipt tables are schema-only: `receipt_fee_poll`,
+  `receipt_fee_revision`, `modeled_entry_fee`, and `entry_cash_settlement`. The
+  export role has the SELECT permission PostgreSQL requires for schema-dump locks,
+  but the helper's data allowlist excludes them. The rehearsal asserts all four
+  definitions are present and no receipt rows are exported or restored. This
+  compatibility change authorizes no new production export or role installation.
 - Role passwords, `pg_authid`, and `pg_dumpall --roles-only`.
 - Rows of `raw_events` older than 7 days that are not one of the named examples.
 - Application services, migrations, restarts, and trading. This export does not change production rows.
