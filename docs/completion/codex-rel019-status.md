@@ -45,7 +45,12 @@ The first candidate push run `47752503673` passed `verify` but failed
 reference. The executor correctly refused it. The harness now uses the shipped
 `record_entry_quotes` function as `fomo_screen`, and the native process rehearsal
 passes that path. CI also checks resolved Compose credential boundaries and bounded
-missing-quote retries. The corrected candidate still requires a new CI run.
+missing-quote retries. Push run `47899158259` again passed `verify` and reached the
+export rehearsal. Its export role lacked schema-dump lock permissions on the four
+new receipt tables. Those named SELECT grants are now added, while the data export
+allowlist remains unchanged. PostgreSQL lock/denied-write checks pass locally; the
+container rehearsal checks schema presence, zero exported receipt data and strict
+restore failures. The corrected candidate still requires a new CI run.
 
 The local receipt runner used the SQL statements from the shipped role file; its
 psql command handling is exercised by the actual psql client in `compose-gates`.
