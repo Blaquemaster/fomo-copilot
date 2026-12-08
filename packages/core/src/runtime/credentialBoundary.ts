@@ -1,7 +1,7 @@
 import type pg from "pg";
 
 export function assertCredentialBoundary(
-  service: "executor" | "authorizer" | "signer",
+  service: "executor" | "authorizer" | "signer" | "outcomes",
   env: Record<string, string | undefined>,
 ): void {
   for (const [name, value] of Object.entries(env)) {
@@ -17,7 +17,9 @@ export function assertCredentialBoundary(
       foreignDatabase ||
       keyMaterial ||
       (service === "signer" && name === "DATABASE_URL") ||
-      (service === "authorizer" && name === "SIGNER_TOKEN")
+      (service === "authorizer" && name === "SIGNER_TOKEN") ||
+      (service === "outcomes" &&
+        ["SIGNER_TOKEN", "AUTHORIZER_TOKEN", "TELEGRAM_BOT_TOKEN"].includes(name))
     ) {
       throw new Error(`${service} refused: unrelated credentials present`);
     }
@@ -26,7 +28,7 @@ export function assertCredentialBoundary(
 
 export async function assertServiceDatabaseRole(
   pool: pg.Pool,
-  service: "executor" | "authorizer",
+  service: "executor" | "authorizer" | "outcomes",
 ): Promise<void> {
   const result = await pool.query<{
     login: string;
@@ -46,7 +48,9 @@ export async function assertServiceDatabaseRole(
     row.login !== row.active ||
     (service === "authorizer"
       ? row.login !== "fomo_auth"
-      : !row.worker || row.login === "fomo_exec")
+      : service === "outcomes"
+        ? row.login !== "fomo_screen"
+        : !row.worker || row.login === "fomo_exec")
   ) {
     throw new Error(`${service} refused: database role`);
   }

@@ -77,13 +77,14 @@ export function jupiterQuoteProvider(options: JupiterQuoteOptions = {}): ExitQuo
       const usdcOut = Number(usd["outAmount"]);
       if (!(usdcOut > 0) || Number(usd["inAmount"]) !== Math.floor(outAmount)) return null;
       const pool = poolFee(body);
+      const observedAt = new Date();
       return {
         quantity: input.quantity,
         proceeds: usdcOut / 1_000_000,
         // Jupiter outAmount already includes pool fees. They are kept as evidence, not charged again.
         fee: 0,
-        observedAt: input.now,
-        expiresAt: new Date(input.now.getTime() + 60_000),
+        observedAt,
+        expiresAt: new Date(observedAt.getTime() + 60_000),
         route: "jupiter",
         modelVersion: `jupiter-quote-v1 unit=usd out_lamports=${outAmount} threshold_lamports=${threshold} usdc_out=${usdcOut} pool_fee=${pool.amount}${pool.mint ? `:${pool.mint}` : ""}`,
         outAmount,

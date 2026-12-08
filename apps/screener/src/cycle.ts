@@ -654,7 +654,6 @@ export async function runPhaseCCycle(input: {
   await input.store.saveQuoteFailures(result.quoteFailures, input.now);
   await input.store.saveNoRouteStreaks(result.streaks);
   await input.store.insertCandidates(result.candidates, input.now);
-  await input.store.recordQuotedExits(input.now);
   let autobuyMode: "off" | "dry_run" = "off";
   try {
     autobuyMode = resolveAutobuyMode({

@@ -294,21 +294,24 @@ image=$(compose images -q screener)
 test -n "$image"
 # Resolve the actual completion-service configuration with distinguishable credentials.
 # No global DATABASE_URL or Postgres password may reach the signer or replace a role URL.
-completion_config=$(EXECUTOR_DATABASE_URL=worker-url AUTHORIZER_DATABASE_URL=authorizer-url \
+completion_config=$(EXECUTOR_DATABASE_URL=worker-url AUTHORIZER_DATABASE_URL=authorizer-url OUTCOMES_DATABASE_URL=outcomes-url \
   SIGNER_TOKEN=signer-marker AUTHORIZER_TOKEN=authorizer-marker \
-  compose --profile completion config --format json)
+  compose --profile completion --profile outcomes config --format json)
 COMPLETION_CONFIG="$completion_config" node --input-type=module <<'JS'
 import assert from "node:assert/strict";
 const services=JSON.parse(process.env.COMPLETION_CONFIG).services;
 assert.equal(services.executor.environment.DATABASE_URL,"worker-url");
 assert.equal(services.authorizer.environment.DATABASE_URL,"authorizer-url");
-for (const name of ["executor","authorizer","signer"]) {
+for (const name of ["executor","authorizer","signer","outcomes"]) {
   const env=services[name].environment;
   for(const forbidden of ["POSTGRES_PASSWORD","INGEST_ROLE_PASSWORD","INGEST_DATABASE_URL","SIGNER_SEED"])
     assert.equal(env[forbidden],undefined,`${name} inherited ${forbidden}`);
 }
 assert.equal(services.signer.environment.DATABASE_URL,undefined);
 assert.equal(services.authorizer.environment.SIGNER_TOKEN,undefined);
+assert.equal(services.outcomes.environment.OUTCOMES_DATABASE_URL,"outcomes-url");
+for(const forbidden of ["DATABASE_URL","SIGNER_TOKEN","AUTHORIZER_TOKEN","TELEGRAM_BOT_TOKEN"])
+  assert.equal(services.outcomes.environment[forbidden],undefined);
 JS
 unset completion_config
 if docker run --rm --entrypoint node -e SIGNER_MODE=test -e DATABASE_URL=forbidden \
@@ -1393,6 +1396,21 @@ docker run --rm -i --network "$network" \
   -e RUN_RECEIPT_ACCEPTANCE=synthetic-only \
   --entrypoint node "$stack_image" --input-type=module < scripts/accept-receipt-fees.mjs
 compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "drop database fomo_receipts_ci with (force)"
+echo "independent outcome worker against the same retained image"
+compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "create database fomo_outcomes_ci"
+docker run --rm --network "$network" \
+  -e DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo_outcomes_ci \
+  -e POSTGRES_USER=fomo -e POSTGRES_PASSWORD=password1 -e POSTGRES_DB=fomo_outcomes_ci \
+  -e HELIUS_API_KEY=ci-fake-helius \
+  --entrypoint node "$stack_image" apps/ingestor/dist/migrate.js
+sed '/^CREATE ROLE/,/;$/d' infra/sql/fomo-product-roles.sql \
+  | compose exec -T postgres psql -v ON_ERROR_STOP=1 "${role_credentials[@]}" -v dbname=fomo_outcomes_ci \
+      -U fomo -d fomo_outcomes_ci -f -
+docker run --rm -i --network "$network" \
+  -e DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo_outcomes_ci \
+  -e RUN_OUTCOME_ACCEPTANCE=synthetic-only \
+  --entrypoint node "$stack_image" --input-type=module < scripts/accept-outcome-worker.mjs
+compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "drop database fomo_outcomes_ci with (force)"
 compose exec -T postgres psql -U fomo -d postgres -c "drop database if exists fomo_stack" || true
 compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "create database fomo_stack"
 # The stack runs as the shipped worker logins. Migrate, then apply the same roles file to this

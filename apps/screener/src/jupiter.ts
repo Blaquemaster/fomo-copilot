@@ -20,6 +20,7 @@ export async function fetchSolPriceUsd(input: {
   apiKey?: string | null;
   nowMs?: number;
   bucket?: TokenBucket;
+  baseUrl?: string;
 }): Promise<{ price: number | null; bucket: TokenBucket }> {
   const nowMs = input.nowMs ?? Date.now();
   const rate = jupiterRatePerMin(Boolean(input.apiKey));
@@ -30,8 +31,8 @@ export async function fetchSolPriceUsd(input: {
   const taken = takeTokens(bucket, nowMs, rate, 1);
   bucket = taken.bucket;
   if (taken.granted < 1) return { price: solPriceCache?.price ?? null, bucket };
-  const url = jupiterQuoteUrl(SOL_MINT, USDC_MINT, "1000000000");
-  if (!quoteUrlAllowed(url)) return { price: null, bucket };
+  const url = jupiterQuoteUrl(SOL_MINT, USDC_MINT, "1000000000", input.baseUrl);
+  if (!quoteUrlAllowed(url, input.baseUrl)) return { price: null, bucket };
   try {
     const response = await (input.fetchImpl ?? fetch)(url, {
       headers: input.apiKey ? { "x-api-key": input.apiKey } : {},
