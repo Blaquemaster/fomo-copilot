@@ -1,7 +1,7 @@
 {
-  "revision": "18f0b79f9d2bb825e12272787a68d3df1ebcda16",
+  "revision": "584aede1a9caff8fa8f7031b1c9d8638dd25f99b",
   "files": {
-    "infra/docker-compose.yml": "1f10b468ef58a768ed824336af18367c1f0745a54410cd74eacb700f9d196591",
+    "infra/docker-compose.yml": "c50e2765cc1cd762695bdb86f1b2c4be034d179332c713f097991878cd988fe8",
     ".github/workflows/deploy.yml": "cea630ca2f69a24cf373e3570fe9261b8fc9455f1a25bb17496e9a5e25c47745",
     ".github/workflows/publish.yml": "91cca539045e8032278e0f2b2a9cba5ffd92b29d541ad07fa3ba261ac5bdaef6",
     "scripts/replace-ingestor.sh": "510252c8ecfdadebd7b72dbdbd102c5dae774ba62b3db7b83477a607718d658c",
@@ -26,7 +26,7 @@
     "scripts/check-merged-tree.sh": "8170b1b0998fc9deb66e6f86a8e02940d654b396bb00bec9eb3b948c8d6c11d0",
     "infra/sql/fomo-shadow-diagnostic.sql": "a61f128dc9534de4bd52c33c02cf5a6a77a6a92695c6ee2e227454831c454328",
     "infra/refused-digests.txt": "65c3baf30121779e7da3f0cd3faec541ca08f954a3ae292c0b934a455fd80b22",
-    "infra/sql/fomo-product-roles.sql": "20c886cfbcbfb5764c7618c7717c182733f573c37b94ab3a2bf499adc63683e0",
+    "infra/sql/fomo-product-roles.sql": "9e338c1dbb73eb4811723dcd528854e336629a6c0f7b656cbf31a2df5bde9670",
     "infra/sql/fomo-export-role.sql": "d0bea8c737e0575a96c6a74665a6ad99186414f0b9f1e959bf84de28319654f7",
     "infra/sql/fomo-export-role-remove.sql": "0eacf76b557e5c56f028155204e45ce6989709dfd537bec5d8472daec423b64f",
     "scripts/export-raw-events.sql": "1f23f6250863b8921464c65ea5ed125ef575c8e19dc57c1623258b70930afea9"
