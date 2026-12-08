@@ -310,8 +310,11 @@ async function stackE(admin: Pool, w1: Pool, inject: string, run: string): Promi
     if (f.booked !== "5000" || f.booked_rows !== "1")
       throw new Error("receipt fee not booked once");
     if (f.fomo_cash !== "0") throw new Error("a FOMO counterfactual touched cash");
-    if (f.ledger_rows !== "1" || f.ledger_fee !== "5000") {
-      throw new Error(`ledger fee ${f.ledger_fee ?? "none"} does not match the receipt`);
+    // This legacy receipt has no bound sizing reference. Its 5,000 native lamports
+    // belong only in fee_component; a USD cash row would fabricate a valuation.
+    // The receipt acceptance runner separately proves the valued $19.981/$0.019 path.
+    if (f.ledger_rows !== "0" || f.ledger_fee !== null) {
+      throw new Error(`unvalued native fee entered the cash ledger: ${f.ledger_fee}`);
     }
   } finally {
     await restarted.end();

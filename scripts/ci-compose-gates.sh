@@ -611,6 +611,18 @@ if test "$catch_seen" != "1"; then
 fi
 buys_notify=$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from autobuy_intent where kind = 'buy'")
 test "$buys_notify" = "$buys_before"
+# A lost LISTEN connection has already released its pool client. A later clean
+# shutdown must not release it twice or turn SIGTERM into a process failure.
+docker stop --time 10 fomo-ci-executor >/dev/null
+test "$(docker inspect -f '{{.State.ExitCode}}' fomo-ci-executor)" = "0"
+docker start fomo-ci-executor >/dev/null
+for _ in $(seq 1 20); do
+  if compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from pg_stat_activity where usename = 'fomo_exec_w1' and query ilike 'listen%'" | grep -q '^1$'; then
+    break
+  fi
+  sleep 1
+done
+test "$(compose exec -T postgres psql -U fomo -d fomo -At -c "select count(*) from pg_stat_activity where usename = 'fomo_exec_w1' and query ilike 'listen%'")" = "1"
 set +e
 docker exec fomo-ci-executor node -e 'process.kill(1, "SIGKILL")'
 set -e

@@ -74,6 +74,13 @@ pool.on("error", () => {
   notify?.();
 });
 const listener = kind === "executor" ? await pool.connect() : null;
+let listenerReleased = false;
+function releaseListener(error?: Error): void {
+  if (listener && !listenerReleased) {
+    listenerReleased = true;
+    listener.release(error);
+  }
+}
 if (listener) {
   await listener.query("listen fomo_admission");
   await listener.query("listen fomo_intent");
@@ -81,14 +88,10 @@ if (listener) {
     pendingWake = true;
     notify?.();
   });
-  let listenerReleased = false;
   listener.on("error", (error: Error) => {
     pendingWake = true;
     notify?.();
-    if (!listenerReleased) {
-      listenerReleased = true;
-      listener.release(error);
-    }
+    releaseListener(error);
   });
 }
 if (kind === "executor") {
@@ -152,7 +155,7 @@ try {
     }
   }
 } finally {
-  listener?.release();
+  releaseListener();
   await pool.end();
 }
 

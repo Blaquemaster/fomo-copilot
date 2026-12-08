@@ -21,6 +21,8 @@ remain unchanged. No production system was contacted.
 - Executor, authorizer and signer no longer inherit the shared environment file.
   Startup verifies database identity and refuses unrelated credentials. Missing
   quotes are retried at a bounded rate without accumulating abort listeners.
+- A dropped notification connection is released only once. A subsequent SIGTERM
+  exits cleanly; the prior implementation failed this actual-process check.
 
 See [receipt accounting](rel019-receipt-fees.md) for the states, units, permissions,
 configuration and remaining activation restrictions.
@@ -38,6 +40,7 @@ Node 22.23.4, npm 10.9.9, PostgreSQL 16.14, disposable local databases:
 | Migration registry                                 | Ends at `037_receipt_fee_evidence`               |
 | Receipt acceptance runner against compiled modules | Passed, including actual receipt process restart |
 | Stack-c with distinct login credentials            | Passed, including denied password impersonation  |
+| Stack-c/e positive, negative and repeated runs     | Eight cases passed with expected exit statuses   |
 | Actual executor, authorizer and signer processes   | Passed with linked quotes; submission disabled   |
 
 The first candidate push run `47752503673` passed `verify` but failed
@@ -50,7 +53,13 @@ export rehearsal. Its export role lacked schema-dump lock permissions on the fou
 new receipt tables. Those named SELECT grants are now added, while the data export
 allowlist remains unchanged. PostgreSQL lock/denied-write checks pass locally; the
 container rehearsal checks schema presence, zero exported receipt data and strict
-restore failures. The corrected candidate still requires a new CI run.
+restore failures. The legacy stack-e receipt has no bound sizing reference: its
+5,000 lamports must appear in native fee evidence, with no invented dollar cash
+row. That assertion and both injected failure cases pass locally. The separate
+receipt runner covers the fully valued $19.981 debit and $0.019 release. The
+container run `47962679309` passed that receipt acceptance and the export rehearsal,
+then failed the stale stack-e cash assertion. The corrected candidate still requires
+completed CI and retained-artifact acceptance.
 
 The local receipt runner used the SQL statements from the shipped role file; its
 psql command handling is exercised by the actual psql client in `compose-gates`.
