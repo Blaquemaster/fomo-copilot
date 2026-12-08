@@ -12,9 +12,8 @@ import {
 } from "@fomo/core";
 
 /**
- * One-hour candidate outcomes run here, inside the screener process, at the end of each pass.
- * There is no separate service. While the screener is stopped this job does not run, and due
- * rows stay pending. A failed quote is stored as missing. It is not a loss.
+ * Legacy one-hour candidate diagnostics run in the independent outcome worker.
+ * A failed quote is stored as missing. It is not a loss.
  * At most OUTCOME_QUOTES_PER_PASS Jupiter quotes are spent; the rest wait for a later pass.
  */
 export const OUTCOME_QUOTES_PER_PASS = 10;
@@ -26,6 +25,7 @@ export async function priceDueCandidates(input: {
   solPriceUsd: number | null;
   fetchImpl?: typeof fetch;
   apiKey?: string | null;
+  baseUrl?: string;
 }): Promise<{ priced: number; missing: number; waiting: number }> {
   const due = await input.store.dueCandidates(input.now, OUTCOME_QUOTES_PER_PASS);
   const waiting = Math.max(0, due.length - OUTCOME_QUOTES_PER_PASS);
@@ -36,8 +36,8 @@ export async function priceDueCandidates(input: {
   let priced = 0;
   let missing = 0;
   for (const row of due) {
-    const url = jupiterQuoteUrl(SOL_MINT, row.mint, amount);
-    if (!quoteUrlAllowed(url)) {
+    const url = jupiterQuoteUrl(SOL_MINT, row.mint, amount, input.baseUrl);
+    if (!quoteUrlAllowed(url, input.baseUrl)) {
       missing += 1;
       await input.store.saveCandidateOutcome(row.id, "missing", null, null);
       continue;
@@ -75,10 +75,15 @@ export async function priceDueCandidates(input: {
  */
 export async function priceDueObservations(input: {
   now: Date;
-  store: PhaseCStore;
+  store: Pick<
+    PhaseCStore,
+    "observationBacklog" | "dueObservations" | "claimObservation" | "saveObservation"
+  >;
   solPriceUsd: number | null;
   fetchImpl?: typeof fetch;
   apiKey?: string | null;
+  baseUrl?: string;
+  clock?: () => Date;
 }): Promise<{ priced: number; missing: number; late: number; backlog: number }> {
   const backlog = await input.store.observationBacklog(input.now);
   const due = await input.store.dueObservations(input.now, OUTCOME_QUOTES_PER_PASS);
@@ -90,13 +95,40 @@ export async function priceDueObservations(input: {
   let missing = 0;
   let late = 0;
   for (const row of due) {
-    const latenessMs = input.now.getTime() - row.dueAt.getTime();
+    const requestAt = input.clock?.() ?? new Date();
+    const latenessMs = requestAt.getTime() - row.dueAt.getTime();
     const isLate = latenessMs > EXPERIMENT_LATENESS_MS;
-    const claimToken = await input.store.claimObservation(row.mint, row.label, input.now);
+    const claimToken = await input.store.claimObservation(row.mint, row.label, requestAt);
     if (!claimToken) continue;
+    const saveResponse = async (price: number | null, outAmount: string | null = null) => {
+      const observedAt = input.clock?.() ?? new Date();
+      const afterHorizon = observedAt.getTime() - row.dueAt.getTime() > EXPERIMENT_LATENESS_MS;
+      const afterEntry =
+        row.role === "entry" &&
+        !acceptEntryObservation({
+          entryDueAt: row.dueAt,
+          observedAt,
+          valid: true,
+        }).usable;
+      const deadlineMissed = afterEntry || (row.role === "exit" && afterHorizon);
+      const saved = await input.store.saveObservation({
+        mint: row.mint,
+        label: row.label,
+        claimToken,
+        observedAt,
+        late: deadlineMissed || afterHorizon,
+        priceUsd: deadlineMissed ? null : price,
+        status: deadlineMissed ? "late" : price === null ? "missing" : "priced",
+        outAmount: deadlineMissed ? null : outAmount,
+      });
+      if (!saved) return;
+      if (deadlineMissed) late += 1;
+      else if (price === null) missing += 1;
+      else priced += 1;
+    };
     const entryGate =
       row.role === "entry"
-        ? acceptEntryObservation({ entryDueAt: row.dueAt, observedAt: input.now, valid: true })
+        ? acceptEntryObservation({ entryDueAt: row.dueAt, observedAt: requestAt, valid: true })
         : null;
     if (entryGate && !entryGate.usable) {
       late += 1;
@@ -104,7 +136,7 @@ export async function priceDueObservations(input: {
         mint: row.mint,
         label: row.label,
         claimToken,
-        observedAt: input.now,
+        observedAt: requestAt,
         late: true,
         priceUsd: null,
         status: "late",
@@ -117,7 +149,7 @@ export async function priceDueObservations(input: {
         mint: row.mint,
         label: row.label,
         claimToken,
-        observedAt: input.now,
+        observedAt: requestAt,
         late: true,
         priceUsd: null,
         status: "late",
@@ -131,84 +163,39 @@ export async function priceDueObservations(input: {
     const buyAmount = lamportsForUsd(notion, input.solPriceUsd);
     const amount = row.role === "entry" ? buyAmount : sellAmount;
     if (!amount) {
-      missing += 1;
-      await input.store.saveObservation({
-        mint: row.mint,
-        label: row.label,
-        claimToken,
-        observedAt: input.now,
-        late: isLate,
-        priceUsd: null,
-        status: "missing",
-      });
+      await saveResponse(null);
       continue;
     }
     const url =
       row.role === "entry"
-        ? jupiterQuoteUrl(SOL_MINT, row.mint, amount)
-        : jupiterQuoteUrl(row.mint, SOL_MINT, amount);
-    if (!quoteUrlAllowed(url)) {
-      missing += 1;
-      await input.store.saveObservation({
-        mint: row.mint,
-        label: row.label,
-        claimToken,
-        observedAt: input.now,
-        late: isLate,
-        priceUsd: null,
-        status: "missing",
-      });
+        ? jupiterQuoteUrl(SOL_MINT, row.mint, amount, input.baseUrl)
+        : jupiterQuoteUrl(row.mint, SOL_MINT, amount, input.baseUrl);
+    if (!quoteUrlAllowed(url, input.baseUrl)) {
+      await saveResponse(null);
       continue;
     }
+    let price: number | null = null;
+    let outAmount: string | null = null;
     try {
       const response = await fetchImpl(url, {
         headers: input.apiKey ? { "x-api-key": input.apiKey } : {},
       });
-      if (!response.ok) {
-        missing += 1;
-        await input.store.saveObservation({
-          mint: row.mint,
-          label: row.label,
-          claimToken,
-          observedAt: input.now,
-          late: isLate,
-          priceUsd: null,
-          status: "missing",
+      if (response.ok) {
+        const bid = parseJupiterQuote(await response.json(), {
+          sizeUsd: notion,
+          side: row.role === "entry" ? "buy" : "sell",
+          solPriceUsd: input.solPriceUsd,
         });
-        continue;
+        if (bid.ok) {
+          price = bid.execPriceUsd;
+          outAmount = bid.outAmount;
+        }
       }
-      const body = await response.json();
-      const bid = parseJupiterQuote(body, {
-        sizeUsd: notion,
-        side: row.role === "entry" ? "buy" : "sell",
-        solPriceUsd: input.solPriceUsd,
-      });
-      const price = bid.ok ? bid.execPriceUsd : null;
-      await input.store.saveObservation({
-        mint: row.mint,
-        label: row.label,
-        claimToken,
-        observedAt: input.now,
-        late: isLate,
-        priceUsd: price,
-        status: price === null ? "missing" : "priced",
-        outAmount: bid.ok ? bid.outAmount : null,
-      });
-      if (price === null) missing += 1;
-      else priced += 1;
-      if (isLate) late += 1;
     } catch {
-      missing += 1;
-      await input.store.saveObservation({
-        mint: row.mint,
-        label: row.label,
-        claimToken,
-        observedAt: input.now,
-        late: isLate,
-        priceUsd: null,
-        status: "missing",
-      });
+      // A failed request remains missing. Persistence errors are handled by the worker,
+      // outside this catch, so they cannot create a second observation attempt.
     }
+    await saveResponse(price, outAmount);
   }
   return { priced, missing, late, backlog: backlog.due };
 }

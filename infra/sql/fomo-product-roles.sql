@@ -149,6 +149,18 @@ GRANT EXECUTE ON FUNCTION record_entry_quotes(text, text, timestamptz, timestamp
 GRANT SELECT ON TABLE reference_quote TO fomo_screen;
 -- The entry quote step reads which runs are inside their window. It cannot write qualification.
 GRANT SELECT ON TABLE qualification TO fomo_screen;
+GRANT SELECT (id, entry_deadline) ON TABLE frozen_enrollment TO fomo_screen;
+-- Independent quote worker: observation evidence only, never cash or authorization writes.
+GRANT SELECT ON TABLE phasec_execution, phasec_observation TO fomo_screen;
+GRANT UPDATE (claimed_at, claim_token, observed_at, late, price_usd, status)
+  ON TABLE phasec_observation TO fomo_screen;
+GRANT UPDATE (entry_out_amount, entry_quoted_at, entry_quote_usd,
+              reverse_quote_usd, reverse_quoted_at, reverse_out_amount)
+  ON TABLE phasec_execution TO fomo_screen;
+GRANT UPDATE (outcome_status, outcome_price_usd, outcome_net)
+  ON TABLE phasec_candidate TO fomo_screen;
+GRANT INSERT ON TABLE phasec_quote_attempt TO fomo_screen;
+GRANT USAGE, SELECT ON SEQUENCE phasec_quote_attempt_id_seq TO fomo_screen;
 GRANT USAGE, SELECT ON SEQUENCE phasec_candidate_id_seq, phasec_alert_id_seq TO fomo_screen;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE raw_events FROM fomo_screen;
 

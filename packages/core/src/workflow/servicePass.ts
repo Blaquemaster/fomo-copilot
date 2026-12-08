@@ -1498,7 +1498,7 @@ export async function runEntryQuoteOnce(
   let recorded = 0;
   let refused = 0;
   for (const { mint } of due.rows) {
-    const quotes = await provider.entry({ mint });
+    const quotes = await provider.entry({ mint }).catch(() => null);
     if (!quotes) {
       refused += 1;
       continue;
@@ -1598,6 +1598,7 @@ export async function runFillQuoteOnce(
             a.wallet, a.output_mint, split_part(a.assets, ',', 1) as input_mint
      from risk_reservation r
      join risk_authorization a on a.intent_id = r.id and a.signature is not null
+     join frozen_enrollment e on e.id = r.id and e.entry_deadline >= clock_timestamp()
      where r.purpose = 'entry'
        and not exists (select 1 from cash_entry c where c.intent_id = r.id and c.kind = 'fill')
        and not exists (
@@ -1605,7 +1606,7 @@ export async function runFillQuoteOnce(
          where k.intent_id = r.id
            and (k.stage in ('submitted', 'ambiguous') or k.outcome = 'ambiguous')
        )
-     order by r.created_at`,
+     order by e.entry_deadline, r.id limit 10`,
   );
   let filled = 0;
   let refused = 0;
@@ -1753,13 +1754,15 @@ export async function runQuoteOnce(
       unresolved += 1;
       continue;
     }
-    const quote = await provider.quote({
-      mint: leg.mint,
-      positionId: leg.position_id,
-      legId: leg.id,
-      quantity: leg.quantity,
-      now,
-    });
+    const quote = await provider
+      .quote({
+        mint: leg.mint,
+        positionId: leg.position_id,
+        legId: leg.id,
+        quantity: leg.quantity,
+        now,
+      })
+      .catch(() => null);
     const recorded = await recordSimulatedOutcome(pool, {
       outcomeId: `outcome:${leg.id}`,
       positionId: leg.position_id,
@@ -1768,7 +1771,9 @@ export async function runQuoteOnce(
       chain: leg.chain,
       account: leg.account,
       quote,
-      now,
+      // Validate freshness after the provider has completed both quote requests.
+      // A pass-start timestamp precedes a valid response and can reject every exit.
+      now: new Date(),
     });
     if ("outcomeId" in recorded) created += 1;
     else unresolved += 1;

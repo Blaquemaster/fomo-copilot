@@ -450,3 +450,4 @@ export {
 export type { PhaseCStore } from "./phasec/store.js";
 export { etDay, etDayRange, etWeekStart, inQuietHours, nextEtMidnight } from "./phasec/time.js";
 export { jsonRpcReceiptFees, runReceiptFeesOnce } from "./execution/receiptFees.js";
+export { quoteProviderFromEnv } from "./workflow/jupiterQuote.js";

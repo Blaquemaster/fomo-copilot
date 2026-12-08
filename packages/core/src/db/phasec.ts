@@ -3,7 +3,12 @@ import pg from "pg";
 import { scheduleObservations, type CandidateLogRow } from "../phasec/outcomes.js";
 import { POLICY_VERSION } from "../phasec/policy.js";
 import { quoteProviderFromEnv } from "../workflow/jupiterQuote.js";
-import { runEntryQuoteOnce, runFillQuoteOnce, runQuoteOnce } from "../workflow/servicePass.js";
+import {
+  runEntryQuoteOnce,
+  runFillQuoteOnce,
+  runQuoteOnce,
+  type ExitQuoteProvider,
+} from "../workflow/servicePass.js";
 import { enrollmentId } from "../phasec/review3.js";
 import type {
   PassCoin,
@@ -35,7 +40,10 @@ export const TOP10_METHOD = "wallets_v3";
 const DEFAULT_SLOTS_PER_SEC = 4.65;
 
 export class PhaseCRepository implements PhaseCStore {
-  constructor(private readonly pool: pg.Pool) {}
+  constructor(
+    private readonly pool: pg.Pool,
+    private readonly executionQuotes?: ExitQuoteProvider,
+  ) {}
 
   async protocol(): Promise<{ fingerprint: string; body: string; registeredAt: Date } | null> {
     const result = await this.pool.query<{
@@ -510,14 +518,14 @@ export class PhaseCRepository implements PhaseCStore {
   }
 
   async recordQuotedExits(at: Date): Promise<void> {
-    const provider = quoteProviderFromEnv(process.env);
-    await runEntryQuoteOnce(this.pool, provider, at);
+    const provider = this.executionQuotes ?? quoteProviderFromEnv(process.env);
     await runFillQuoteOnce(this.pool, provider, at);
     await runQuoteOnce(this.pool, provider, at, {
       domain: "simulated:primary",
       chain: "solana",
       account: "quote",
     });
+    await runEntryQuoteOnce(this.pool, provider, new Date());
   }
 
   async insertCandidates(rows: readonly CandidateLogRow[], at: Date): Promise<void> {

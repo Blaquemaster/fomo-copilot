@@ -151,6 +151,7 @@ describe("jupiter quote adapter", () => {
     expect(sold?.proceeds).toBeCloseTo(0.375, 9);
     expect(sold?.fee).toBe(0);
     expect(sold?.quantity).toBe(995_000);
+    expect((sold?.observedAt.getTime() ?? 0) >= now.getTime() + 29_000).toBe(true);
     expect(sold?.modelVersion).toContain("unit=usd");
     expect(sold?.modelVersion).toContain("threshold_lamports=2400000");
     // No USD price for the lamports: no outcome rather than a guessed one.

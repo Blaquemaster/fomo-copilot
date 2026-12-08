@@ -15,7 +15,7 @@ describe("stopped state survives a workflow revert", () => {
     expect(source("apps/screener/src/main.ts")).toContain("serviceEnabled(env.PAPER_ENABLED)");
     expect(source("apps/alerter/src/main.ts")).toContain("serviceEnabled(env.ALERTS_ENABLED)");
     expect(source("apps/screener/src/outcomeWorker.ts")).toContain(
-      "serviceEnabled(env.OUTCOMES_ENABLED)",
+      'serviceEnabled(process.env["OUTCOMES_ENABLED"])',
     );
     expect(source("apps/screener/src/shadowWorker.ts")).toContain(
       "serviceEnabled(env.SHADOW_ENABLED)",

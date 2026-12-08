@@ -18,7 +18,7 @@ describe("execution credential boundaries", () => {
     ).not.toThrow();
   });
   it("refuses inherited admin, sibling database and private-key material", () => {
-    for (const service of ["executor", "authorizer", "signer"] as const) {
+    for (const service of ["executor", "authorizer", "signer", "outcomes"] as const) {
       for (const name of [
         "POSTGRES_PASSWORD",
         "INGEST_ROLE_PASSWORD",
@@ -38,5 +38,10 @@ describe("execution credential boundaries", () => {
     expect(() => assertCredentialBoundary("authorizer", { SIGNER_TOKEN: "secret-marker" })).toThrow(
       "unrelated credentials",
     );
+    for (const key of ["SIGNER_TOKEN", "AUTHORIZER_TOKEN", "TELEGRAM_BOT_TOKEN"]) {
+      expect(() => assertCredentialBoundary("outcomes", { [key]: "secret-marker" })).toThrow(
+        "unrelated credentials",
+      );
+    }
   });
 });

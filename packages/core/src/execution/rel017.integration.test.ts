@@ -382,14 +382,37 @@ describe.skipIf(!databaseUrl)("rel017 executor forgeries and the quote-backed fi
     expect(quote.rows[0]?.persisted).toBeInstanceOf(Date);
     // The service path: only the signed, certain entry without a fill gets one.
     await entry(box.db, { id: "ent-d", mint: "MintD", signed: true, minOut: 100 });
-    expect(await runFillQuoteOnce(box.screen, fixtureExitQuoteProvider(), new Date())).toEqual({
+    await box.db.query(
+      `insert into frozen_enrollment
+         (id, mint, arm, stage, t0, entry_due, entry_deadline, list_version, policy_version, enrolled)
+       values ('ent-d', 'MintD', 'wallet', 'post_graduation',
+               clock_timestamp() - interval '190 seconds',
+               clock_timestamp() - interval '10 seconds',
+               clock_timestamp() + interval '50 seconds', 'v3', '2026-11-28.3', true)`,
+    );
+    // Expired and unqualified entries must not keep consuming provider requests.
+    await entry(box.db, { id: "ent-no-enrollment", mint: "MintUnknown", signed: true, minOut: 1 });
+    await box.db.query(
+      "update risk_authorization set signature = 'sig-expired' where intent_id = 'ent-late'",
+    );
+    const fixture = fixtureExitQuoteProvider();
+    const requests: string[] = [];
+    const provider = {
+      ...fixture,
+      async fill(input: Parameters<NonNullable<typeof fixture.fill>>[0]) {
+        requests.push(input.intentId);
+        return fixture.fill!(input);
+      },
+    };
+    expect(await runFillQuoteOnce(box.screen, provider, new Date())).toEqual({
       filled: 1,
       refused: 0,
     });
-    expect(await runFillQuoteOnce(box.screen, fixtureExitQuoteProvider(), new Date())).toEqual({
+    expect(await runFillQuoteOnce(box.screen, provider, new Date())).toEqual({
       filled: 0,
       refused: 0,
     });
+    expect(requests).toEqual(["ent-d"]);
     const quantity = await box.db.query<{ quantity: number; out_amount: number }>(
       `select p.quantity::float as quantity, q.out_amount::float as out_amount
        from owner_position p
