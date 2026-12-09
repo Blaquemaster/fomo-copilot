@@ -68,6 +68,8 @@ export interface CandidateLogRow {
   duringPause: boolean;
   alertPriceUsd: number | null;
   outcomeDueAt: Date;
+  /** Observed screening inputs, including nulls, for passes and rejected/unknown decisions. */
+  facts?: Record<string, unknown>;
   /** Same quote plan for a wallet, its control, and the pre-screen benchmark. */
   execution?: {
     enrolledAt: Date;
@@ -119,6 +121,13 @@ export function buildCandidateLog(input: {
       alertPriceUsd: price,
       outcomeDueAt: due,
       duringPause: input.paused,
+      facts: {
+        ...coin,
+        screenRules: { ...input.rules },
+        screenVerdict: screen.verdict,
+        hardFailures: screen.hard,
+        warnings: screen.warnings,
+      },
     };
     if (screen.verdict === "fail") {
       rows.push({
@@ -210,6 +219,7 @@ export function buildCandidateLog(input: {
       duringPause: input.paused,
       alertPriceUsd: input.prices.get(coin.mint) ?? null,
       outcomeDueAt: due,
+      facts: { ...coin, screenVerdict: "not_applied" },
     });
   }
   return rows;

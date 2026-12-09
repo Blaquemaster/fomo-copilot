@@ -266,7 +266,8 @@ export async function runExecutorOnce(
   }>(
     `select q.mint, q.run_id, q.run_id as signature, q.qualified_at as received_at, c.stage
      from qualification q
-     join phasec_candidate c on c.mint = q.mint
+     join phasec_candidate c on c.mint = q.mint and c.is_admission
+       and (q.candidate_id is null or q.candidate_id = c.id)
      where c.verdict = 'pass'
        and c.recorded_only = false
        and q.chain = $4
@@ -1320,14 +1321,14 @@ export async function admitQualifiedCandidate(
     `insert into phasec_candidate
        (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
      values ($1,$2,'post_graduation','wallet','pass','admitted',false,false,$1)
-     on conflict (mint) do nothing
+     on conflict (mint) where is_admission do nothing
      returning id::text`,
     [input.at, input.mint],
   );
   const id = inserted.rows[0]?.id;
   if (id) return id;
   const existing = await pool.query<{ id: string }>(
-    "select id::text from phasec_candidate where mint = $1",
+    "select id::text from phasec_candidate where mint = $1 and is_admission",
     [input.mint],
   );
   return existing.rows[0]?.id ?? "";
@@ -1338,7 +1339,7 @@ export async function openEntryRun(
   mint: string,
 ): Promise<{ runId: string; t0: Date; deadline: Date }> {
   const candidate = await pool.query<{ id: string }>(
-    "select id::text from phasec_candidate where mint = $1",
+    "select id::text from phasec_candidate where mint = $1 and is_admission",
     [mint],
   );
   const candidateId = candidate.rows[0]?.id;
@@ -1478,7 +1479,8 @@ export async function runEntryQuoteOnce(
   const due = await pool.query<{ mint: string }>(
     `select distinct q.mint
      from qualification q
-     join phasec_candidate c on c.mint = q.mint and c.verdict = 'pass' and c.recorded_only = false
+     join phasec_candidate c on c.mint = q.mint and c.is_admission
+       and (q.candidate_id is null or q.candidate_id = c.id) and c.verdict = 'pass' and c.recorded_only = false
      where q.chain = 'solana'
        and q.qualified_at + interval '170 seconds' <= $1
        and q.qualified_at + make_interval(secs => $2::double precision / 1000) > $1
@@ -2247,10 +2249,10 @@ export async function recordUnknownScreen(pool: pg.Pool, now: Date): Promise<str
   );
   await pool.query(
     `insert into phasec_candidate
-       (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at)
+       (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause, outcome_due_at, is_admission)
      values
-       ($1,'pause-opportunity','post_graduation','wallet','pass','during_pause',true,true,$1),
-       ($1,'pause-control','post_graduation','screen_no_wallet','pass','during_pause',true,true,$1)`,
+       ($1,'pause-opportunity','post_graduation','wallet','pass','during_pause',true,true,$1,false),
+       ($1,'pause-control','post_graduation','screen_no_wallet','pass','during_pause',true,true,$1,false)`,
     [now],
   );
   const kept = await pool.query<{ n: string }>(

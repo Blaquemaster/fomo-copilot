@@ -534,18 +534,34 @@ export class PhaseCRepository implements PhaseCStore {
     try {
       await client.query("begin");
       for (const row of rows) {
+        const body = JSON.stringify({ ...row, decidedAt: at.toISOString() });
+        const history = await client.query<{ id: string }>(
+          `with source as (
+             select 'decision:'||encode(sha256(convert_to($1::jsonb::text,'UTF8')),'hex') as id
+           ), saved as (
+             insert into phasec_screen_decision
+               (id,mint,stage,decided_at,verdict,group_name,body,source)
+             select source.id,$2,$3,$4,$5,$6,$1::jsonb,'screen' from source
+             on conflict(id) do nothing
+           ) select id from source`,
+          [body, row.mint, row.stage, at.toISOString(), row.verdict, row.group],
+        );
+        // Non-selected decisions retain their diagnostic outcome row but cannot consume a
+        // future admission slot. A selected control keeps its arm on later wallet buys.
+        const isAdmission = !!row.execution || (row.verdict === "pass" && !row.recordedOnly);
         const inserted = await client.query<{ id: string }>(
           `insert into phasec_candidate
             (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause,
-             alert_price_usd, outcome_due_at, outcome_status, decision_facts, ingest_gap)
+             alert_price_usd, outcome_due_at, outcome_status, decision_facts, ingest_gap,
+             is_admission, decision_id)
            values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'pending',$11,
              exists (
                select 1 from ingest_backfill b
                where b.unrecovered
                  and b.observed_at <= $1::timestamptz
                  and b.observed_at >= $1::timestamptz - interval '6 hours'
-             ))
-           on conflict (mint) do nothing
+             ),$12,$13)
+           on conflict do nothing
            returning id::text`,
           [
             at.toISOString(),
@@ -558,14 +574,18 @@ export class PhaseCRepository implements PhaseCStore {
             row.duringPause,
             row.alertPriceUsd,
             row.outcomeDueAt.toISOString(),
-            row.execution ? JSON.stringify(row.execution.facts) : null,
+            row.facts || row.execution
+              ? JSON.stringify({ ...row.facts, ...row.execution?.facts })
+              : null,
+            isAdmission,
+            history.rows[0]?.id,
           ],
         );
         const id = inserted.rows[0]?.id;
         // An existing mint belongs to its original decision. A later payload must not
         // attach its plan or clocks to an unrelated earlier WATCH/control record.
         if (!id) continue;
-        if (row.verdict === "pass" && !row.recordedOnly) {
+        if (isAdmission && row.verdict === "pass" && !row.recordedOnly) {
           await client.query("select qualify_run($1, 'solana', $2, $3::timestamptz, $4, $5)", [
             `exec:candidate:${id}`,
             row.mint,

@@ -1,6 +1,7 @@
 import pg from "pg";
 import { migrateReceiptFees } from "./receiptFees.js";
 import { migrateQuoteBudget } from "./quoteBudget.js";
+import { migrateScreenDecisions } from "./screenDecisions.js";
 
 import {
   planCandidateWrites,
@@ -587,7 +588,13 @@ create index if not exists phasec_candidate_due_idx
   on phasec_candidate (outcome_due_at) where outcome_status = 'pending';
 alter table phasec_candidate add column if not exists ingest_gap boolean not null default false;
 alter table phasec_candidate add column if not exists decision_facts jsonb;
-create unique index if not exists phasec_candidate_mint_idx on phasec_candidate (mint);
+alter table phasec_candidate add column if not exists is_admission boolean not null default true;
+-- Before 039 this is the legacy identity. Never recreate it over retained decision history.
+do $$ begin
+  if not exists(select 1 from schema_migrations where id='039_screen_decisions') then
+    create unique index if not exists phasec_candidate_mint_idx on phasec_candidate(mint);
+  end if;
+end $$;
 
 create table if not exists phasec_config_history (
   fingerprint text primary key,
@@ -953,7 +960,7 @@ drop trigger if exists fomo_admission_notify on phasec_candidate;
 create trigger fomo_admission_notify
 after insert on phasec_candidate
 for each row
-when (new.verdict = 'pass' and new.recorded_only = false)
+when (new.is_admission and new.verdict = 'pass' and new.recorded_only = false)
 execute function fomo_notify_admission();
 create or replace function fomo_notify_intent() returns trigger
 language plpgsql set search_path = pg_catalog, public, pg_temp as $$
@@ -1565,7 +1572,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
       language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
       begin
         -- An admitted pass is a qualifying decision. qualify_run records that T0 once.
-        if new.verdict = 'pass' and new.recorded_only = false then
+        if new.is_admission and new.verdict = 'pass' and new.recorded_only = false then
           perform qualify_run(
             'exec:candidate:' || new.id::text,
             'solana',
@@ -1659,6 +1666,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         (run_id, chain, mint, qualified_at, candidate_id, policy_version, stage, list_version)
       select 'exec:candidate:' || id::text, 'solana', mint, pass_at, id, '2026-11-28.3', stage, 'v3'
       from phasec_candidate
+      where is_admission and verdict='pass' and not recorded_only
       on conflict (run_id, chain, mint) do nothing
     `);
     await client.query("drop trigger if exists freeze_enrollment_t0 on frozen_enrollment");
@@ -1795,7 +1803,7 @@ export async function migrate(pool: pg.Pool): Promise<void> {
         from phasec_candidate c
         join qualification q
           on q.run_id = 'exec:candidate:' || c.id::text and q.mint = c.mint and q.chain = 'solana'
-        where c.mint = p_mint;
+        where c.mint = p_mint and c.is_admission;
         if cid is null or qualified is null then
           raise exception 'qualification required for %', p_mint using errcode = '42501';
         end if;
@@ -3145,6 +3153,11 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     await client.query(
       "insert into schema_migrations (id) values ($1) on conflict (id) do nothing",
       ["038_outcome_quote_budget"],
+    );
+    await migrateScreenDecisions(client);
+    await client.query(
+      "insert into schema_migrations (id) values ($1) on conflict (id) do nothing",
+      ["039_screen_decisions"],
     );
     // Every function this migration owns resolves names in pg_catalog, then public, and only
     // then pg_temp. Without pg_temp last, a caller's temporary table named like a real one is

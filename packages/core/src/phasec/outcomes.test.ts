@@ -51,6 +51,32 @@ function coin(
 }
 
 describe("candidate log", () => {
+  it("keeps the inputs behind WATCH and FAIL, including unknowns distinct from zeros", () => {
+    const rows = buildCandidateLog({
+      now: new Date("2026-11-19T16:30:00.000Z"),
+      rules,
+      paused: false,
+      entries: [],
+      prices: new Map(),
+      coins: [
+        coin("missing", { entryQuoteImpactPct: null, creatorSells: 0, xMentions: null }),
+        coin("blocked", { mintAuthorityActive: true }),
+      ],
+    });
+    expect(rows[0]?.facts).toMatchObject({
+      screenVerdict: "watch",
+      screenRules: { entryImpactPctAbove: 10 },
+      entryQuoteImpactPct: null,
+      creatorSells: 0,
+      xMentions: null,
+    });
+    expect(rows[1]?.facts).toMatchObject({
+      screenVerdict: "fail",
+      mintAuthorityActive: true,
+    });
+    expect(rows[1]?.facts?.["hardFailures"]).not.toEqual([]);
+  });
+
   it("records fails, watches, no-wallet trench coins, and pause hypotheticals", () => {
     const now = new Date("2026-11-19T16:30:00.000Z");
     const rows = buildCandidateLog({
