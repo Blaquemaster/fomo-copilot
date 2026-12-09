@@ -41,8 +41,15 @@ export async function runOutcomeSchedule(input: {
 export function boundedQuoteFetch(
   signal: AbortSignal,
   request: typeof fetch = fetch,
+  reserve?: () => Promise<boolean>,
 ): typeof fetch {
   return async (input, init) => {
+    signal.throwIfAborted();
+    init?.signal?.throwIfAborted();
+    // A failed/denied reservation never reaches the network; retries reserve again.
+    if (reserve && !(await reserve())) throw new Error("quote collection budget refused");
+    signal.throwIfAborted();
+    init?.signal?.throwIfAborted();
     const signals = [signal, AbortSignal.timeout(10_000)];
     if (init?.signal) signals.push(init.signal);
     return request(input, {

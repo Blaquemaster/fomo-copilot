@@ -5,6 +5,8 @@ import {
   PhaseCRepository,
   quoteProviderFromEnv,
   serviceEnabled,
+  outcomeQuoteLimits,
+  reserveOutcomeQuote,
 } from "@fomo/core";
 import type { PoolClient } from "pg";
 
@@ -26,7 +28,25 @@ process.once("SIGINT", () => stop.abort());
 process.once("SIGTERM", () => stop.abort());
 const pool = createPool(databaseUrl);
 pool.on("error", () => stop.abort());
-const fetchImpl = boundedQuoteFetch(stop.signal);
+const quoteLimits = outcomeQuoteLimits(process.env);
+let budgetState = "";
+const fetchImpl = boundedQuoteFetch(stop.signal, fetch, async () => {
+  try {
+    const budget = await reserveOutcomeQuote(pool, quoteLimits);
+    const state = budget.reason ?? "available";
+    if (state !== budgetState) {
+      budgetState = state;
+      process.stdout.write(`${JSON.stringify({ service: "outcomes", budget, submit: false })}\n`);
+    }
+    return budget.allowed;
+  } catch {
+    if (budgetState !== "unavailable") {
+      budgetState = "unavailable";
+      process.stderr.write("outcomes quote budget unavailable; no request sent\n");
+    }
+    return false;
+  }
+});
 const apiKey = process.env["JUPITER_API_KEY"] ?? null;
 const baseUrl = process.env["JUPITER_QUOTE_BASE"];
 const provider = quoteProviderFromEnv(process.env, { fetchImpl, baseUrl, apiKey });
@@ -56,6 +76,9 @@ try {
       await store.recordQuotedExits(new Date());
     },
     horizons: async () => {
+      const at = new Date();
+      const pending = await store.observationBacklog(at);
+      if (pending.due === 0 && (await store.dueCandidates(at, 1)).length === 0) return;
       const sol = await fetchSolPriceUsd({ apiKey, fetchImpl, baseUrl });
       if (stop.signal.aborted) return;
       const horizons = await priceDueObservations({
