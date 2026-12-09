@@ -11,6 +11,7 @@ No production system has been contacted during the Codex handoff work.
 | #85      | `56423bd`   | Receipt-fee writer, fee-reserve release, distinct-quote exposure race, credential boundaries and executor disconnect handling. CI `47964052422`, artifact `16125211641`; 483 tests.                          |
 | #86      | `db8ade4`   | Independent quote worker, response-time checks, deadline enforcement, single-worker ownership and process restart. CI `48063124684`, artifact `16169401413`; 489 tests; 1,044 packaged files matched source. |
 | #87      | `8399ab4`   | Durable request budget, retry accounting, no idle polling, no requests on budget failure. CI `48203215880`, artifact `16236279354`; 497 tests; 1,060 packaged files matched source.                          |
+| #88      | `08a89e1`   | Atomic admission batches, rollback, retries, restart and frozen plans. CI `48284176822`, artifact `16274052265`; 497 tests; 1,060 packaged files matched source.                                             |
 
 These candidates have scoped acceptance evidence. They are not full-product release approvals.
 All remain unmerged, unpublished and undeployed. No live key, funding, trading or paid service
@@ -18,16 +19,17 @@ is authorized. The deploy job stays disabled.
 
 ## Active work
 
-The admission-record change makes candidate/qualification/observation writes atomic and tests
-the actual repository path under the shipped screening role. Its local fault/retry/restart
-acceptance passes. Its new retained image and CI evidence must be recorded separately.
+The next change separates screening history from selected admissions, allowing WATCH-to-PASS
+without overwriting the earlier record or changing an existing control. It adds migration 039,
+preserves legacy records, and tests the actual repository under the shipped screening role.
+Its new retained image and CI evidence must be recorded separately.
 
 ## Remaining completion work, in dependency order
 
-1. **Decision history and enrollment.** `phasec_candidate` is unique by mint. The first WATCH,
-   rejection or skip can suppress later valid screening. Preserve every decision, freeze primary
-   enrollment and control membership once, and distinguish subsequent product runs. A later
-   payload must not overwrite a prior decision or inherit its clock.
+1. **Experiment enrollment.** Complete explicit experiment run identity, durable matched-pair
+   records and controls in the outcome evaluator. Keep primary membership frozen while allowing
+   separately identified subsequent product runs. The decision-history change addresses early
+   WATCH/skip suppression; it does not complete this wider integration.
 2. **Screening runtime.** `apps/screener/src/main.ts` still loads the shared environment and calls
    `migrate`. Its permissions do not cover the entire cycle. Give it a dedicated restricted
    startup and test actual collection-to-admission behavior. Reconcile its legacy FOMO paper

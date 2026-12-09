@@ -106,6 +106,8 @@ DECLARE
     -- Schema-only coverage for migration 038; request events are not in the data allowlist.
     'outcome_quote_day',
     'outcome_quote_request',
+    -- Schema only; expanding the data export requires its own scoped approval.
+    'phasec_screen_decision',
     'workflow_step',
     'diagnostic_spend',
     'diagnostic_spend_event'

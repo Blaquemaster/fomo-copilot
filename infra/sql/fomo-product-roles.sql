@@ -135,6 +135,9 @@ REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE
 -- fomo_screen writes admissions. It does not write raw events.
 GRANT SELECT ON TABLE raw_events, pump_trade, wallet_fill, tracked_wallet, ingest_backfill TO fomo_screen;
 GRANT SELECT, INSERT ON TABLE phasec_candidate, phasec_alert TO fomo_screen;
+GRANT SELECT, INSERT ON TABLE phasec_screen_decision TO fomo_screen;
+GRANT SELECT ON TABLE phasec_screen_decision TO fomo_report;
+REVOKE UPDATE, DELETE, TRUNCATE ON TABLE phasec_screen_decision FROM fomo_screen, fomo_exec, fomo_report;
 GRANT EXECUTE ON FUNCTION qualify_run(text, text, text, timestamptz, text, text) TO fomo_screen;
 GRANT EXECUTE ON FUNCTION create_simulated_outcome(text, text, text, double precision, text, text, text, double precision, double precision, timestamptz, timestamptz, text, text, timestamptz) TO fomo_screen;
 GRANT SELECT ON TABLE exit_leg TO fomo_screen;
