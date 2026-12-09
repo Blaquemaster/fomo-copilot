@@ -1,5 +1,5 @@
 {
-  "revision": "dcd38f2afca01e40e0dd8c2464f5e2bbfbcbe567",
+  "revision": "530c755de3585f83662ab29320b5728c0206318c",
   "files": {
     "infra/docker-compose.yml": "8cd9c90cadab45b30c573002702c9a22379c4b67b24128e3a131f3ba3cdeb046",
     ".github/workflows/deploy.yml": "cea630ca2f69a24cf373e3570fe9261b8fc9455f1a25bb17496e9a5e25c47745",
@@ -26,8 +26,8 @@
     "scripts/check-merged-tree.sh": "8170b1b0998fc9deb66e6f86a8e02940d654b396bb00bec9eb3b948c8d6c11d0",
     "infra/sql/fomo-shadow-diagnostic.sql": "a61f128dc9534de4bd52c33c02cf5a6a77a6a92695c6ee2e227454831c454328",
     "infra/refused-digests.txt": "65c3baf30121779e7da3f0cd3faec541ca08f954a3ae292c0b934a455fd80b22",
-    "infra/sql/fomo-product-roles.sql": "a6d79d403cb94d03de2509e4de263341bc26a66dec8266107accf99c2c410b63",
-    "infra/sql/fomo-export-role.sql": "b0d81791dac54a0a1b0dae17106a104e493c132849f5a8e9bc36103782396804",
+    "infra/sql/fomo-product-roles.sql": "2dd790c922813aaeab21b472cbe59507e2c5e2a819fc33fec61da7d874bfe786",
+    "infra/sql/fomo-export-role.sql": "8ca01deccc24b0761b8db1c08fea33e502ee5261a551c8cf819335e5cc9151a7",
     "infra/sql/fomo-export-role-remove.sql": "0eacf76b557e5c56f028155204e45ce6989709dfd537bec5d8472daec423b64f",
     "scripts/export-raw-events.sql": "1f23f6250863b8921464c65ea5ed125ef575c8e19dc57c1623258b70930afea9"
   }
