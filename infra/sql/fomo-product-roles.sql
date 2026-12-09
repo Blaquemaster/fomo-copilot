@@ -150,6 +150,8 @@ GRANT SELECT ON TABLE reference_quote TO fomo_screen;
 -- The entry quote step reads which runs are inside their window. It cannot write qualification.
 GRANT SELECT ON TABLE qualification TO fomo_screen;
 GRANT SELECT (id, entry_deadline) ON TABLE frozen_enrollment TO fomo_screen;
+GRANT EXECUTE ON FUNCTION reserve_outcome_quote(integer, integer) TO fomo_screen;
+GRANT SELECT ON TABLE outcome_quote_day, outcome_quote_request TO fomo_report;
 -- Independent quote worker: observation evidence only, never cash or authorization writes.
 GRANT SELECT ON TABLE phasec_execution, phasec_observation TO fomo_screen;
 GRANT UPDATE (claimed_at, claim_token, observed_at, late, price_usd, status)

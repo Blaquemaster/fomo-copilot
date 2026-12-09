@@ -103,6 +103,9 @@ DECLARE
     'receipt_fee_revision',
     'modeled_entry_fee',
     'entry_cash_settlement',
+    -- Schema-only coverage for migration 038; request events are not in the data allowlist.
+    'outcome_quote_day',
+    'outcome_quote_request',
     'workflow_step',
     'diagnostic_spend',
     'diagnostic_spend_event'

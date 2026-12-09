@@ -65,4 +65,46 @@ describe("independent outcome schedules", () => {
     await first;
     expect(request).toHaveBeenCalledTimes(1);
   });
+
+  it("sends nothing when the durable allowance is denied or unavailable", async () => {
+    const request = vi.fn<typeof fetch>();
+    const reserve = vi
+      .fn<() => Promise<boolean>>()
+      .mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error("budget database unavailable"));
+    const fetchQuote = boundedQuoteFetch(new AbortController().signal, request, reserve);
+    await expect(fetchQuote("https://api.jup.ag/swap/v1/quote")).rejects.toThrow("budget refused");
+    await expect(fetchQuote("https://api.jup.ag/swap/v1/quote")).rejects.toThrow(
+      "database unavailable",
+    );
+    expect(request).not.toHaveBeenCalled();
+    expect(reserve).toHaveBeenCalledTimes(2);
+  });
+
+  it("reserves each transmission including a retry after a provider error", async () => {
+    const request = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response("rate limited", { status: 429 }))
+      .mockRejectedValueOnce(new Error("connection lost"));
+    const reserve = vi.fn(async () => true);
+    const fetchQuote = boundedQuoteFetch(new AbortController().signal, request, reserve);
+    expect((await fetchQuote("https://api.jup.ag/swap/v1/quote")).status).toBe(429);
+    await expect(fetchQuote("https://api.jup.ag/swap/v1/quote")).rejects.toThrow("connection lost");
+    expect(reserve).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not transmit if shutdown happens while reserving a request", async () => {
+    const stop = new AbortController();
+    const request = vi.fn<typeof fetch>();
+    const reserve = vi.fn(async () => {
+      stop.abort();
+      return true;
+    });
+    const fetchQuote = boundedQuoteFetch(stop.signal, request, reserve);
+    await expect(fetchQuote("https://api.jup.ag/swap/v1/quote")).rejects.toThrow();
+    await expect(fetchQuote("https://api.jup.ag/swap/v1/quote")).rejects.toThrow();
+    expect(reserve).toHaveBeenCalledTimes(1);
+    expect(request).not.toHaveBeenCalled();
+  });
 });
