@@ -57,7 +57,10 @@ describe.skipIf(!url)("durable outcome quote allowance", () => {
     await screen?.end();
     await untrusted?.end();
     await db?.end();
-    await admin.query(`drop database if exists ${database} with (force)`);
+    // Pool.end resolves before every backend has processed its close message.
+    // Let normal DROP wait for those closes; FORCE can emit an unhandled FATAL
+    // to a client that is still shutting down and hide a genuinely leaked client.
+    await admin.query(`drop database if exists ${database}`);
     await admin.query(`drop role if exists ${collector}, ${stranger}`);
     await admin.end();
   }, 120_000);

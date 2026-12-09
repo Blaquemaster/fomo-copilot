@@ -529,93 +529,107 @@ export class PhaseCRepository implements PhaseCStore {
   }
 
   async insertCandidates(rows: readonly CandidateLogRow[], at: Date): Promise<void> {
-    for (const row of rows) {
-      const inserted = await this.pool.query<{ id: string }>(
-        `insert into phasec_candidate
-          (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause,
-           alert_price_usd, outcome_due_at, outcome_status, decision_facts, ingest_gap)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'pending',$11,
-           exists (
-             select 1 from ingest_backfill b
-             where b.unrecovered
-               and b.observed_at <= $1::timestamptz
-               and b.observed_at >= $1::timestamptz - interval '6 hours'
-           ))
-         on conflict (mint) do nothing
-         returning id::text`,
-        [
-          at.toISOString(),
-          row.mint,
-          row.stage,
-          row.group,
-          row.verdict,
-          row.reason,
-          row.recordedOnly,
-          row.duringPause,
-          row.alertPriceUsd,
-          row.outcomeDueAt.toISOString(),
-          row.execution ? JSON.stringify(row.execution.facts) : null,
-        ],
-      );
-      const id = inserted.rows[0]?.id;
-      if (id && row.verdict === "pass" && !row.recordedOnly) {
-        await this.pool.query("select qualify_run($1, 'solana', $2, $3::timestamptz, $4, $5)", [
-          `exec:candidate:${id}`,
-          row.mint,
-          at.toISOString(),
-          POLICY_VERSION,
-          row.stage,
-        ]);
-      }
-      if (!row.execution) continue;
-      const execution = row.execution;
-      await this.pool.query(
-        `insert into phasec_execution
-          (mint, group_name, enrolled_at, entry_at, event_at, venue, intended_spend_usd, route,
-           fee_high_usd, fee_low_usd, acquired_qty_high, acquired_qty_low, entry_quote_usd,
-           decision_latency_ms,           decision_facts, enrollment_id, run_id, process_instance_id, entry_due_at, latest_entry_at)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,null,$17,$4,$18)
-         on conflict (mint) do nothing`,
-        [
-          row.mint,
-          row.group,
-          execution.enrolledAt.toISOString(),
-          execution.entryAt.toISOString(),
-          execution.eventAt?.toISOString() ?? null,
-          execution.venue,
-          execution.intendedSpendUsd,
-          execution.route,
-          execution.feeHighUsd,
-          execution.feeLowUsd,
-          execution.acquiredQtyHigh,
-          execution.acquiredQtyLow,
-          execution.entryQuoteUsd,
-          execution.decisionLatencyMs,
-          JSON.stringify(execution.facts),
-          enrollmentId(row.mint, execution.enrolledAt),
-          crypto.randomUUID(),
-          new Date(execution.entryAt.getTime() + 60_000).toISOString(),
-        ],
-      );
-      const observations = [
-        { label: "entry_high", role: "entry", dueAt: execution.entryAt },
-        { label: "entry_low", role: "entry", dueAt: execution.entryAt },
-        { label: "reverse_high", role: "reverse", dueAt: execution.entryAt },
-        { label: "reverse_low", role: "reverse", dueAt: execution.entryAt },
-        ...scheduleObservations(execution.entryAt).map((item) => ({
-          label: item.label,
-          role: item.role,
-          dueAt: item.dueAt,
-        })),
-      ];
-      for (const item of observations) {
-        await this.pool.query(
-          `insert into phasec_observation (mint, label, role, due_at)
-           values ($1,$2,$3,$4)
-           on conflict (mint, label) do nothing`,
-          [row.mint, item.label, item.role, item.dueAt.toISOString()],
+    if (rows.length === 0) return;
+    const client = await this.pool.connect();
+    try {
+      await client.query("begin");
+      for (const row of rows) {
+        const inserted = await client.query<{ id: string }>(
+          `insert into phasec_candidate
+            (pass_at, mint, stage, group_name, verdict, reason, recorded_only, during_pause,
+             alert_price_usd, outcome_due_at, outcome_status, decision_facts, ingest_gap)
+           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'pending',$11,
+             exists (
+               select 1 from ingest_backfill b
+               where b.unrecovered
+                 and b.observed_at <= $1::timestamptz
+                 and b.observed_at >= $1::timestamptz - interval '6 hours'
+             ))
+           on conflict (mint) do nothing
+           returning id::text`,
+          [
+            at.toISOString(),
+            row.mint,
+            row.stage,
+            row.group,
+            row.verdict,
+            row.reason,
+            row.recordedOnly,
+            row.duringPause,
+            row.alertPriceUsd,
+            row.outcomeDueAt.toISOString(),
+            row.execution ? JSON.stringify(row.execution.facts) : null,
+          ],
         );
+        const id = inserted.rows[0]?.id;
+        // An existing mint belongs to its original decision. A later payload must not
+        // attach its plan or clocks to an unrelated earlier WATCH/control record.
+        if (!id) continue;
+        if (row.verdict === "pass" && !row.recordedOnly) {
+          await client.query("select qualify_run($1, 'solana', $2, $3::timestamptz, $4, $5)", [
+            `exec:candidate:${id}`,
+            row.mint,
+            at.toISOString(),
+            POLICY_VERSION,
+            row.stage,
+          ]);
+        }
+        if (!row.execution) continue;
+        const execution = row.execution;
+        await client.query(
+          `insert into phasec_execution
+            (mint, group_name, enrolled_at, entry_at, event_at, venue, intended_spend_usd, route,
+             fee_high_usd, fee_low_usd, acquired_qty_high, acquired_qty_low, entry_quote_usd,
+             decision_latency_ms,           decision_facts, enrollment_id, run_id, process_instance_id, entry_due_at, latest_entry_at)
+           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,null,$17,$4,$18)
+           on conflict (mint) do nothing`,
+          [
+            row.mint,
+            row.group,
+            execution.enrolledAt.toISOString(),
+            execution.entryAt.toISOString(),
+            execution.eventAt?.toISOString() ?? null,
+            execution.venue,
+            execution.intendedSpendUsd,
+            execution.route,
+            execution.feeHighUsd,
+            execution.feeLowUsd,
+            execution.acquiredQtyHigh,
+            execution.acquiredQtyLow,
+            execution.entryQuoteUsd,
+            execution.decisionLatencyMs,
+            JSON.stringify(execution.facts),
+            enrollmentId(row.mint, execution.enrolledAt),
+            crypto.randomUUID(),
+            new Date(execution.entryAt.getTime() + 60_000).toISOString(),
+          ],
+        );
+        const observations = [
+          { label: "entry_high", role: "entry", dueAt: execution.entryAt },
+          { label: "entry_low", role: "entry", dueAt: execution.entryAt },
+          { label: "reverse_high", role: "reverse", dueAt: execution.entryAt },
+          { label: "reverse_low", role: "reverse", dueAt: execution.entryAt },
+          ...scheduleObservations(execution.entryAt).map((item) => ({
+            label: item.label,
+            role: item.role,
+            dueAt: item.dueAt,
+          })),
+        ];
+        for (const item of observations) {
+          await client.query(
+            `insert into phasec_observation (mint, label, role, due_at)
+             values ($1,$2,$3,$4)
+             on conflict (mint, label) do nothing`,
+            [row.mint, item.label, item.role, item.dueAt.toISOString()],
+          );
+        }
       }
+      await client.query("commit");
+    } catch (error) {
+      await client.query("rollback");
+      throw error;
+    } finally {
+      client.release();
     }
   }
 

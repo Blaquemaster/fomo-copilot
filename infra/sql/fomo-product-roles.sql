@@ -152,6 +152,8 @@ GRANT SELECT ON TABLE qualification TO fomo_screen;
 GRANT SELECT (id, entry_deadline) ON TABLE frozen_enrollment TO fomo_screen;
 GRANT EXECUTE ON FUNCTION reserve_outcome_quote(integer, integer) TO fomo_screen;
 GRANT SELECT ON TABLE outcome_quote_day, outcome_quote_request TO fomo_report;
+-- The admission batch records its observation plan in the same transaction as the candidate.
+GRANT INSERT ON TABLE phasec_execution, phasec_observation TO fomo_screen;
 -- Independent quote worker: observation evidence only, never cash or authorization writes.
 GRANT SELECT ON TABLE phasec_execution, phasec_observation TO fomo_screen;
 GRANT UPDATE (claimed_at, claim_token, observed_at, late, price_usd, status)
