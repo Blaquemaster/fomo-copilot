@@ -1,5 +1,8 @@
 # Completion matrix
 
+Current status: see [the completion checkpoint](current-status.md). The historical row labels
+below define scope and prior evidence; they are not a current full-product acceptance claim.
+
 Version: 2026-11-28.8. Specification: `docs/completion/master-spec.md`.
 
 Status is `not built`, `partial`, or `build-complete`. Nothing below is validated on production. Counts at this version: 41 rows, of which 40 are build-complete, 1 is partial, and 0 are not built. The twelve scope choices are settled. No row is awaiting a decision. A build-complete row names the compose or CI entrypoint and the test that reaches it. A one-shot pass, a signer that trusts caller-supplied instructions, and a row that is only reached from `runSimulatedWorkflow` are not build-complete. Nothing here has been executed on production. Pull request #60 does not cover the later commits.

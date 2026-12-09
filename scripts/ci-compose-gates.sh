@@ -1411,6 +1411,21 @@ docker run --rm -i --network "$network" \
   -e RUN_OUTCOME_ACCEPTANCE=synthetic-only \
   --entrypoint node "$stack_image" --input-type=module < scripts/accept-outcome-worker.mjs
 compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "drop database fomo_outcomes_ci with (force)"
+echo "atomic admission records against the same retained image"
+compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "create database fomo_admissions_ci"
+docker run --rm --network "$network" \
+  -e DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo_admissions_ci \
+  -e POSTGRES_USER=fomo -e POSTGRES_PASSWORD=password1 -e POSTGRES_DB=fomo_admissions_ci \
+  -e HELIUS_API_KEY=ci-fake-helius \
+  --entrypoint node "$stack_image" apps/ingestor/dist/migrate.js
+sed '/^CREATE ROLE/,/;$/d' infra/sql/fomo-product-roles.sql \
+  | compose exec -T postgres psql -v ON_ERROR_STOP=1 "${role_credentials[@]}" -v dbname=fomo_admissions_ci \
+      -U fomo -d fomo_admissions_ci -f -
+docker run --rm -i --network "$network" \
+  -e DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo_admissions_ci \
+  -e RUN_ADMISSION_ACCEPTANCE=synthetic-only \
+  --entrypoint node "$stack_image" --input-type=module < scripts/accept-admission-records.mjs
+compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "drop database fomo_admissions_ci with (force)"
 compose exec -T postgres psql -U fomo -d postgres -c "drop database if exists fomo_stack" || true
 compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "create database fomo_stack"
 # The stack runs as the shipped worker logins. Migrate, then apply the same roles file to this
