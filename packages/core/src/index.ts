@@ -454,3 +454,10 @@ export { etDay, etDayRange, etWeekStart, inQuietHours, nextEtMidnight } from "./
 export { jsonRpcReceiptFees, runReceiptFeesOnce } from "./execution/receiptFees.js";
 export { quoteProviderFromEnv } from "./workflow/jupiterQuote.js";
 export { outcomeQuoteLimits, reserveOutcomeQuote } from "./phasec/quoteBudget.js";
+export {
+  researchRunSchema,
+  registerResearchRun,
+  enrollResearchBatch,
+  type ResearchRunConfig,
+  type ResearchBatchResult,
+} from "./phasec/researchEnrollment.js";

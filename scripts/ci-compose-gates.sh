@@ -1427,6 +1427,10 @@ docker run --rm -i --network "$network" \
   -e DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo_admissions_ci \
   -e RUN_ADMISSION_ACCEPTANCE=synthetic-only \
   --entrypoint node "$stack_image" --input-type=module < scripts/accept-admission-records.mjs
+docker run --rm -i --network "$network" \
+  -e DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo_admissions_ci \
+  -e RUN_RESEARCH_ACCEPTANCE=synthetic-only \
+  --entrypoint node "$stack_image" --input-type=module < scripts/accept-research-enrollment.mjs
 compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "drop database fomo_admissions_ci with (force)"
 compose exec -T postgres psql -U fomo -d postgres -c "drop database if exists fomo_stack" || true
 compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "create database fomo_stack"
