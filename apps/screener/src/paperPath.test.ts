@@ -79,6 +79,7 @@ function readyCoin(mint: string): PassCoin {
     liquidityUsd: 20_000,
     transferFeeBps: 0,
     mintAuthorityActive: false,
+    tokenExtension: "classic" as const,
     freezeAuthorityActive: false,
     exitQuoteImpactPct: 1,
     top10HoldersPct: 10,
@@ -284,6 +285,7 @@ describe("quoted paper path", () => {
     });
     expect(scaled.immediate.some((line) => line.startsWith("scale-out"))).toBe(true);
     const mintBytes = new Uint8Array(82);
+    mintBytes[45] = 1;
     mintBytes[46] = 1;
     expect(parseMintAccount(mintBytes)?.freezeAuthorityActive).toBe(true);
     expect(parseMintAccount(mintBytes)?.mintAuthorityActive).toBe(false);

@@ -60,9 +60,17 @@ describe.skipIf(!url)("durable outcome quote allowance", () => {
     // Pool.end resolves before every backend has processed its close message.
     // Let normal DROP wait for those closes; FORCE can emit an unhandled FATAL
     // to a client that is still shutting down and hide a genuinely leaked client.
-    await admin.query(`drop database if exists ${database}`);
-    await admin.query(`drop role if exists ${collector}, ${stranger}`);
-    await admin.end();
+    const cleanup = await admin.connect();
+    try {
+      // DROP also waits for a disk checkpoint. Synthetic full-suite runs can exceed
+      // the application's 10s statement limit here even with no leaked clients.
+      await cleanup.query("set statement_timeout = '60s'");
+      await cleanup.query(`drop database if exists ${database}`);
+      await cleanup.query(`drop role if exists ${collector}, ${stranger}`);
+    } finally {
+      cleanup.release(true);
+      await admin.end();
+    }
   }, 120_000);
 
   it("serializes competing attempts, preserves them across restart and forbids a daily reset", async () => {

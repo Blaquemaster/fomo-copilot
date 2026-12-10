@@ -1,4 +1,27 @@
-import { encodeBase58, readTokenExtensions, rpcCredits } from "@fomo/core";
+import {
+  encodeBase58,
+  readTokenExtensions,
+  rpcCredits,
+  TOKEN_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+  type ScreenFacts,
+} from "@fomo/core";
+
+/** Cached authority/holder facts do not stand in for an extension read. */
+export function needsMintAccount(
+  coin: Pick<
+    ScreenFacts,
+    "mintAuthorityActive" | "freezeAuthorityActive" | "top10HoldersPct" | "tokenExtension"
+  >,
+): boolean {
+  return (
+    coin.mintAuthorityActive == null ||
+    coin.freezeAuthorityActive == null ||
+    coin.top10HoldersPct == null ||
+    coin.tokenExtension == null ||
+    coin.tokenExtension === "unknown"
+  );
+}
 
 function readU64(data: Uint8Array, offset: number): bigint {
   let value = 0n;
@@ -13,7 +36,18 @@ export function parseMintAccount(data: Uint8Array): {
   freezeAuthorityActive: boolean;
   supply: bigint;
 } | null {
-  if (data.length < 82) return null;
+  // The SPL Mint base is 82 bytes; COption tags are 0/1 and initialized must be 1.
+  // https://github.com/solana-program/token/blob/main/interface/src/state.rs
+  if (data.length < 82 || data[45] !== 1) return null;
+  for (const offset of [0, 46]) {
+    if (
+      (data[offset] !== 0 && data[offset] !== 1) ||
+      data[offset + 1] !== 0 ||
+      data[offset + 2] !== 0 ||
+      data[offset + 3] !== 0
+    )
+      return null;
+  }
   const option = (offset: number) =>
     data[offset] !== 0 ||
     data[offset + 1] !== 0 ||
@@ -471,11 +505,17 @@ export async function loadMintAuthorities(input: {
   const rows = [];
   let credits = 0;
   for (const mint of input.mints) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    timer.unref();
     try {
+      credits += rpcCredits("getAccountInfo");
       const response = await fetchImpl(
         `https://mainnet.helius-rpc.com/?api-key=${encodeURIComponent(input.apiKey)}`,
         {
           method: "POST",
+          redirect: "error",
+          signal: controller.signal,
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             jsonrpc: "2.0",
@@ -485,18 +525,28 @@ export async function loadMintAuthorities(input: {
           }),
         },
       );
-      credits += rpcCredits("getAccountInfo");
       if (!response.ok) continue;
       const body = (await response.json()) as {
-        result?: { value?: { data?: [string, string] } };
+        result?: { value?: { data?: [string, string]; owner?: string; executable?: boolean } };
       };
-      const encoded = body.result?.value?.data?.[0];
-      if (!encoded) continue;
+      const account = body.result?.value;
+      if (controller.signal.aborted) continue;
+      const encoded = account?.data?.[0];
+      if (
+        !encoded ||
+        account?.data?.[1] !== "base64" ||
+        account.executable !== false ||
+        (account.owner !== TOKEN_PROGRAM_ID && account.owner !== TOKEN_2022_PROGRAM_ID)
+      )
+        continue;
       const bytes = Buffer.from(encoded, "base64");
+      if (account.owner === TOKEN_PROGRAM_ID && bytes.length !== 82) continue;
       const parsed = parseMintAccount(bytes);
       if (parsed) rows.push({ mint, ...parsed, tokenExtension: readTokenExtensions(bytes).status });
     } catch {
       // A missed account stays WATCH until the next pass.
+    } finally {
+      clearTimeout(timer);
     }
   }
   return { rows, credits };

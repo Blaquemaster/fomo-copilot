@@ -32,7 +32,7 @@ function nonZero(data: Uint8Array, offset: number, length: number): boolean {
  * Anything else we cannot name stays unknown, which the screen must not treat as a pass.
  */
 export function readTokenExtensions(data: Uint8Array): TokenExtensionReport {
-  if (data.length <= 82) return { status: "classic", known: [], unrecognized: [] };
+  if (data.length === 82) return { status: "classic", known: [], unrecognized: [] };
   if (data.length < TLV_START || data[MINT_ACCOUNT_TYPE_OFFSET] !== 1) {
     return { status: "unknown", known: [], unrecognized: [] };
   }

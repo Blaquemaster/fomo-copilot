@@ -28,6 +28,7 @@ const rules: ScreenRules = {
 function facts(overrides: Partial<ScreenFacts> = {}): ScreenFacts {
   return {
     mintAuthorityActive: false,
+    tokenExtension: "classic" as const,
     freezeAuthorityActive: false,
     transferFeeBps: 0,
     exitQuoteImpactPct: 1,
@@ -79,6 +80,7 @@ function coin(mint: string, overrides: Partial<PassCoin> = {}): PassCoin {
     liquidityUsd: 5_000,
     transferFeeBps: 0,
     mintAuthorityActive: false,
+    tokenExtension: "classic" as const,
     freezeAuthorityActive: false,
     exitQuoteImpactPct: 1,
     top10HoldersPct: 20,
@@ -283,6 +285,7 @@ describe("sniper fetch budget", () => {
     createdSlot: 10,
     bondingCurve: "Curve111111111111111111111111111111111",
     mintAuthorityActive: false,
+    tokenExtension: "classic" as const,
     freezeAuthorityActive: false,
     top10HoldersPct: 20,
     exitQuoteImpactPct: 1,

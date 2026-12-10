@@ -98,6 +98,7 @@ function coin(mint: string, overrides: Partial<PassCoin> = {}): PassCoin {
     liquidityUsd: 20_000,
     transferFeeBps: 0,
     mintAuthorityActive: false,
+    tokenExtension: "classic" as const,
     freezeAuthorityActive: false,
     exitQuoteImpactPct: 1,
     top10HoldersPct: 10,
@@ -697,6 +698,7 @@ describe("phase C", () => {
     const screened = screenCoin(
       {
         mintAuthorityActive: false,
+        tokenExtension: "classic" as const,
         freezeAuthorityActive: false,
         transferFeeBps: 0,
         exitQuoteImpactPct: 1,
@@ -1016,6 +1018,7 @@ describe("phase C", () => {
     const failed = screenCoin(
       {
         mintAuthorityActive: false,
+        tokenExtension: "classic" as const,
         freezeAuthorityActive: false,
         transferFeeBps: 0,
         exitQuoteImpactPct: 1,
@@ -1034,6 +1037,7 @@ describe("phase C", () => {
     const unmeasured = screenCoin(
       {
         mintAuthorityActive: false,
+        tokenExtension: "classic" as const,
         freezeAuthorityActive: false,
         transferFeeBps: 0,
         exitQuoteImpactPct: 1,
