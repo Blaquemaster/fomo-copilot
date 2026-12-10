@@ -2,6 +2,7 @@ import pg from "pg";
 import { migrateReceiptFees } from "./receiptFees.js";
 import { migrateQuoteBudget } from "./quoteBudget.js";
 import { migrateScreenDecisions } from "./screenDecisions.js";
+import { migrateResearchEnrollment } from "./researchEnrollment.js";
 
 import {
   planCandidateWrites,
@@ -3158,6 +3159,11 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     await client.query(
       "insert into schema_migrations (id) values ($1) on conflict (id) do nothing",
       ["039_screen_decisions"],
+    );
+    await migrateResearchEnrollment(client);
+    await client.query(
+      "insert into schema_migrations (id) values ($1) on conflict (id) do nothing",
+      ["040_research_enrollment"],
     );
     // Every function this migration owns resolves names in pg_catalog, then public, and only
     // then pg_temp. Without pg_temp last, a caller's temporary table named like a real one is

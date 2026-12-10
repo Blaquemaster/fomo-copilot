@@ -1,4 +1,5 @@
 import pg from "pg";
+import { recordScreenDecision } from "./screenDecisions.js";
 
 import { scheduleObservations, type CandidateLogRow } from "../phasec/outcomes.js";
 import { POLICY_VERSION } from "../phasec/policy.js";
@@ -534,18 +535,7 @@ export class PhaseCRepository implements PhaseCStore {
     try {
       await client.query("begin");
       for (const row of rows) {
-        const body = JSON.stringify({ ...row, decidedAt: at.toISOString() });
-        const history = await client.query<{ id: string }>(
-          `with source as (
-             select 'decision:'||encode(sha256(convert_to($1::jsonb::text,'UTF8')),'hex') as id
-           ), saved as (
-             insert into phasec_screen_decision
-               (id,mint,stage,decided_at,verdict,group_name,body,source)
-             select source.id,$2,$3,$4,$5,$6,$1::jsonb,'screen' from source
-             on conflict(id) do nothing
-           ) select id from source`,
-          [body, row.mint, row.stage, at.toISOString(), row.verdict, row.group],
-        );
+        const decisionId = await recordScreenDecision(client, row, at);
         // Non-selected decisions retain their diagnostic outcome row but cannot consume a
         // future admission slot. A selected control keeps its arm on later wallet buys.
         const isAdmission = !!row.execution || (row.verdict === "pass" && !row.recordedOnly);
@@ -578,7 +568,7 @@ export class PhaseCRepository implements PhaseCStore {
               ? JSON.stringify({ ...row.facts, ...row.execution?.facts })
               : null,
             isAdmission,
-            history.rows[0]?.id,
+            decisionId,
           ],
         );
         const id = inserted.rows[0]?.id;

@@ -13,6 +13,7 @@ No production system has been contacted during the Codex handoff work.
 | #87      | `8399ab4`   | Durable request budget, retry accounting, no idle polling, no requests on budget failure. CI `48203215880`, artifact `16236279354`; 497 tests; 1,060 packaged files matched source.                          |
 | #88      | `08a89e1`   | Atomic admission batches, rollback, retries, restart and frozen plans. CI `48284176822`, artifact `16274052265`; 497 tests; 1,060 packaged files matched source.                                             |
 | #89      | `83a7728`   | Immutable decisions, WATCH-to-PASS, frozen controls and selected-candidate clocks. CI `48358913058`, artifact `16310929542`; 498 tests; 1,064 packaged files matched source.                                 |
+| #90      | `d92be48`   | Mint-extension/authority refresh, malformed RPC rejection and packaged screen-cycle checks. CI `48455555445`, artifact `16359106870`; 501 tests; 1,068 packaged files matched source.                        |
 
 These candidates have scoped acceptance evidence. They are not full-product release approvals.
 All remain unmerged, unpublished and undeployed. No live key, funding, trading or paid service
@@ -20,11 +21,11 @@ is authorized. The deploy job stays disabled.
 
 ## Active work
 
-The next change refreshes missing mint-extension and freeze-authority checks even when other
-mint facts are cached. It keeps omitted extensions unknown and rejects malformed/non-token
-RPC account responses. Its synthetic cycle test runs the packaged screening function; it does
-not establish that the full restricted screener service is ready. Retained-image evidence for
-this change must be recorded separately. See [mint safety refresh](mint-safety-refresh.md).
+The active change gives research enrollment explicit run identity, frozen configuration and
+durable matched pairs. Retry clocks, concurrent control selection and unknown wallet inputs are
+checked using disposable data and shipped roles. Its artifact-bound evidence must be recorded
+separately. It does not activate a collector or complete outcome scoring. See
+[research enrollment](research-enrollment.md).
 
 ## Remaining completion work, in dependency order
 

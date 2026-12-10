@@ -1,4 +1,28 @@
 import type pg from "pg";
+import type { CandidateLogRow } from "../phasec/outcomes.js";
+
+/** Call inside the transaction which owns the decision's downstream records. */
+export async function recordScreenDecision(
+  client: pg.PoolClient,
+  row: CandidateLogRow,
+  at: Date,
+): Promise<string> {
+  const body = JSON.stringify({ ...row, decidedAt: at.toISOString() });
+  const history = await client.query<{ id: string }>(
+    `with source as (
+       select 'decision:'||encode(sha256(convert_to($1::jsonb::text,'UTF8')),'hex') as id
+     ), saved as (
+       insert into phasec_screen_decision
+         (id,mint,stage,decided_at,verdict,group_name,body,source)
+       select source.id,$2,$3,$4,$5,$6,$1::jsonb,'screen' from source
+       on conflict(id) do nothing
+     ) select id from source`,
+    [body, row.mint, row.stage, at.toISOString(), row.verdict, row.group],
+  );
+  const id = history.rows[0]?.id;
+  if (!id) throw new Error("screen decision identity missing");
+  return id;
+}
 
 /** Decision history is evidence. Only a selected admission owns the mint's quote plan. */
 export async function migrateScreenDecisions(client: pg.PoolClient): Promise<void> {

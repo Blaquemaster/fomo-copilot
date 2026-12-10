@@ -108,6 +108,10 @@ DECLARE
     'outcome_quote_request',
     -- Schema only; expanding the data export requires its own scoped approval.
     'phasec_screen_decision',
+    'research_run',
+    'research_batch',
+    'research_enrollment',
+    'research_match',
     'workflow_step',
     'diagnostic_spend',
     'diagnostic_spend_event'

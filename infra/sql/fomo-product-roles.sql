@@ -138,6 +138,13 @@ GRANT SELECT, INSERT ON TABLE phasec_candidate, phasec_alert TO fomo_screen;
 GRANT SELECT, INSERT ON TABLE phasec_screen_decision TO fomo_screen;
 GRANT SELECT ON TABLE phasec_screen_decision TO fomo_report;
 REVOKE UPDATE, DELETE, TRUNCATE ON TABLE phasec_screen_decision FROM fomo_screen, fomo_exec, fomo_report;
+-- Research records have their own run identity; they never authorize execution.
+GRANT SELECT ON TABLE research_run TO fomo_screen;
+GRANT SELECT, INSERT ON TABLE research_batch, research_enrollment, research_match TO fomo_screen;
+GRANT SELECT ON TABLE research_run, research_batch, research_enrollment, research_match TO fomo_report;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE research_run FROM fomo_screen, fomo_exec, fomo_report;
+REVOKE UPDATE, DELETE, TRUNCATE ON TABLE research_batch, research_enrollment, research_match
+  FROM fomo_screen, fomo_exec, fomo_report;
 GRANT EXECUTE ON FUNCTION qualify_run(text, text, text, timestamptz, text, text) TO fomo_screen;
 GRANT EXECUTE ON FUNCTION create_simulated_outcome(text, text, text, double precision, text, text, text, double precision, double precision, timestamptz, timestamptz, text, text, timestamptz) TO fomo_screen;
 GRANT SELECT ON TABLE exit_leg TO fomo_screen;
