@@ -43,6 +43,7 @@ import {
   loadCurveLiquidity,
   loadMintAuthorities,
   loadTopHolders,
+  needsMintAccount,
   screenCreditProjection,
 } from "./accounts.js";
 import { collectJupiterBids, fetchSolPriceUsd, type JupiterRequest } from "./jupiter.js";
@@ -436,26 +437,17 @@ export async function runPhaseCCycle(input: {
       ) {
         return false;
       }
-      if (
-        rules.sniperFailAbove !== undefined &&
-        coin.sniperBundlePct !== null &&
-        coin.sniperBundlePct > rules.sniperFailAbove
-      ) {
-        return false;
-      }
       // Cheaper gates first. A missing sniper only takes a slot when the coin already
       // passes those gates or has a wallet signal, and the origin is fetchable.
       const sniperDue = shouldFetchSniper(coin, rules);
-      return coin.mintAuthorityActive === null || coin.top10HoldersPct === null || sniperDue;
+      return needsMintAccount(coin) || sniperDue;
     })
     .slice(0, ENRICH_PER_PASS);
   let spent = 0;
   if (enrich.length > 0) {
     const loaded = await loadMintAuthorities({
       apiKey: input.env.HELIUS_API_KEY,
-      mints: enrich
-        .filter((coin) => coin.mintAuthorityActive === null || coin.top10HoldersPct === null)
-        .map((coin) => coin.mint),
+      mints: enrich.filter(needsMintAccount).map((coin) => coin.mint),
       fetchImpl: input.fetchImpl,
     });
     spent += loaded.credits;

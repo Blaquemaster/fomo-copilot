@@ -1412,6 +1412,8 @@ docker run --rm -i --network "$network" \
   --entrypoint node "$stack_image" --input-type=module < scripts/accept-outcome-worker.mjs
 compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "drop database fomo_outcomes_ci with (force)"
 echo "atomic admission records against the same retained image"
+echo "mint safety refresh through the packaged screening cycle"
+docker run --rm -i --network none --entrypoint node "$stack_image" --input-type=module < scripts/accept-mint-screen.mjs
 compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "create database fomo_admissions_ci"
 docker run --rm --network "$network" \
   -e DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo_admissions_ci \

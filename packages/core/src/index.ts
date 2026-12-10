@@ -1,5 +1,6 @@
 export { ConfigError } from "./config/error.js";
 export { loadEnv, secretValuesFromEnv, type Env } from "./config/env.js";
+export { TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } from "./execution/pda.js";
 export { serviceEnabled, serviceStartDecision } from "./runtime/serviceGate.js";
 export { readTokenExtensions } from "./phasec/token2022.js";
 export { loadThresholds, thresholdsSchema, type Thresholds } from "./config/thresholds.js";
@@ -425,6 +426,7 @@ export {
   shouldFetchSniper,
   sniperIsFetchable,
   type ScreenRules,
+  type ScreenFacts,
 } from "./phasec/screen.js";
 export {
   resolveLaunchOrigin,

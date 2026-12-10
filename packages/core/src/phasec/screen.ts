@@ -201,7 +201,7 @@ export function screenCoin(facts: ScreenFacts, rules: ScreenRules): ScreenResult
       `top 10 holders ${facts.top10HoldersPct.toFixed(1)}% of total supply, excluding bonding curve and pool vaults`,
     );
   }
-  if (facts.tokenExtension === "unknown" || facts.tokenExtension === null) {
+  if (facts.tokenExtension === "unknown" || facts.tokenExtension == null) {
     missing.push("token extensions");
   }
   const sniperUnmeasured = isSniperUnmeasured(facts);

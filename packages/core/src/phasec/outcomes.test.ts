@@ -37,6 +37,7 @@ function coin(
     xMentions: null,
     liquidityUsd: 20_000,
     mintAuthorityActive: false,
+    tokenExtension: "classic" as const,
     freezeAuthorityActive: false,
     transferFeeBps: 0,
     exitQuoteImpactPct: 1,

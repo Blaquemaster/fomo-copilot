@@ -1,5 +1,5 @@
 {
-  "revision": "530c755de3585f83662ab29320b5728c0206318c",
+  "revision": "4ccf628138ac61f2663e509731728612b1819e5d",
   "files": {
     "infra/docker-compose.yml": "8cd9c90cadab45b30c573002702c9a22379c4b67b24128e3a131f3ba3cdeb046",
     ".github/workflows/deploy.yml": "cea630ca2f69a24cf373e3570fe9261b8fc9455f1a25bb17496e9a5e25c47745",

@@ -22,6 +22,7 @@ const rules: ScreenRules = {
 function facts(overrides: Record<string, unknown> = {}) {
   return {
     mintAuthorityActive: false,
+    tokenExtension: "classic" as const,
     freezeAuthorityActive: false,
     transferFeeBps: 0,
     exitQuoteImpactPct: 1,
@@ -42,6 +43,8 @@ describe("review rules", () => {
   });
 
   it("does not pass when token extensions are unknown or dangerous", () => {
+    expect(screenCoin(facts({ tokenExtension: undefined }), rules).verdict).toBe("watch");
+    expect(screenCoin(facts({ tokenExtension: null }), rules).verdict).toBe("watch");
     expect(screenCoin(facts({ tokenExtension: "unknown" }), rules).verdict).toBe("watch");
     expect(screenCoin(facts({ tokenExtension: "dangerous" }), rules).verdict).toBe("fail");
     expect(screenCoin(facts({ tokenExtension: "clear" }), rules).verdict).toBe("pass");
