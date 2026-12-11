@@ -112,6 +112,9 @@ DECLARE
     'research_batch',
     'research_enrollment',
     'research_match',
+    'research_observation',
+    'research_quote_attempt',
+    'research_quote_response',
     'workflow_step',
     'diagnostic_spend',
     'diagnostic_spend_event'

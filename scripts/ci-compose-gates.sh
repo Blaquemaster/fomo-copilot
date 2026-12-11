@@ -1432,6 +1432,31 @@ docker run --rm -i --network "$network" \
   -e RUN_RESEARCH_ACCEPTANCE=synthetic-only \
   --entrypoint node "$stack_image" --input-type=module < scripts/accept-research-enrollment.mjs
 compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "drop database fomo_admissions_ci with (force)"
+echo "run-specific research observer, isolated provider and shipped role"
+compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "create database fomo_research_ci"
+docker run --rm --network "$network" \
+  -e DATABASE_URL=postgres://fomo:password1@postgres:5432/fomo_research_ci \
+  -e POSTGRES_USER=fomo -e POSTGRES_PASSWORD=password1 -e POSTGRES_DB=fomo_research_ci \
+  -e HELIUS_API_KEY=ci-fake-helius \
+  --entrypoint node "$stack_image" apps/ingestor/dist/migrate.js
+compose exec -T postgres psql -v ON_ERROR_STOP=1 -v dbname=fomo_research_ci \
+  -U fomo -d fomo_research_ci -f - < infra/sql/fomo-research-observer.sql
+compose exec -T postgres psql -v ON_ERROR_STOP=1 -v dbname=fomo_research_ci \
+  -U fomo -d fomo_research_ci -f - < infra/sql/fomo-research-observer.sql
+compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d fomo_research_ci \
+  -c "alter role fomo_research_observer password 'ci-research-password1'"
+(
+  research_network=fomo-research-observer-ci
+  research_postgres=$(compose ps -q postgres)
+  docker network create --internal "$research_network"
+  trap 'docker network disconnect "$research_network" "$research_postgres"; docker network rm "$research_network"' EXIT
+  docker network connect --alias research-db "$research_network" "$research_postgres"
+  docker run --rm -i --network "$research_network" \
+    -e DATABASE_URL=postgres://fomo:password1@research-db:5432/fomo_research_ci \
+    -e RUN_RESEARCH_OBSERVER_ACCEPTANCE=synthetic-only \
+    --entrypoint node "$stack_image" --input-type=module < scripts/accept-research-observer.mjs
+)
+compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "drop database fomo_research_ci with (force)"
 compose exec -T postgres psql -U fomo -d postgres -c "drop database if exists fomo_stack" || true
 compose exec -T postgres psql -v ON_ERROR_STOP=1 -U fomo -d postgres -c "create database fomo_stack"
 # The stack runs as the shipped worker logins. Migrate, then apply the same roles file to this

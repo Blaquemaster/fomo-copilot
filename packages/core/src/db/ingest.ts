@@ -3,6 +3,7 @@ import { migrateReceiptFees } from "./receiptFees.js";
 import { migrateQuoteBudget } from "./quoteBudget.js";
 import { migrateScreenDecisions } from "./screenDecisions.js";
 import { migrateResearchEnrollment } from "./researchEnrollment.js";
+import { migrateResearchObservations } from "./researchObservations.js";
 
 import {
   planCandidateWrites,
@@ -978,12 +979,13 @@ for each row execute function fomo_notify_intent();
 
 export function createPool(
   databaseUrl: string,
-  options?: { synchronousCommitOff?: boolean },
+  options?: { synchronousCommitOff?: boolean; connectionTimeoutMillis?: number },
 ): pg.Pool {
   return new pg.Pool({
     connectionString: databaseUrl,
     max: 2,
     idleTimeoutMillis: 10_000,
+    connectionTimeoutMillis: options?.connectionTimeoutMillis,
     statement_timeout: 10_000,
     options: options?.synchronousCommitOff ? "-c synchronous_commit=off" : undefined,
   });
@@ -3164,6 +3166,11 @@ export async function migrate(pool: pg.Pool): Promise<void> {
     await client.query(
       "insert into schema_migrations (id) values ($1) on conflict (id) do nothing",
       ["040_research_enrollment"],
+    );
+    await migrateResearchObservations(client);
+    await client.query(
+      "insert into schema_migrations (id) values ($1) on conflict (id) do nothing",
+      ["041_research_observations"],
     );
     // Every function this migration owns resolves names in pg_catalog, then public, and only
     // then pg_temp. Without pg_temp last, a caller's temporary table named like a real one is

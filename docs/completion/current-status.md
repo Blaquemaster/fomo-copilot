@@ -6,14 +6,15 @@ No production system has been contacted during the Codex handoff work.
 
 ## Verified held builds
 
-| Draft PR | Tested head | Evidence and scope                                                                                                                                                                                           |
-| -------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| #85      | `56423bd`   | Receipt-fee writer, fee-reserve release, distinct-quote exposure race, credential boundaries and executor disconnect handling. CI `47964052422`, artifact `16125211641`; 483 tests.                          |
-| #86      | `db8ade4`   | Independent quote worker, response-time checks, deadline enforcement, single-worker ownership and process restart. CI `48063124684`, artifact `16169401413`; 489 tests; 1,044 packaged files matched source. |
-| #87      | `8399ab4`   | Durable request budget, retry accounting, no idle polling, no requests on budget failure. CI `48203215880`, artifact `16236279354`; 497 tests; 1,060 packaged files matched source.                          |
-| #88      | `08a89e1`   | Atomic admission batches, rollback, retries, restart and frozen plans. CI `48284176822`, artifact `16274052265`; 497 tests; 1,060 packaged files matched source.                                             |
-| #89      | `83a7728`   | Immutable decisions, WATCH-to-PASS, frozen controls and selected-candidate clocks. CI `48358913058`, artifact `16310929542`; 498 tests; 1,064 packaged files matched source.                                 |
-| #90      | `d92be48`   | Mint-extension/authority refresh, malformed RPC rejection and packaged screen-cycle checks. CI `48455555445`, artifact `16359106870`; 501 tests; 1,068 packaged files matched source.                        |
+| Draft PR | Tested head | Evidence and scope                                                                                                                                                                                                |
+| -------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| #85      | `56423bd`   | Receipt-fee writer, fee-reserve release, distinct-quote exposure race, credential boundaries and executor disconnect handling. CI `47964052422`, artifact `16125211641`; 483 tests.                               |
+| #86      | `db8ade4`   | Independent quote worker, response-time checks, deadline enforcement, single-worker ownership and process restart. CI `48063124684`, artifact `16169401413`; 489 tests; 1,044 packaged files matched source.      |
+| #87      | `8399ab4`   | Durable request budget, retry accounting, no idle polling, no requests on budget failure. CI `48203215880`, artifact `16236279354`; 497 tests; 1,060 packaged files matched source.                               |
+| #88      | `08a89e1`   | Atomic admission batches, rollback, retries, restart and frozen plans. CI `48284176822`, artifact `16274052265`; 497 tests; 1,060 packaged files matched source.                                                  |
+| #89      | `83a7728`   | Immutable decisions, WATCH-to-PASS, frozen controls and selected-candidate clocks. CI `48358913058`, artifact `16310929542`; 498 tests; 1,064 packaged files matched source.                                      |
+| #90      | `d92be48`   | Mint-extension/authority refresh, malformed RPC rejection and packaged screen-cycle checks. CI `48455555445`, artifact `16359106870`; 501 tests; 1,068 packaged files matched source.                             |
+| #91      | `b5488b0`   | Frozen run configuration, immutable enrollment, contemporaneous matched controls and coverage-aware wallet eligibility. CI `48538788798`, artifact `16402934377`; 504 tests; 1,080 packaged files matched source. |
 
 These candidates have scoped acceptance evidence. They are not full-product release approvals.
 All remain unmerged, unpublished and undeployed. No live key, funding, trading or paid service
@@ -21,11 +22,12 @@ is authorized. The deploy job stays disabled.
 
 ## Active work
 
-The active change gives research enrollment explicit run identity, frozen configuration and
-durable matched pairs. Retry clocks, concurrent control selection and unknown wallet inputs are
-checked using disposable data and shipped roles. Its artifact-bound evidence must be recorded
-separately. It does not activate a collector or complete outcome scoring. See
-[research enrollment](research-enrollment.md).
+The active change adds a separate restricted process for shadow quote observations of every
+enrolled arm. It records attempts, provider failures, entry/reverse quotes and 15/30/45/60-minute
+horizons under the shared durable request budget. Missing external costs remain unknown, and the
+database forbids treating these quote-only rows as scored primary returns. Its artifact-bound
+evidence must be recorded separately. See [research enrollment](research-enrollment.md) and
+[research observations](research-observer.md).
 
 ## Remaining completion work, in dependency order
 

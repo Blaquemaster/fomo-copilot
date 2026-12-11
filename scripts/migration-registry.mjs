@@ -18,9 +18,9 @@ for (const match of source.slice(start).matchAll(/\["(0\d{2}_[a-z0-9_]+)"\]/g)) 
   seen.add(id);
   ids.push(id);
 }
-if (ids.length === 0 || ids.at(-1) !== "040_research_enrollment") {
+if (ids.length === 0 || ids.at(-1) !== "041_research_observations") {
   process.stderr.write(
-    "sequence stopped: migration registry does not end at 040_research_enrollment\n",
+    "sequence stopped: migration registry does not end at 041_research_observations\n",
   );
   process.exit(1);
 }
@@ -35,11 +35,12 @@ const required = [
   "038_outcome_quote_budget",
   "039_screen_decisions",
   "040_research_enrollment",
+  "041_research_observations",
 ];
 const tail = ids.slice(ids.indexOf("031_run_identity"));
 if (tail.join(",") !== required.join(",")) {
   process.stderr.write(
-    "sequence stopped: migrations 031 through 040 are missing or out of order\n",
+    "sequence stopped: migrations 031 through 041 are missing or out of order\n",
   );
   process.exit(1);
 }

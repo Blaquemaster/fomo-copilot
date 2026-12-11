@@ -461,3 +461,13 @@ export {
   type ResearchRunConfig,
   type ResearchBatchResult,
 } from "./phasec/researchEnrollment.js";
+export {
+  researchQuoteClient,
+  researchQuoteEndpoint,
+  researchQuoteSchema,
+} from "./phasec/researchQuote.js";
+export {
+  lockResearchObserver,
+  runResearchObservationOnce,
+  waitResearch,
+} from "./phasec/researchObservations.js";
