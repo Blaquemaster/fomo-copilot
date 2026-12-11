@@ -142,6 +142,7 @@ REVOKE UPDATE, DELETE, TRUNCATE ON TABLE phasec_screen_decision FROM fomo_screen
 GRANT SELECT ON TABLE research_run TO fomo_screen;
 GRANT SELECT, INSERT ON TABLE research_batch, research_enrollment, research_match TO fomo_screen;
 GRANT SELECT ON TABLE research_run, research_batch, research_enrollment, research_match TO fomo_report;
+GRANT SELECT ON TABLE research_observation,research_quote_attempt,research_quote_response TO fomo_report;
 REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE research_run FROM fomo_screen, fomo_exec, fomo_report;
 REVOKE UPDATE, DELETE, TRUNCATE ON TABLE research_batch, research_enrollment, research_match
   FROM fomo_screen, fomo_exec, fomo_report;

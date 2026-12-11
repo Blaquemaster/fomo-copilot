@@ -217,6 +217,44 @@ services:
         max-file: "3"
 
   # Collection-only shadow. Off unless this profile is requested. No alerts, no trades.
+  # Run-specific research observations. Collection only; no signing or trading credentials.
+  research-observer:
+    profiles: ["research"]
+    build:
+      context: ..
+      dockerfile: apps/screener/Dockerfile
+    command: ["node", "apps/screener/dist/researchObserver.js"]
+    restart: "no"
+    environment:
+      RESEARCH_OUTCOMES_ENABLED: ${RESEARCH_OUTCOMES_ENABLED:-false}
+      RESEARCH_DATABASE_URL: ${RESEARCH_DATABASE_URL:-}
+      OUTCOMES_QUOTES_PER_MINUTE: ${OUTCOMES_QUOTES_PER_MINUTE:-24}
+      OUTCOMES_QUOTES_PER_DAY: ${OUTCOMES_QUOTES_PER_DAY:-2000}
+      JUPITER_API_KEY: ${JUPITER_API_KEY:-}
+      AUTOBUY_MODE: dry_run
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - internal
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 96M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   shadow:
     profiles: ["shadow"]
     build:

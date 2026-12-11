@@ -424,8 +424,8 @@ describe("migration inventory", () => {
     const report = JSON.parse(stdout) as { timeoutRollsBack: string; pending: string[] };
     expect(report.timeoutRollsBack).toBe("whole_batch");
     expect(report.pending[0]).toBe("023_scale_booking");
-    expect(report.pending.at(-1)).toBe("040_research_enrollment");
-    expect(report.pending).toHaveLength(18);
+    expect(report.pending.at(-1)).toBe("041_research_observations");
+    expect(report.pending).toHaveLength(19);
   });
 });
 
@@ -479,7 +479,7 @@ describe("production backup rehearsal", () => {
         cwd: root,
         encoding: "utf8",
       }).trim(),
-    ).toBe("040_research_enrollment");
+    ).toBe("041_research_observations");
     expect(() =>
       execFileSync("bash", [path.join(root, "scripts/smoke-release-artifact.sh")], {
         encoding: "utf8",
